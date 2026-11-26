@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""
+Automated verification & Core 1 overhead benchmark for the .flog binary logger
+and laptop offline SQLite reconstructor pipeline:
+  1. Binary encode/decode & CRC16-CCITT integrity
+  2. Power-loss mid-frame truncation recovery & mid-stream corruption resync
+  3. Full .flog -> .db reconstruction through AutonomousBrain + divergence detection
+  4. tools/flight_analyzer.py end-to-end parsing of reconstructed .db
+  5. mcu_uart_bridge.py ToFLatencyCompensator skip on non-debug packets
+  6. debug_server.py HUD presence signaling & .flog session listing
+  7. Core 1 per-frame logging overhead benchmark (< 0.25 ms mean)
+"""
+
+import os
+import sys
+import time
+import math
+import json
+import shutil
+import socket
+import statistics
+from pathlib import Path
+from typing import Any, Dict, List
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+PI4_DIR = ROOT_DIR / "2_pi4"
+TOOLS_DIR = ROOT_DIR / "tools"
+BRAIN_DIR = ROOT_DIR / "brain"
+SCRATCH_DIR = ROOT_DIR / "scratch" / "test_flog_pipeline"
+
+for p in (str(ROOT_DIR), str(PI4_DIR), str(TOOLS_DIR), str(BRAIN_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from flog_logger import (
+    FRAME_SIZE,
+    FRAME_SYNC,
+    FlogFlag,
+    BinaryFlightLogger,
+    FlogReader,
+    pack_flog_frame,
+    unpack_flog_frame,
+    read_flog_file,
+    get_flog_frame_count,
+    encode_mode_id,
+    encode_recovery_state_id,
+    encode_slip_state_id,
+)
+from debug_recorder import TelemetryLogReader
+from debug_server import build_live_binary_packet, STATE as DBG_STATE, DebugHTTPRequestHandler
+from mcu_uart_bridge import MCU_UART_Bridge
+from mcu_telemetry_protocol import MSG_ID_TOF_TELEM
+from brain.autonomous_brain import AutonomousBrain
+from reconstruct_flight import reconstruct_flog_to_db
+from flight_analyzer import FlightSession
+
+
+def test_binary_encode_decode_crc():
+    print("\n[Test 1] Binary encode/decode & CRC16 integrity...")
+    assert FRAME_SIZE == 161, f"Expected FRAME_SIZE=161, got {FRAME_SIZE}"
+    tofs = [0.45 + 0.05 * i for i in range(16)]
+    t0_st = [5] * 16
+    flags = (
+        FlogFlag.IMU_ONLINE
+        | FlogFlag.STM32_FRONT
+        | FlogFlag.STM32_REAR
+        | FlogFlag.MCU_MAIN_CONNECTED
+        | FlogFlag.MCU_TOF_CONNECTED
+        | FlogFlag.PLANNER_RUNNING
+        | FlogFlag.BRAIN_STEPPED
+        | FlogFlag.IS_ON_RAMP
+    )
+    raw = pack_flog_frame(
+        step_counter=1234,
+        ts_offset_s=12.3456,
+        sim_time=20.55,
+        dt=1.0 / 60.0,
+        tof_ranges_m=tofs,
+        tof_target0_status=t0_st,
+        v_est=2.34,
+        steer_actual_deg=-11.5,
+        yaw_deg=87.3,
+        pitch_deg=9.2,
+        roll_deg=-1.4,
+        gyro_z=0.456,
+        accel_fwd=1.25,
+        accel_lat=-0.85,
+        rpms_cmd=[1200, 1250, 1180, 1230],
+        rpms_act=[1190, 1245, 1175, 1228],
+        servo_pulse_us=1420,
+        slip_state_id=encode_slip_state_id("OVERSTEER"),
+        slip_ratio=0.412,
+        flags=flags,
+        v_cmd=2.40,
+        v_tgt=2.85,
+        steer_cmd_deg=-12.0,
+        mode_id=encode_mode_id("RAMP_SL_MPC"),
+        recovery_state_id=encode_recovery_state_id("DRIVE"),
+        winner_id=1,
+        shield_chosen_id=2,
+        osqp_iters=14,
+        osqp_iters_alt=6,
+        step_ms=4.32,
+        plan_ms=1.85,
+        map_ms=0.22,
+        scout_ms=0.19,
+        pose_x=1.25,
+        pose_y=3.50,
+        pose_yaw=0.75,
+    )
+    assert len(raw) == 161
+    assert raw[:2] == FRAME_SYNC
+
+    dec = unpack_flog_frame(raw, session_start_timestamp=1700000000.0)
+    assert dec is not None
+    assert dec["step_counter"] == 1234
+    assert math.isclose(dec["timestamp"], 1700000012.3456, abs_tol=2e-4)
+    assert math.isclose(dec["v_cmd"], 2.40, abs_tol=1e-4)
+    assert math.isclose(dec["steer_cmd_deg"], -12.0, abs_tol=1e-4)
+    assert dec["mode"] == "RAMP_SL_MPC"
+    assert dec["recovery_state"] == "DRIVE"
+    assert dec["slip_state"] == "OVERSTEER"
+    assert math.isclose(dec["slip_ratio"], 0.412, abs_tol=1e-3)
+    assert dec["shield_chosen_id"] == 2
+    assert dec["shield_chosen"] == "k1_left"
+    assert dec["osqp_iters"] == 14 and dec["osqp_iters_alt"] == 6
+    assert math.isclose(dec["step_ms"], 4.32, abs_tol=0.01)
+    assert dec["flags_dict"]["is_on_ramp"] is True
+    assert dec["flags_dict"]["brain_stepped"] is True
+
+    # Single-bit flip must fail CRC16
+    bad = bytearray(raw)
+    bad[40] ^= 0x01
+    assert unpack_flog_frame(bytes(bad), 1700000000.0) is None
+    print("  -> PASSED")
+
+
+def test_power_loss_truncation_and_corruption_recovery(tmp_dir: Path):
+    print("\n[Test 2] Power-loss mid-frame truncation & mid-stream corruption recovery...")
+    log_dir = tmp_dir / "trunc_test"
+    logger = BinaryFlightLogger(
+        output_dir=str(log_dir),
+        session_name="powerkill",
+        flush_interval_s=0.02,
+        batch_frames=5,
+        fsync_interval_s=0.05,
+    )
+    logger.start()
+    for i in range(25):
+        fb = pack_flog_frame(
+            step_counter=i + 1,
+            ts_offset_s=i / 60.0,
+            sim_time=i / 60.0,
+            dt=1.0 / 60.0,
+            tof_ranges_m=[1.2] * 16,
+            v_est=1.5,
+            v_cmd=1.5,
+            mode_id=encode_mode_id("SL_MPC"),
+            flags=FlogFlag.PLANNER_RUNNING | FlogFlag.BRAIN_STEPPED,
+        )
+        assert logger.record_frame_bytes(fb)
+    logger.stop()
+
+    flog_path = Path(logger.flog_path)
+    assert get_flog_frame_count(str(flog_path)) == 25
+
+    # Simulate sudden power kill mid-way through frame #25
+    trunc_path = tmp_dir / "powerkill_truncated.flog"
+    raw_all = flog_path.read_bytes()
+    trunc_path.write_bytes(raw_all[:-47])
+
+    hdr, frames, stats = read_flog_file(str(trunc_path))
+    assert hdr["format_version"] == 1
+    assert len(frames) == 24, f"Expected 24 valid frames, got {len(frames)}"
+    assert stats["truncated_tail_bytes"] == FRAME_SIZE - 47
+    assert frames[-1]["step_counter"] == 24
+
+    # Simulate mid-stream corruption in frame #10 + resync
+    corrupt_path = tmp_dir / "powerkill_corrupt_mid.flog"
+    reader = FlogReader(str(flog_path))
+    frame10_offset = reader.data_offset + 9 * FRAME_SIZE
+    corrupt_buf = bytearray(raw_all)
+    corrupt_buf[frame10_offset + 25] ^= 0xFF
+    corrupt_path.write_bytes(bytes(corrupt_buf))
+
+    _, c_frames, c_stats = read_flog_file(str(corrupt_path))
+    assert len(c_frames) == 24, f"Expected 24 surviving frames after mid-stream corruption, got {len(c_frames)}"
+    assert c_stats["corrupt_skips"] > 0
+    print("  -> PASSED")
+
+
+def test_full_reconstruction_and_flight_analyzer(tmp_dir: Path):
+    print("\n[Test 3 & 4] Full .flog -> .db reconstruction, divergence detection & flight_analyzer...")
+    log_dir = tmp_dir / "reconstruct"
+    logger = BinaryFlightLogger(
+        output_dir=str(log_dir),
+        session_name="replay_sim",
+        flush_interval_s=0.05,
+        batch_frames=15,
+        fsync_interval_s=0.10,
+    )
+    logger.start()
+
+    dt = 1.0 / 60.0
+    brain = AutonomousBrain()
+    # Warm up OSQP/ctypes caches so frame 1 does not hit cold-start wall-clock budget scaling
+    brain.step([1.8] * 16, v_est=1.5, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=0.0, full_telemetry=False)
+    brain.reset((0.0, 0.0, 0.0))
+
+    expected_pi_cmds: Dict[int, Dict[str, Any]] = {}
+    for idx in range(60):
+        sim_t = idx * dt
+        # Vary ToFs and pitch: straight -> obstacle on left -> ramp -> stop
+        if idx < 20:
+            tofs = [1.8] * 16
+            pitch_deg = 0.0
+            v_est = 1.5
+        elif idx < 40:
+            tofs = [0.22, 0.25, 0.30, 0.40, 0.80, 1.20, 1.60, 1.80] + [1.80] * 8
+            pitch_deg = 0.0
+            v_est = 1.4
+        elif idx < 55:
+            tofs = [1.8] * 16
+            pitch_deg = 10.5
+            v_est = 2.0
+        else:
+            tofs = [1.8] * 16
+            pitch_deg = 0.0
+            v_est = 0.0
+
+        brain_stepped = idx < 55
+        if brain_stepped:
+            v_cmd, steer_rad, b_tel = brain.step(
+                tof_readings=tofs,
+                v_est=v_est,
+                steer_actual_rad=0.0,
+                gyro_z_rad_s=0.0,
+                dt=dt,
+                sim_time_s=sim_t,
+                full_telemetry=False,
+                pitch_rad=math.radians(pitch_deg),
+                roll_rad=0.0,
+                imu_yaw_rad=0.0,
+            )
+            steer_deg = math.degrees(steer_rad)
+        else:
+            v_cmd = 0.0
+            steer_deg = 0.0
+            b_tel = {
+                "mode": "STOPPED",
+                "recovery_state": "STANDBY",
+                "v_tgt": 0.0,
+                "winner_id": 0,
+                "osqp_iters": 0,
+                "osqp_iters_alt": 0,
+                "plan_ms": 0.0,
+                "map_ms": 0.0,
+                "scout_ms": 0.0,
+                "is_wrong_way": False,
+                "is_on_ramp": False,
+                "shield": {},
+            }
+
+        # Deliberately inject 2 Pi 4 command divergences at idx 12 and 28
+        if idx in (12, 28):
+            v_cmd += 0.45
+            steer_deg += 4.5
+
+        shield_d = b_tel.get("shield") if isinstance(b_tel.get("shield"), dict) else {}
+        flags = (
+            FlogFlag.IMU_ONLINE
+            | FlogFlag.STM32_FRONT
+            | FlogFlag.STM32_REAR
+            | FlogFlag.MCU_MAIN_CONNECTED
+            | FlogFlag.MCU_TOF_CONNECTED
+            | FlogFlag.TOF_FRONT_OK
+            | FlogFlag.HAS_IMU_YAW
+        )
+        if brain_stepped:
+            flags |= FlogFlag.PLANNER_RUNNING | FlogFlag.BRAIN_STEPPED | FlogFlag.RUN_MODE_ENABLED
+        if b_tel.get("is_on_ramp"):
+            flags |= FlogFlag.IS_ON_RAMP
+        if b_tel.get("is_wrong_way"):
+            flags |= FlogFlag.IS_WRONG_WAY
+        if shield_d.get("active"):
+            flags |= FlogFlag.SHIELD_ACTIVE
+        if shield_d.get("reverse_suggested"):
+            flags |= FlogFlag.SHIELD_REVERSE
+
+        step_ms = 3.25 if brain_stepped else 0.15
+        fb = pack_flog_frame(
+            step_counter=idx + 1,
+            ts_offset_s=sim_t,
+            sim_time=sim_t,
+            dt=dt,
+            tof_ranges_m=tofs,
+            tof_target0_status=[5] * 16,
+            v_est=v_est,
+            steer_actual_deg=0.0,
+            yaw_deg=0.0,
+            pitch_deg=pitch_deg,
+            roll_deg=0.0,
+            gyro_z=0.0,
+            rpms_cmd=[800, 800, 800, 800],
+            rpms_act=[795, 805, 798, 802],
+            slip_state_id=encode_slip_state_id("NORMAL"),
+            flags=flags,
+            v_cmd=v_cmd,
+            v_tgt=float(b_tel.get("v_tgt", v_cmd)),
+            steer_cmd_deg=steer_deg,
+            mode_id=encode_mode_id(b_tel.get("mode")),
+            recovery_state_id=encode_recovery_state_id(b_tel.get("recovery_state")),
+            winner_id=int(b_tel.get("winner_id", 0)),
+            shield_chosen_id=int(shield_d.get("chosen_id")) if shield_d.get("chosen_id") is not None else -1,
+            osqp_iters=int(b_tel.get("osqp_iters", 0)),
+            osqp_iters_alt=int(b_tel.get("osqp_iters_alt", 0)),
+            step_ms=step_ms,
+            plan_ms=float(b_tel.get("plan_ms", 0.0)),
+            map_ms=float(b_tel.get("map_ms", 0.0)),
+            scout_ms=float(b_tel.get("scout_ms", 0.0)),
+            pose_x=brain.pose_tracker.x,
+            pose_y=brain.pose_tracker.y,
+            pose_yaw=brain.pose_tracker.yaw,
+        )
+        logger.record_frame_bytes(fb)
+        expected_pi_cmds[idx + 1] = {
+            "v_cmd": v_cmd,
+            "steer_deg": steer_deg,
+            "step_ms": step_ms,
+        }
+
+    logger.stop()
+
+    out_db = tmp_dir / "reconstructed.db"
+    summary = reconstruct_flog_to_db(logger.flog_path, str(out_db), steer_div_thresh_deg=2.0)
+    assert summary["total_frames"] == 60, f"Expected 60 frames, got {summary['total_frames']}"
+    assert summary["diverged_frames_count"] == 2, f"Expected 2 diverged frames, got {summary['diverged_frames_count']}"
+
+    reader = TelemetryLogReader(str(out_db))
+    try:
+        db_sum = reader.get_summary()
+        assert db_sum["total_frames"] == 60
+        assert db_sum["schema_version"] == 2
+
+        # Check active frame reconstruction richness & Pi 4 command preservation
+        f13 = reader.get_frame(13)  # idx=12 (diverged frame)
+        assert f13 is not None
+        assert math.isclose(f13["v_cmd"], expected_pi_cmds[13]["v_cmd"], abs_tol=1e-2)
+        assert math.isclose(f13["steer_cmd_deg"], expected_pi_cmds[13]["steer_deg"], abs_tol=0.1)
+        assert math.isclose(f13["step_ms"], expected_pi_cmds[13]["step_ms"], abs_tol=0.02)
+        assert f13.get("grid_data"), "Reconstructed frame missing grid_data"
+        assert f13.get("hazard_data"), "Reconstructed frame missing hazard_data"
+        assert len(f13.get("best_line", [])) > 0, "Reconstructed frame missing best_line"
+        assert len(f13.get("candidate_lines", [])) > 0, "Reconstructed frame missing candidate_lines"
+        assert isinstance(f13.get("shield"), dict) and "k1_left" in f13["shield"], "Missing shield branches"
+
+        # Verify web replay binary packet packing works cleanly on reconstructed frame
+        live_bin = build_live_binary_packet(f13)
+        assert live_bin[:4] == b"FOLK" and len(live_bin) > 232
+    finally:
+        reader.close()
+
+    # Verify tools/flight_analyzer.py parses the reconstructed DB cleanly
+    sess = FlightSession(out_db)
+    digest = sess.build_digest()
+    assert digest["session"]["total_frames"] == 60
+    diags = sess.run_diagnostics()
+    assert isinstance(diags, list)
+    episodes = sess.extract_episodes()
+    assert isinstance(episodes, list)
+    insp = sess.inspect_frame(25, include_radar=True)
+    assert "ascii_radar" in insp
+    print("  -> PASSED")
+
+
+def test_uart_bridge_skips_compensator_on_planner_path():
+    print("\n[Test 5] MCU_UART_Bridge skips ToFLatencyCompensator unless send_debug=True...")
+    bridge = MCU_UART_Bridge(main_port="none", tof_port="none")
+    calls = {"count": 0}
+    orig_comp = bridge.compensator.compensate_list
+
+    def _spy_comp(*args, **kwargs):
+        calls["count"] += 1
+        return orig_comp(*args, **kwargs)
+
+    bridge.compensator.compensate_list = _spy_comp
+    bridge.link_active["ESP32_ToF"] = True
+    bridge.last_rx_timestamp["ESP32_ToF"] = time.monotonic()
+
+    sent_pkts: List[int] = []
+
+    class _DummySock:
+        def sendto(self, data, addr):
+            sent_pkts.append(addr[1])
+
+    bridge.udp_sock = _DummySock()
+
+    # Ingesting a full ToF packet must NOT invoke compensator
+    ok = bridge._ingest_packet(MSG_ID_TOF_TELEM, {"distances_m": [1.0] * 16})
+    assert ok is True
+    assert calls["count"] == 0, f"Expected 0 compensator calls on _ingest_packet, got {calls['count']}"
+
+    # Dispatch when send_debug=False (recent _last_debug_dispatch) must NOT invoke compensator
+    now = time.monotonic()
+    bridge._last_debug_dispatch = now
+    bridge._dispatch_telemetry(now)
+    assert calls["count"] == 0, f"Expected 0 compensator calls when send_debug=False, got {calls['count']}"
+    assert sent_pkts == [9875]
+
+    # Dispatch when send_debug=True (>0.05s elapsed) MUST invoke compensator once
+    sent_pkts.clear()
+    bridge._dispatch_telemetry(now + 0.06)
+    assert calls["count"] == 1, f"Expected 1 compensator call when send_debug=True, got {calls['count']}"
+    assert sent_pkts == [9875, 9876]
+    print("  -> PASSED")
+
+
+def test_debug_server_hud_presence_and_flog_sessions(tmp_dir: Path):
+    print("\n[Test 6] debug_server HUD_ON/HUD_OFF signaling & .flog session listing...")
+    import debug_server as ds
+
+    sent_cmds: List[bytes] = []
+    orig_send = ds.send_planner_cmd
+    ds.send_planner_cmd = lambda b: sent_cmds.append(b) or True
+    orig_rec_dir = DBG_STATE.recordings_dir
+    orig_flog_path = DBG_STATE.flog_path
+    try:
+        sess_dir = tmp_dir / "srv_sessions"
+        logger = BinaryFlightLogger(output_dir=str(sess_dir), session_name="srvtest")
+        logger.start()
+        logger.record_frame_bytes(
+            pack_flog_frame(
+                step_counter=1,
+                ts_offset_s=0.0,
+                sim_time=0.0,
+                dt=1.0 / 60.0,
+                tof_ranges_m=[1.5] * 16,
+            )
+        )
+        logger.stop()
+
+        DBG_STATE.recordings_dir = str(sess_dir)
+        DBG_STATE.flog_path = logger.flog_path
+        DBG_STATE.ws_clients.clear()
+        DBG_STATE.last_http_live_poll = 0.0
+        DBG_STATE._hud_signaled_on = False
+
+        # No viewer -> HUD_OFF
+        assert DBG_STATE.has_live_viewer() is False
+
+        # Simulated WS client connect -> HUD_ON; disconnect -> HUD_OFF
+        s1, s2 = socket.socketpair()
+        try:
+            DBG_STATE.register_ws_client(s1)
+            assert DBG_STATE.has_ws_clients() is True
+            assert sent_cmds[-1] == b"HUD_ON\n"
+            DBG_STATE.unregister_ws_client(s1)
+            assert DBG_STATE.has_ws_clients() is False
+            assert sent_cmds[-1] == b"HUD_OFF\n"
+        finally:
+            s1.close()
+            s2.close()
+
+        # Verify _serve_sessions picks up .flog with exact frame count
+        captured: Dict[str, Any] = {}
+        handler = object.__new__(DebugHTTPRequestHandler)
+        handler._send_json = lambda data, code=200: captured.update({"data": data, "code": code})
+        handler._serve_sessions()
+        assert len(captured["data"]) == 1
+        assert captured["data"][0]["filename"].endswith(".flog")
+        assert captured["data"][0]["frames"] == 1
+        assert captured["data"][0]["is_current"] is True
+    finally:
+        ds.send_planner_cmd = orig_send
+        DBG_STATE.recordings_dir = orig_rec_dir
+        DBG_STATE.flog_path = orig_flog_path
+    print("  -> PASSED")
+
+
+def benchmark_core1_logging_overhead(tmp_dir: Path):
+    print("\n[Benchmark] Measuring Core 1 per-frame pack_flog_frame + queue push overhead (5,000 frames)...")
+    bench_dir = tmp_dir / "bench"
+    logger = BinaryFlightLogger(
+        output_dir=str(bench_dir),
+        session_name="bench",
+        queue_maxsize=8000,
+    )
+    logger.start()
+    tofs = [1.23] * 16
+    t0_st = [5] * 16
+    rpms = [1000.0, 1000.0, 1000.0, 1000.0]
+
+    times_us: List[float] = []
+    for i in range(5000):
+        t_s = time.perf_counter()
+        fb = pack_flog_frame(
+            step_counter=i + 1,
+            ts_offset_s=i * (1.0 / 60.0),
+            sim_time=i * (1.0 / 60.0),
+            dt=1.0 / 60.0,
+            tof_ranges_m=tofs,
+            tof_target0_status=t0_st,
+            v_est=2.0,
+            steer_actual_deg=5.0,
+            yaw_deg=45.0,
+            pitch_deg=1.0,
+            roll_deg=0.5,
+            gyro_z=0.1,
+            accel_fwd=0.2,
+            accel_lat=0.1,
+            rpms_cmd=rpms,
+            rpms_act=rpms,
+            servo_pulse_us=1510,
+            slip_state_id=0,
+            slip_ratio=0.01,
+            flags=0x067C,
+            v_cmd=2.1,
+            v_tgt=2.5,
+            steer_cmd_deg=5.5,
+            mode_id=8,
+            recovery_state_id=0,
+            winner_id=0,
+            shield_chosen_id=-1,
+            osqp_iters=10,
+            osqp_iters_alt=4,
+            step_ms=2.5,
+            plan_ms=1.1,
+            map_ms=0.2,
+            scout_ms=0.1,
+            pose_x=1.0,
+            pose_y=2.0,
+            pose_yaw=0.5,
+        )
+        logger.record_frame_bytes(fb)
+        times_us.append((time.perf_counter() - t_s) * 1e6)
+
+    logger.stop()
+    mean_us = statistics.mean(times_us)
+    p95_us = sorted(times_us)[int(0.95 * len(times_us))]
+    p99_us = sorted(times_us)[int(0.99 * len(times_us))]
+    max_us = max(times_us)
+    print(f"  Core 1 logging overhead: mean={mean_us:.2f} us, p95={p95_us:.2f} us, p99={p99_us:.2f} us, max={max_us:.2f} us")
+    assert mean_us < 250.0, f"Core 1 logging overhead too high: {mean_us:.2f} us"
+    print("  -> PASSED (sub-millisecond)")
+
+
+def main():
+    if SCRATCH_DIR.exists():
+        shutil.rmtree(SCRATCH_DIR, ignore_errors=True)
+    SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        test_binary_encode_decode_crc()
+        test_power_loss_truncation_and_corruption_recovery(SCRATCH_DIR)
+        test_full_reconstruction_and_flight_analyzer(SCRATCH_DIR)
+        test_uart_bridge_skips_compensator_on_planner_path()
+        test_debug_server_hud_presence_and_flog_sessions(SCRATCH_DIR)
+        benchmark_core1_logging_overhead(SCRATCH_DIR)
+        print("\nALL FLOG PIPELINE TESTS & BENCHMARKS PASSED!")
+    finally:
+        shutil.rmtree(SCRATCH_DIR, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

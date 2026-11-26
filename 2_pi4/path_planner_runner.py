@@ -47,6 +47,14 @@ for d in (BRAIN_DIR, CONTROLLERS_DIR, os.path.join(CURR_DIR, "brain")):
 from core_manager import set_core_affinity, set_process_priority, get_core_affinity
 from brain import AutonomousBrain, SENSOR_NAMES
 from mcu_telemetry_protocol import encode_motion_command
+from flog_logger import (
+    BinaryFlightLogger,
+    FlogFlag,
+    pack_flog_frame,
+    encode_mode_id,
+    encode_recovery_state_id,
+    encode_slip_state_id,
+)
 from brain.planner_config import (
     GRID_X_MIN,
     GRID_X_MAX,
@@ -63,8 +71,8 @@ TARGET_HZ = 60.0
 DT_STEP = 1.0 / TARGET_HZ
 LINK_TIMEOUT_S = 0.25  # 250ms link-loss failsafe (matches MCU bridge & ESP32-STM32)
 BRAKE_DURATION_S = 2.0  # Active braking hold duration before disabling motor drivers
-TELEM_HZ = 60.0
-TELEM_DECIMATION = int(round(TARGET_HZ / TELEM_HZ))  # Full 60 Hz for flight recorder; debug_server throttles live WS to 20 Hz
+HUD_TELEM_DECIMATION = 4     # 15 Hz live HUD stream only while browser client is attached
+HEARTBEAT_DECIMATION = 30    # 2 Hz lean status heartbeat when no live browser client is attached
 DEBUG_UDP_PORT = int(os.environ.get("DEBUG_UDP_PORT", 9876))
 DEBUG_UDP_HOST = os.environ.get("DEBUG_UDP_HOST", "127.0.0.1")
 SENSOR_UDP_PORT = int(os.environ.get("SENSOR_UDP_PORT", 9875))
@@ -106,6 +114,10 @@ def run_path_planner():
     # 2. Initialize Shared Autonomous Brain (C++ Costmap, Gap Scout, Curvilinear SL-MPC, Recovery & Watchdog)
     print(f"[Planner Core 1] Initializing Shared Autonomous Brain...")
     brain = AutonomousBrain()
+
+    # 2b. Initialize Power-Kill-Safe Binary Flight Logger (.flog)
+    flog_logger = BinaryFlightLogger(target_hz=TARGET_HZ)
+    flog_logger.start()
 
     # 3. Setup Non-Blocking Sockets
     target_addr = (DEBUG_UDP_HOST, DEBUG_UDP_PORT)
@@ -177,8 +189,10 @@ def run_path_planner():
     planner_running = False
     was_mcu_main_connected = False
     was_driving_links_ok = False
+    was_logging_active = False
     prev_drive_mode_tag = "NONE"
     brake_until = 0.0
+    hud_active_until = 0.0
 
     live_tof_list: List[float] = [0.0] * 16
     has_live_sensor_feed = False
@@ -246,6 +260,10 @@ def run_path_planner():
                                 brake_until = 0.0
                                 dispatch_stop_hw()
                                 print("[Planner Core 1] ⏹ STOPPED (Line calc stopped, motors disabled, servo centered)")
+                    elif p_cmd == "HUD_ON":
+                        hud_active_until = time.monotonic() + 3.0
+                    elif p_cmd == "HUD_OFF":
+                        hud_active_until = 0.0
                 except (BlockingIOError, socket.error):
                     break
                 except Exception:
@@ -367,10 +385,13 @@ def run_path_planner():
 
             # 2. Execute Shared Autonomous Brain Step (only when started AND Main, ToF & STM32 links are live)
             driving_links_ok = has_live_sensor_feed and mcu_main_now and axles_ok
+            hud_attached = (now_mono < hud_active_until)
+            need_full_telem = hud_attached and (step_counter % HUD_TELEM_DECIMATION == 0)
+            brain_stepped = False
             if planner_running and driving_links_ok:
                 was_driving_links_ok = True
+                brain_stepped = True
                 steer_rad = math.radians(steer_actual_deg)
-                need_full_telem = (step_counter % TELEM_DECIMATION == 0)
                 v_cmd, steer_cmd_rad, brain_telem = brain.step(
                     tof_readings=live_tof_list,
                     v_est=v_actual,
@@ -419,7 +440,9 @@ def run_path_planner():
                 brain_telem = {
                     "mode": mode_str,
                     "status": status_str,
+                    "recovery_state": "STANDBY" if not planner_running else "OFFLINE",
                     "v_cmd": 0.0,
+                    "v_tgt": 0.0,
                     "steer_cmd_deg": 0.0,
                     "plan_ms": 0.0,
                     "map_ms": 0.0,
@@ -428,6 +451,9 @@ def run_path_planner():
                     "osqp_iters_alt": 0,
                     "iters_prim": 0,
                     "iters_alt": 0,
+                    "winner_id": 0,
+                    "is_wrong_way": False,
+                    "is_on_ramp": False,
                     "step_ms": 0.0,
                     "best_line": [],
                     "candidate_lines": [],
@@ -435,6 +461,7 @@ def run_path_planner():
                     "corridor_left": [],
                     "corridor_right": [],
                     "targets": [],
+                    "shield": {},
                 }
 
             # 3. Motion Command Uplink: Dispatch binary packet to ESP32 Main via MCU UART Bridge
@@ -452,75 +479,182 @@ def run_path_planner():
             # True closed-loop control actuation latency (from ToF receipt to command dispatch)
             t_ctrl_ms = (time.perf_counter() - t_step_start) * 1000.0
 
-            # 4. Compose & Dispatch Telemetry at exact 20 Hz (every 3rd 60 Hz step)
-            if step_counter % TELEM_DECIMATION == 0:
-                telemetry = dict(brain_telem)
+            # 3b. Ultra-Lightweight 60 Hz Binary Flight Logging (.flog)
+            active_log = (
+                planner_running
+                or (run_mode_val == 1)
+                or abs(v_cmd) > 0.01
+                or abs(v_actual) > 0.05
+                or (os.environ.get("FLOG_RECORD_IDLE") == "1")
+            )
+            if active_log or was_logging_active:
+                shield_dict = brain_telem.get("shield") if isinstance(brain_telem.get("shield"), dict) else {}
+                flog_flags = 0
+                if flags_dict.get("override_active"):
+                    flog_flags |= FlogFlag.OVERRIDE_ACTIVE
+                if flags_dict.get("fake_data"):
+                    flog_flags |= FlogFlag.FAKE_DATA
+                if flags_dict.get("imu_online"):
+                    flog_flags |= FlogFlag.IMU_ONLINE
+                if stm32_front_now:
+                    flog_flags |= FlogFlag.STM32_FRONT
+                if stm32_rear_now:
+                    flog_flags |= FlogFlag.STM32_REAR
+                if mcu_main_now:
+                    flog_flags |= FlogFlag.MCU_MAIN_CONNECTED
+                if has_live_sensor_feed:
+                    flog_flags |= FlogFlag.MCU_TOF_CONNECTED
+                if last_tof_pkt and last_tof_pkt.get("tof_front_ok", True):
+                    flog_flags |= FlogFlag.TOF_FRONT_OK
+                if has_imu_yaw:
+                    flog_flags |= FlogFlag.HAS_IMU_YAW
+                if planner_running:
+                    flog_flags |= FlogFlag.PLANNER_RUNNING
+                if brain_stepped:
+                    flog_flags |= FlogFlag.BRAIN_STEPPED
+                if brain_telem.get("is_wrong_way"):
+                    flog_flags |= FlogFlag.IS_WRONG_WAY
+                if brain_telem.get("is_on_ramp"):
+                    flog_flags |= FlogFlag.IS_ON_RAMP
+                if shield_dict.get("active"):
+                    flog_flags |= FlogFlag.SHIELD_ACTIVE
+                if shield_dict.get("reverse_suggested"):
+                    flog_flags |= FlogFlag.SHIELD_REVERSE
+                if run_mode_val == 1:
+                    flog_flags |= FlogFlag.RUN_MODE_ENABLED
+
+                has_chassis = bool(active_mcu and "rpms_act" in active_mcu)
+                t0_st = last_tof_pkt.get("tof_target0_status") if (has_live_sensor_feed and last_tof_pkt) else None
+                raw_sc = shield_dict.get("chosen_id")
+                shield_chosen_id = int(raw_sc) if raw_sc is not None else -1
+
+                flog_bytes = pack_flog_frame(
+                    step_counter=step_counter,
+                    ts_offset_s=time.time() - flog_logger.session_start_timestamp,
+                    sim_time=sim_time,
+                    dt=DT_STEP,
+                    tof_ranges_m=live_tof_list if has_live_sensor_feed else (0.0,) * 16,
+                    tof_target0_status=t0_st,
+                    v_est=v_actual,
+                    steer_actual_deg=steer_actual_deg,
+                    yaw_deg=yaw_deg,
+                    pitch_deg=pitch_deg,
+                    roll_deg=roll_deg,
+                    gyro_z=gyro_z,
+                    accel_fwd=float(active_mcu.get("accel_fwd", 0.0)) if has_chassis else 0.0,
+                    accel_lat=float(active_mcu.get("accel_lat", 0.0)) if has_chassis else 0.0,
+                    rpms_cmd=active_mcu.get("rpms_cmd") if has_chassis else None,
+                    rpms_act=active_mcu.get("rpms_act") if has_chassis else None,
+                    servo_pulse_us=int(active_mcu.get("servo_pulse_us", 1510)) if has_chassis else 1510,
+                    slip_state_id=encode_slip_state_id(active_mcu.get("slip_state", "NORMAL") if has_chassis else "OFFLINE"),
+                    slip_ratio=float(active_mcu.get("slip_ratio", 0.0)) if has_chassis else 0.0,
+                    flags=flog_flags,
+                    v_cmd=v_cmd,
+                    v_tgt=float(brain_telem.get("v_tgt", v_cmd)),
+                    steer_cmd_deg=steer_cmd_deg,
+                    mode_id=encode_mode_id(brain_telem.get("mode")),
+                    recovery_state_id=encode_recovery_state_id(brain_telem.get("recovery_state")),
+                    winner_id=int(brain_telem.get("winner_id", 0)),
+                    shield_chosen_id=shield_chosen_id,
+                    osqp_iters=int(brain_telem.get("osqp_iters", 0)),
+                    osqp_iters_alt=int(brain_telem.get("osqp_iters_alt", 0)),
+                    step_ms=t_ctrl_ms,
+                    plan_ms=float(brain_telem.get("plan_ms", 0.0)),
+                    map_ms=float(brain_telem.get("map_ms", 0.0)),
+                    scout_ms=float(brain_telem.get("scout_ms", 0.0)),
+                    pose_x=brain.pose_tracker.x,
+                    pose_y=brain.pose_tracker.y,
+                    pose_yaw=brain.pose_tracker.yaw,
+                )
+                flog_logger.record_frame_bytes(flog_bytes)
+            was_logging_active = active_log
+
+            # 4. Compose & Dispatch HUD Telemetry (15 Hz when browser attached, else 2 Hz lean status heartbeat)
+            if need_full_telem or (not hud_attached and step_counter % HEARTBEAT_DECIMATION == 0):
+                if need_full_telem:
+                    telemetry = dict(brain_telem)
+                else:
+                    telemetry = {
+                        "mode": brain_telem.get("mode", "STOPPED"),
+                        "status": brain_telem.get("status", "OFFLINE"),
+                        "v_cmd": round(float(v_cmd), 2),
+                        "steer_cmd_deg": round(float(steer_cmd_deg), 1),
+                    }
                 telemetry["time_step"] = step_counter
                 telemetry["timestamp"] = time.time()
                 telemetry["sim_time"] = round(sim_time, 3)
                 telemetry["v_real"] = round(v_actual, 2)
                 telemetry["v_est"] = round(v_actual, 3)
                 telemetry["steer_actual_deg"] = round(steer_actual_deg, 1)
+                telemetry["flog_session_id"] = flog_logger.session_id
+                telemetry["flog_path"] = flog_logger.flog_path
+                telemetry["flog_frames"] = flog_logger.total_frames_recorded
+                telemetry["flog_dropped"] = flog_logger.dropped_frames
+                telemetry["flog_bytes"] = flog_logger.total_bytes_written
 
-                if active_mcu and "rpms_act" in active_mcu:
-                    telemetry["rpms_cmd"] = active_mcu.get("rpms_cmd", [0, 0, 0, 0])
-                    telemetry["rpms_act"] = active_mcu.get("rpms_act", [0, 0, 0, 0])
-                    telemetry["yaw_deg"] = float(active_mcu.get("yaw_deg", 0.0))
-                    telemetry["pitch_deg"] = float(active_mcu.get("pitch_deg", 0.0))
-                    telemetry["roll_deg"] = float(active_mcu.get("roll_deg", 0.0))
-                    telemetry["gyro_z"] = round(gyro_z, 3)
-                    telemetry["accel_fwd"] = float(active_mcu.get("accel_fwd", 0.0))
-                    telemetry["accel_lat"] = float(active_mcu.get("accel_lat", 0.0))
-                    telemetry["slip_state"] = str(active_mcu.get("slip_state", "NORMAL"))
-                    telemetry["slip_ratio"] = float(active_mcu.get("slip_ratio", 0.0))
-                    telemetry["servo_pulse_us"] = int(active_mcu.get("servo_pulse_us", 1565))
-                    telemetry["flags"] = dict(active_mcu.get("flags", {}))
-                    telemetry["mcu_msg"] = active_mcu.get("mcu_msg", "")
-                    telemetry["mcu_log"] = active_mcu.get("mcu_log", [])
-                    telemetry["mcu_main_connected"] = bool(active_mcu.get("mcu_main_connected", False))
-                    telemetry["mcu_tof_connected"] = bool(active_mcu.get("mcu_tof_connected", has_live_sensor_feed))
-                    telemetry["mcu_main_port"] = str(active_mcu.get("mcu_main_port", ""))
-                    telemetry["mcu_tof_port"] = str(active_mcu.get("mcu_tof_port", ""))
-                else:
-                    telemetry["rpms_cmd"] = [0, 0, 0, 0]
-                    telemetry["rpms_act"] = [0, 0, 0, 0]
-                    telemetry["yaw_deg"] = 0.0
-                    telemetry["pitch_deg"] = 0.0
-                    telemetry["roll_deg"] = 0.0
-                    telemetry["gyro_z"] = 0.0
-                    telemetry["accel_fwd"] = 0.0
-                    telemetry["accel_lat"] = 0.0
-                    telemetry["slip_state"] = "OFFLINE"
-                    telemetry["slip_ratio"] = 0.0
-                    telemetry["servo_pulse_us"] = 1565
-                    telemetry["flags"] = {"fake_data": False, "standalone_sim": False}
-                    telemetry["mcu_msg"] = ""
-                    telemetry["mcu_log"] = []
-                    telemetry["mcu_main_connected"] = False
-                    telemetry["mcu_tof_connected"] = bool(has_live_sensor_feed)
-                    telemetry["mcu_main_port"] = ""
-                    telemetry["mcu_tof_port"] = str(last_tof_pkt.get("mcu_tof_port", "")) if last_tof_pkt else ""
+                if need_full_telem:
+                    if active_mcu and "rpms_act" in active_mcu:
+                        telemetry["rpms_cmd"] = active_mcu.get("rpms_cmd", [0, 0, 0, 0])
+                        telemetry["rpms_act"] = active_mcu.get("rpms_act", [0, 0, 0, 0])
+                        telemetry["yaw_deg"] = float(active_mcu.get("yaw_deg", 0.0))
+                        telemetry["pitch_deg"] = float(active_mcu.get("pitch_deg", 0.0))
+                        telemetry["roll_deg"] = float(active_mcu.get("roll_deg", 0.0))
+                        telemetry["gyro_z"] = round(gyro_z, 3)
+                        telemetry["accel_fwd"] = float(active_mcu.get("accel_fwd", 0.0))
+                        telemetry["accel_lat"] = float(active_mcu.get("accel_lat", 0.0))
+                        telemetry["slip_state"] = str(active_mcu.get("slip_state", "NORMAL"))
+                        telemetry["slip_ratio"] = float(active_mcu.get("slip_ratio", 0.0))
+                        telemetry["servo_pulse_us"] = int(active_mcu.get("servo_pulse_us", 1565))
+                        telemetry["flags"] = dict(active_mcu.get("flags", {}))
+                        telemetry["mcu_msg"] = active_mcu.get("mcu_msg", "")
+                        telemetry["mcu_log"] = active_mcu.get("mcu_log", [])
+                        telemetry["mcu_main_connected"] = bool(active_mcu.get("mcu_main_connected", False))
+                        telemetry["mcu_tof_connected"] = bool(active_mcu.get("mcu_tof_connected", has_live_sensor_feed))
+                        telemetry["mcu_main_port"] = str(active_mcu.get("mcu_main_port", ""))
+                        telemetry["mcu_tof_port"] = str(active_mcu.get("mcu_tof_port", ""))
+                    else:
+                        telemetry["rpms_cmd"] = [0, 0, 0, 0]
+                        telemetry["rpms_act"] = [0, 0, 0, 0]
+                        telemetry["yaw_deg"] = 0.0
+                        telemetry["pitch_deg"] = 0.0
+                        telemetry["roll_deg"] = 0.0
+                        telemetry["gyro_z"] = 0.0
+                        telemetry["accel_fwd"] = 0.0
+                        telemetry["accel_lat"] = 0.0
+                        telemetry["slip_state"] = "OFFLINE"
+                        telemetry["slip_ratio"] = 0.0
+                        telemetry["servo_pulse_us"] = 1565
+                        telemetry["flags"] = {"fake_data": False, "standalone_sim": False}
+                        telemetry["mcu_msg"] = ""
+                        telemetry["mcu_log"] = []
+                        telemetry["mcu_main_connected"] = False
+                        telemetry["mcu_tof_connected"] = bool(has_live_sensor_feed)
+                        telemetry["mcu_main_port"] = ""
+                        telemetry["mcu_tof_port"] = str(last_tof_pkt.get("mcu_tof_port", "")) if last_tof_pkt else ""
 
-                telemetry["tof_ranges_raw"] = [round(v, 3) for v in live_tof_list] if has_live_sensor_feed else [0.0] * 16
-                if has_live_sensor_feed and last_tof_pkt:
-                    for tk in (
-                        "tof_target0_mm",
-                        "tof_target1_mm",
-                        "tof_target0_status",
-                        "tof_target1_status",
-                        "tof_front_ok",
-                        "tof_sensor_online",
-                    ):
-                        if tk in last_tof_pkt:
-                            telemetry[tk] = last_tof_pkt[tk]
+                    telemetry["tof_ranges_raw"] = [round(v, 3) for v in live_tof_list] if has_live_sensor_feed else [0.0] * 16
+                    if has_live_sensor_feed and last_tof_pkt:
+                        for tk in (
+                            "tof_target0_mm",
+                            "tof_target1_mm",
+                            "tof_target0_status",
+                            "tof_target1_status",
+                            "tof_front_ok",
+                            "tof_sensor_online",
+                        ):
+                            if tk in last_tof_pkt:
+                                telemetry[tk] = last_tof_pkt[tk]
+                    else:
+                        telemetry["tof_target0_mm"] = [0] * 16
+                        telemetry["tof_target1_mm"] = [0] * 16
+                        telemetry["tof_target0_status"] = [255] * 16
+                        telemetry["tof_target1_status"] = [255] * 16
+                    telemetry["grid_shape"] = [int(s) for s in brain.costmap.shape]
+                    telemetry["grid_bounds"] = [GRID_X_MIN, GRID_X_MAX, GRID_Y_MIN, GRID_Y_MAX]
                 else:
-                    telemetry["tof_target0_mm"] = [0] * 16
-                    telemetry["tof_target1_mm"] = [0] * 16
-                    telemetry["tof_target0_status"] = [255] * 16
-                    telemetry["tof_target1_status"] = [255] * 16
+                    telemetry["flags"] = dict(flags_dict)
+
                 telemetry["step_ms"] = round(t_ctrl_ms, 2)
-                telemetry["grid_shape"] = [int(s) for s in brain.costmap.shape]
-                telemetry["grid_bounds"] = [GRID_X_MIN, GRID_X_MAX, GRID_Y_MIN, GRID_Y_MAX]
                 telemetry["planner_running"] = planner_running
                 if not isinstance(telemetry.get("flags"), dict):
                     telemetry["flags"] = {}
@@ -547,6 +681,14 @@ def run_path_planner():
         print("\n[Planner Core 1] Stopped by user.")
     finally:
         dispatch_stop_hw()
+        try:
+            flog_logger.stop()
+        except Exception:
+            pass
+        try:
+            telem_queue.put_nowait(None)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

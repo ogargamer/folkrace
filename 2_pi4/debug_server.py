@@ -51,6 +51,7 @@ except Exception:
 
 from core_manager import set_core_affinity, get_core_affinity, get_system_cpu_stats
 from debug_recorder import TelemetryFlightRecorder, TelemetryLogReader
+from flog_logger import get_flog_frame_count
 from auto_servo_center import AutoServoCenterCalibrator
 
 PORT_HTTP = 8080
@@ -145,6 +146,15 @@ class DebugServerState:
         self._hz_counter = 0
         self._last_hz_calc = time.time()
         self.recorder: Optional[TelemetryFlightRecorder] = None
+        self.recordings_dir: str = os.path.join(CURR_DIR, "data", "recordings")
+        self.flog_session_id: str = ""
+        self.flog_path: str = ""
+        self.flog_frames: int = 0
+        self.flog_dropped: int = 0
+        self.flog_bytes: int = 0
+        self.last_http_live_poll: float = 0.0
+        self._hud_signaled_on: bool = False
+        self._last_hud_ping: float = 0.0
         # Forward targets registered dynamically by connecting client IPs
         self.forward_targets: Set[Tuple[str, int]] = set()
         # Fast cached binary & JSON representations (zero redundant work across requests)
@@ -268,10 +278,37 @@ class DebugServerState:
     def register_ws_client(self, sock: socket.socket):
         with self.ws_lock:
             self.ws_clients.add(sock)
+        self.sync_hud_presence(force=True)
 
     def unregister_ws_client(self, sock: socket.socket):
         with self.ws_lock:
             self.ws_clients.discard(sock)
+        self.sync_hud_presence(force=True)
+
+    def has_ws_clients(self) -> bool:
+        with self.ws_lock:
+            return len(self.ws_clients) > 0
+
+    def has_live_viewer(self, now: Optional[float] = None) -> bool:
+        t_now = time.time() if now is None else now
+        if self.has_ws_clients():
+            return True
+        return self.last_http_live_poll > 0.0 and (t_now - self.last_http_live_poll) <= 2.5
+
+    def sync_hud_presence(self, force: bool = False) -> bool:
+        """Signals Core 1 planner via HUD_ON / HUD_OFF so full_telemetry is only built when a client watches."""
+        now = time.time()
+        active = self.has_live_viewer(now)
+        if active:
+            if force or (not self._hud_signaled_on) or ((now - self._last_hud_ping) >= 1.0):
+                self._hud_signaled_on = True
+                self._last_hud_ping = now
+                send_planner_cmd(b"HUD_ON\n")
+        elif self._hud_signaled_on or force:
+            self._hud_signaled_on = False
+            self._last_hud_ping = 0.0
+            send_planner_cmd(b"HUD_OFF\n")
+        return active
 
     def broadcast_ws_binary(self, payload: bytes):
         """Asynchronously dispatches live binary frame without stalling UDP listener."""
@@ -353,7 +390,11 @@ class DebugServerState:
             return self.latest_pkt
 
     def _get_total_recorded_frames(self) -> int:
-        return self.recorder.total_frames_recorded if self.recorder else self.total_frames_received
+        if self.recorder:
+            return self.recorder.total_frames_recorded
+        if self.flog_frames > 0:
+            return self.flog_frames
+        return self.total_frames_received
 
     def get_cached_bin(self) -> bytes:
         if self._cached_bin is None:
@@ -865,28 +906,54 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
     def _serve_status(self):
         stats = get_system_cpu_stats()
         now = time.time()
+        rec_dir = STATE.recorder.output_dir if STATE.recorder else STATE.recordings_dir
+        active_log_path = STATE.recorder.db_path if STATE.recorder else STATE.flog_path
         if (now - STATE._last_disk_check) >= 5.0:
             STATE._last_disk_check = now
             try:
-                disk_total, disk_used, disk_free = shutil.disk_usage(STATE.recorder.output_dir if STATE.recorder else CURR_DIR)
+                _, _, disk_free = shutil.disk_usage(rec_dir if os.path.exists(rec_dir) else CURR_DIR)
                 STATE._cached_disk_free = round(disk_free / (1024**3), 2)
             except Exception:
                 pass
-            if STATE.recorder and os.path.exists(STATE.recorder.db_path):
+            if active_log_path and os.path.exists(active_log_path):
                 try:
-                    STATE._cached_db_size = round(os.path.getsize(STATE.recorder.db_path) / (1024 * 1024), 2)
+                    STATE._cached_db_size = round(os.path.getsize(active_log_path) / (1024 * 1024), 2)
                 except Exception:
                     pass
+            elif STATE.flog_bytes > 0:
+                STATE._cached_db_size = round(STATE.flog_bytes / (1024 * 1024), 2)
+
+        if STATE.recorder:
+            session_id = STATE.recorder.session_id
+            min_frame_id = getattr(STATE.recorder, "min_frame_id", 1)
+            total_recorded = STATE.recorder.total_frames_recorded
+            dropped_frames = STATE.recorder.dropped_frames
+            pruned_frames = STATE.recorder.pruned_frames_count
+            driving_seconds = round(STATE.recorder.total_driving_seconds, 1)
+            driving_minutes = round(STATE.recorder.total_driving_seconds / 60.0, 1)
+            max_buffer_minutes = round((STATE.recorder.max_driving_seconds / 60.0), 1)
+            recorder_mode = "sqlite"
+        else:
+            session_id = STATE.flog_session_id or "none"
+            min_frame_id = 1
+            total_recorded = STATE.flog_frames
+            dropped_frames = STATE.flog_dropped
+            pruned_frames = 0
+            driving_seconds = round(total_recorded / 60.0, 1)
+            driving_minutes = round(driving_seconds / 60.0, 1)
+            max_buffer_minutes = 0.0
+            recorder_mode = "flog"
 
         data = {
-            "session_id": STATE.recorder.session_id if STATE.recorder else "none",
-            "min_frame_id": getattr(STATE.recorder, "min_frame_id", 1) if STATE.recorder else 1,
-            "total_recorded": STATE.recorder.total_frames_recorded if STATE.recorder else 0,
-            "dropped_frames": STATE.recorder.dropped_frames if STATE.recorder else 0,
-            "pruned_frames": STATE.recorder.pruned_frames_count if STATE.recorder else 0,
-            "driving_seconds": round(STATE.recorder.total_driving_seconds, 1) if STATE.recorder else 0.0,
-            "driving_minutes": round(STATE.recorder.total_driving_seconds / 60.0, 1) if STATE.recorder else 0.0,
-            "max_buffer_minutes": round((STATE.recorder.max_driving_seconds / 60.0), 1) if STATE.recorder else 30.0,
+            "session_id": session_id,
+            "recorder_mode": recorder_mode,
+            "min_frame_id": min_frame_id,
+            "total_recorded": total_recorded,
+            "dropped_frames": dropped_frames,
+            "pruned_frames": pruned_frames,
+            "driving_seconds": driving_seconds,
+            "driving_minutes": driving_minutes,
+            "max_buffer_minutes": max_buffer_minutes,
             "file_size_mb": STATE._cached_db_size,
             "disk_free_gb": STATE._cached_disk_free,
             "temp_c": stats.get("temp_c", 0.0),
@@ -899,6 +966,8 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
         self._send_json(data)
 
     def _serve_live(self):
+        STATE.last_http_live_poll = time.time()
+        STATE.sync_hud_presence()
         with STATE.lock:
             body = STATE.get_cached_json()
         self.send_response(200)
@@ -910,6 +979,8 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _serve_live_bin(self):
+        STATE.last_http_live_poll = time.time()
+        STATE.sync_hud_presence()
         with STATE.lock:
             body = STATE.get_cached_bin()
         self.send_response(200)
@@ -963,21 +1034,24 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
         self._send_json(anoms)
 
     def _serve_sessions(self):
-        if not STATE.recorder or not os.path.isdir(STATE.recorder.output_dir):
+        rec_dir = STATE.recorder.output_dir if STATE.recorder else STATE.recordings_dir
+        if not rec_dir or not os.path.isdir(rec_dir):
             self._send_json([])
             return
-        cur_name = os.path.basename(STATE.recorder.db_path)
+        cur_name = os.path.basename(STATE.recorder.db_path) if STATE.recorder else (os.path.basename(STATE.flog_path) if STATE.flog_path else "")
         candidates = []
-        for fname in os.listdir(STATE.recorder.output_dir):
-            if not fname.endswith(".db"):
+        for fname in os.listdir(rec_dir):
+            if not fname.endswith((".flog", ".db")):
                 continue
-            fpath = os.path.join(STATE.recorder.output_dir, fname)
+            fpath = os.path.join(rec_dir, fname)
             if not os.path.isfile(fpath):
                 continue
             try:
                 st = os.stat(fpath)
-                wal_path = fpath + "-wal"
-                wal_size = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+                wal_size = 0
+                if fname.endswith(".db"):
+                    wal_path = fpath + "-wal"
+                    wal_size = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
                 candidates.append((st.st_mtime, st.st_size + wal_size, fname, fpath))
             except Exception:
                 pass
@@ -987,9 +1061,12 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
         for mtime, total_size, fname, fpath in candidates[:12]:
             frames = 0
             try:
-                reader = TelemetryLogReader(fpath)
-                _, _, frames = reader.get_frame_bounds()
-                reader.close()
+                if fname.endswith(".flog"):
+                    frames = get_flog_frame_count(fpath)
+                else:
+                    reader = TelemetryLogReader(fpath)
+                    _, _, frames = reader.get_frame_bounds()
+                    reader.close()
             except Exception:
                 pass
             sessions.append({
@@ -997,28 +1074,52 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 "size_bytes": total_size,
                 "mtime": mtime,
                 "frames": int(frames or 0),
-                "is_current": fname == cur_name,
+                "is_current": bool(cur_name and fname == cur_name),
             })
         self._send_json(sessions)
 
     def _serve_download(self, query: Optional[Dict[str, List[str]]] = None):
-        if not STATE.recorder:
-            self.send_error(404, "Recorder not initialized")
-            return
-
-        target_path = STATE.recorder.db_path
+        rec_dir = STATE.recorder.output_dir if STATE.recorder else STATE.recordings_dir
+        target_path = ""
         if query and "file" in query and query["file"]:
             req_name = os.path.basename(query["file"][0])
-            if not req_name.endswith(".db"):
+            if not req_name.endswith((".flog", ".db")):
                 self.send_error(400, "Invalid session filename")
                 return
-            target_path = os.path.join(STATE.recorder.output_dir, req_name)
+            target_path = os.path.join(rec_dir, req_name)
+        elif STATE.flog_path and os.path.exists(STATE.flog_path):
+            target_path = STATE.flog_path
+        elif STATE.recorder and os.path.exists(STATE.recorder.db_path):
+            target_path = STATE.recorder.db_path
+        elif os.path.isdir(rec_dir):
+            cand = [
+                os.path.join(rec_dir, f)
+                for f in os.listdir(rec_dir)
+                if f.endswith((".flog", ".db")) and os.path.isfile(os.path.join(rec_dir, f))
+            ]
+            if cand:
+                cand.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                target_path = cand[0]
 
-        if not os.path.exists(target_path):
+        if not target_path or not os.path.exists(target_path):
             self.send_error(404, "Recording not found")
             return
 
         filename = os.path.basename(target_path)
+        if filename.endswith(".flog"):
+            try:
+                with open(target_path, "rb") as f:
+                    content = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+            except Exception as e:
+                self.send_error(500, f"Error sending file: {e}")
+            return
+
         tmp_path = None
         try:
             # Use sqlite3.backup() so frames still buffered in the WAL (-wal)
@@ -1106,7 +1207,7 @@ def udp_listener_worker():
                 STATE._hz_counter = 0
                 STATE._last_hz_calc = now
 
-            is_planner = ("best_line" in pkt) or ("plan_ms" in pkt) or ("corridor_left" in pkt)
+            is_planner = ("best_line" in pkt) or ("plan_ms" in pkt) or ("corridor_left" in pkt) or ("flog_session_id" in pkt)
             tof_diag_keys = (
                 "tof_target0_mm",
                 "tof_target1_mm",
@@ -1132,9 +1233,14 @@ def udp_listener_worker():
                 "esp_servo_center_us",
                 "esp_servo_trim_us",
             )
-            has_attached_tof_diag = False
 
             with STATE.lock:
+                if "flog_session_id" in pkt:
+                    STATE.flog_session_id = str(pkt.get("flog_session_id") or "")
+                    STATE.flog_path = str(pkt.get("flog_path") or "")
+                    STATE.flog_frames = int(pkt.get("flog_frames") or 0)
+                    STATE.flog_dropped = int(pkt.get("flog_dropped") or 0)
+                    STATE.flog_bytes = int(pkt.get("flog_bytes") or 0)
                 if pkt.get("esp_servo_center_us") is not None:
                     try:
                         esp_c = float(pkt["esp_servo_center_us"])
@@ -1159,7 +1265,6 @@ def udp_listener_worker():
                         for tk, tv in tof_diag_cache.items():
                             if tk not in pkt:
                                 pkt[tk] = tv
-                                has_attached_tof_diag = True
                     STATE.latest_pkt = dict(pkt)
                     STATE.last_planner_pkt_time = now
                     planner_active = True
@@ -1168,7 +1273,6 @@ def udp_listener_worker():
                     STATE.latest_pkt = dict(pkt)
                 else:
                     # Planner is active: copy before merging non-ToF live chassis/link status fields
-                    # so queued recorder dicts are never mutated in-place.
                     updated = dict(STATE.latest_pkt)
                     for k in planner_merge_keys:
                         if k in pkt:
@@ -1177,25 +1281,22 @@ def udp_listener_worker():
 
                 STATE.last_pkt_time = now
                 STATE.invalidate_caches()
-                bin_data = STATE.get_cached_bin() if is_planner else None
+                should_ws_push = (
+                    is_planner
+                    and STATE.has_ws_clients()
+                    and (now - getattr(STATE, "_last_ws_push", 0.0) >= 0.066)
+                )
+                bin_data = STATE.get_cached_bin() if should_ws_push else None
 
-            # Push live binary frame to connected WebSockets (throttled to ~20 Hz to save Wi-Fi bandwidth;
-            # full 60 Hz telemetry is still recorded locally on SD card for offline review)
-            if bin_data and (now - getattr(STATE, "_last_ws_push", 0.0) >= 0.05):
+            STATE.sync_hud_presence()
+
+            # Push live binary frame to connected WebSockets (throttled to ~15 Hz, only when browser attached)
+            if bin_data:
                 STATE._last_ws_push = now
                 STATE.broadcast_ws_binary(bin_data)
 
-            # Non-blocking write to Flight Recorder (skip idle STOPPED/STANDBY/OFFLINE frames when stationary)
-            if STATE.recorder:
-                eff_mode = str(pkt.get("mode") or STATE.latest_pkt.get("mode") or "").upper()
-                v_cmd_val = abs(float(pkt.get("v_cmd", STATE.latest_pkt.get("v_cmd", 0.0))))
-                v_real_val = abs(float(pkt.get("v_real", pkt.get("v_est", 0.0))))
-                is_idle_stopped = (eff_mode in ("STOPPED", "STANDBY", "OFFLINE")) and v_cmd_val < 0.01 and v_real_val < 0.05
-                if not is_idle_stopped and (is_planner or (not planner_active and (now - getattr(STATE, "_last_db_record", 0.0) >= 0.05))):
-                    STATE._last_db_record = now
-                    STATE.recorder.record_frame(pkt, raw_bytes=None if has_attached_tof_diag else data)
-
         except socket.timeout:
+            STATE.sync_hud_presence()
             continue
         except Exception as e:
             # Drop bad packets without crashing
@@ -1216,10 +1317,11 @@ def run_debug_server():
     # 1. HARD HARDWARE ISOLATION: Pin strictly to Core 2 (or 2+3 for I/O)
     set_core_affinity({2, 3}, "DebugServer")
 
-    # 2. Initialize Flight Recorder
+    # 2. Configure recordings directory (Core 1 records append-only .flog directly)
     recordings_dir = os.path.join(CURR_DIR, "data", "recordings")
-    STATE.recorder = TelemetryFlightRecorder(output_dir=recordings_dir)
-    STATE.recorder.start()
+    os.makedirs(recordings_dir, exist_ok=True)
+    STATE.recordings_dir = recordings_dir
+    STATE.recorder = None
 
     # 3. Start UDP Listener Thread on Core 2
     udp_thread = threading.Thread(target=udp_listener_worker, name="UDPListener", daemon=True)
@@ -1229,7 +1331,7 @@ def run_debug_server():
     server_address = (HOST_BIND, PORT_HTTP)
     httpd = ThreadingHTTPServer(server_address, DebugHTTPRequestHandler)
     print(f"[DebugServer] Web Mission Control GUI: http://localhost:{PORT_HTTP} or http://robot:{PORT_HTTP}")
-    print(f"[DebugServer] Real-time Flight Black Box saving to: {STATE.recorder.db_path}")
+    print(f"[DebugServer] Flight logs directory (.flog): {recordings_dir}")
     print("=" * 70)
 
     try:

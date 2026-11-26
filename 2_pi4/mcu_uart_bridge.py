@@ -880,11 +880,6 @@ class MCU_UART_Bridge:
                             self.latest_tof_target0_status[s_idx] = 255
                             self.latest_tof_target1_status[s_idx] = 255
 
-                v_est = float(self.latest_chassis.get("v_est", self.latest_chassis.get("v_real", 0.0)))
-                gyro_z = float(self.latest_chassis.get("gyro_z", 0.0))
-                self.latest_tof_ranges = self.compensator.compensate_list(
-                    self.latest_tof_ranges_raw, v_est=v_est, gyro_z=gyro_z, dt=0.01667
-                )
                 return True
             elif msg_type == MSG_ID_TOF_TELEM:
                 now_rx = time.monotonic()
@@ -893,11 +888,6 @@ class MCU_UART_Bridge:
                     for sid in self.last_tof_sensor_rx:
                         self.last_tof_sensor_rx[sid] = now_rx
                     self.latest_tof_ranges_raw = list(dists)
-                    v_est = float(self.latest_chassis.get("v_est", self.latest_chassis.get("v_real", 0.0)))
-                    gyro_z = float(self.latest_chassis.get("gyro_z", 0.0))
-                    self.latest_tof_ranges = self.compensator.compensate_list(
-                        dists, v_est=v_est, gyro_z=gyro_z, dt=0.01667
-                    )
                 return True
         return False
 
@@ -922,27 +912,26 @@ class MCU_UART_Bridge:
                             self.latest_tof_target1_mm[s_idx] = 0
                             self.latest_tof_target0_status[s_idx] = 255
                             self.latest_tof_target1_status[s_idx] = 255
-                tof_comp = list(self.latest_tof_ranges)
                 tof_raw = list(self.latest_tof_ranges_raw)
                 t0_mm_list = list(self.latest_tof_target0_mm)
                 t1_mm_list = list(self.latest_tof_target1_mm)
                 t0_st_list = list(self.latest_tof_target0_status)
                 t1_st_list = list(self.latest_tof_target1_status)
             else:
-                tof_comp = [0.0] * 16
                 tof_raw = [0.0] * 16
                 t0_mm_list = [0] * 16
                 t1_mm_list = [0] * 16
                 t0_st_list = [255] * 16
                 t1_st_list = [255] * 16
-            telemetry["tof_ranges"] = tof_comp
+            f_tof_raw_val = round(float(min(tof_raw)), 3) if tof_fresh and tof_raw else 0.0
+            telemetry["tof_ranges"] = tof_raw
             telemetry["tof_ranges_raw"] = tof_raw
             telemetry["tof_target0_mm"] = t0_mm_list
             telemetry["tof_target1_mm"] = t1_mm_list
             telemetry["tof_target0_status"] = t0_st_list
             telemetry["tof_target1_status"] = t1_st_list
-            telemetry["f_tof"] = round(float(min(tof_comp)), 3) if tof_fresh and tof_comp else 0.0
-            telemetry["f_tof_raw"] = round(float(min(tof_raw)), 3) if tof_fresh and tof_raw else 0.0
+            telemetry["f_tof"] = f_tof_raw_val
+            telemetry["f_tof_raw"] = f_tof_raw_val
             telemetry["mcu_msg"] = self.latest_mcu_msg
             telemetry["mcu_log"] = list(self.mcu_log[-10:])
             telemetry["mcu_main_connected"] = main_fresh
@@ -966,7 +955,18 @@ class MCU_UART_Bridge:
             debug_telemetry = None
             if send_debug:
                 self._last_debug_dispatch = now
+                v_curr = float(telemetry.get("v_est", 0.0))
+                w_curr = float(telemetry.get("gyro_z", 0.0))
+                if tof_fresh:
+                    tof_comp = self.compensator.compensate_list(
+                        tof_raw, v_est=v_curr, gyro_z=w_curr, dt=0.01667
+                    )
+                    self.latest_tof_ranges = tof_comp
+                else:
+                    tof_comp = [0.0] * 16
                 debug_telemetry = dict(telemetry)
+                debug_telemetry["tof_ranges"] = tof_comp
+                debug_telemetry["f_tof"] = round(float(min(tof_comp)), 3) if tof_fresh and tof_comp else 0.0
                 debug_telemetry["tof"] = {
                     SENSOR_NAMES[i]: round(tof_comp[i], 3)
                     for i in range(min(len(SENSOR_NAMES), len(tof_comp)))
@@ -979,8 +979,6 @@ class MCU_UART_Bridge:
                 debug_telemetry["tof_target1_mm"] = t1_mm_list
                 debug_telemetry["tof_target0_status"] = t0_st_list
                 debug_telemetry["tof_target1_status"] = t1_st_list
-                v_curr = float(telemetry.get("v_est", 0.0))
-                w_curr = float(telemetry.get("gyro_z", 0.0))
                 debug_telemetry["tof_anchor_proj"] = list(self.compensator.compute_projected_anchor(v_curr, w_curr, 0.01667))
 
         try:
