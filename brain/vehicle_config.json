@@ -7,6 +7,7 @@
     "track_kingpin_m": 0.0620,
     "wheel_radius_m": 0.0275,
     "vehicle_mass_kg": 1.000,
+    "vehicle_iz_kg_m2": 0.0045,
     "ackermann_percent": 0.45,
     "max_servo_rad": 0.610865,
     "max_steering_rad": 0.562285,

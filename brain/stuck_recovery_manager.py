@@ -152,6 +152,7 @@ class StuckRecoveryManager:
         self._wiggle_max_steps: int = 6
         self._wiggle_phase_duration_s: float = 0.30
         self._wiggle_attempts: int = 0
+        self._wiggle_require_motion: bool = False
         self.corrective_rev_clear_m: float = float(kwargs.get("corrective_rev_clear_m", RECOVERY_180_REV_CLEAR_M))
         self.corrective_rev_min_s: float = float(kwargs.get("corrective_rev_min_s", RECOVERY_180_REV_MIN_S))
         self.corrective_align_rad: float = math.radians(float(kwargs.get("corrective_align_deg", RECOVERY_180_ALIGN_DEG)))
@@ -216,6 +217,7 @@ class StuckRecoveryManager:
         self._wiggle_stall_timer = 0.0
         self._wiggle_steer_sign = 1.0
         self._wiggle_attempts = 0
+        self._wiggle_require_motion = False
 
         self.is_left_pinned = False
         self.is_right_pinned = False
@@ -226,6 +228,7 @@ class StuckRecoveryManager:
         self.total_recovery_timer = 0.0
         self.current_cmd_v = 0.0
         self.current_cmd_steer = 0.0
+        self._wiggle_require_motion = False
         return False, 0.0, 0.0
 
     def finish_recovery_early(self) -> Tuple[bool, float, float]:
@@ -254,7 +257,11 @@ class StuckRecoveryManager:
             wiggle_v = -self.reverse_speed
         return wiggle_v, step_sign * self.steer_angle
 
-    def _enter_wiggle_escape(self, initial_steer_sign: Optional[float] = None) -> Tuple[bool, float, float]:
+    def _enter_wiggle_escape(
+        self,
+        initial_steer_sign: Optional[float] = None,
+        require_motion: bool = False,
+    ) -> Tuple[bool, float, float]:
         """Transitions to alternating forward/reverse wiggle escape when reverse stalls."""
         self.state = StuckRecoveryState.WIGGLE_ESCAPE
         self.stroke_timer = 0.0
@@ -264,6 +271,7 @@ class StuckRecoveryManager:
         self._rev_phys_stall_timer = 0.0
         self._rev_stroke_elapsed = 0.0
         self._wiggle_attempts += 1
+        self._wiggle_require_motion = bool(require_motion)
 
         if initial_steer_sign is not None:
             self._wiggle_steer_sign = 1.0 if initial_steer_sign >= 0.0 else -1.0
@@ -275,6 +283,15 @@ class StuckRecoveryManager:
         self.preferred_yaw_sign = -self.preferred_yaw_sign
         v_cmd, steer_cmd = self._wiggle_cmd_for_step(0)
         return self._cmd(v_cmd, steer_cmd)
+
+    def trigger_wiggle_escape(
+        self,
+        steer_dir: Optional[float] = None,
+        require_motion: bool = True,
+    ) -> Tuple[bool, float, float]:
+        """Directly engages WIGGLE_ESCAPE (e.g., for open-front high-center/rear-hook stalls)."""
+        self.total_recovery_timer = 0.0
+        return self._enter_wiggle_escape(initial_steer_sign=steer_dir, require_motion=require_motion)
 
     def _cmd(self, v: float, steer: float) -> Tuple[bool, float, float]:
         self.current_cmd_v = float(v)
@@ -619,6 +636,7 @@ class StuckRecoveryManager:
         is_left_pinned: Optional[bool] = None,
         is_right_pinned: Optional[bool] = None,
         is_wrong_way: Optional[bool] = None,
+        open_front_stall: bool = False,
         **kwargs,
     ):
         """Immediately engages recovery maneuver.
@@ -664,6 +682,10 @@ class StuckRecoveryManager:
                 is_left_pinned=is_left_pinned,
                 is_right_pinned=is_right_pinned,
             )
+            return
+
+        if open_front_stall and d_front >= 0.25:
+            self.trigger_wiggle_escape(steer_dir=steer_dir, require_motion=True)
             return
 
         self.state = StuckRecoveryState.PIVOT_REVERSE
@@ -843,7 +865,12 @@ class StuckRecoveryManager:
                 and tof.d_straight >= self.clearance_exit_m
                 and not (is_l_pinned and is_r_pinned)
             )
-            is_open_exit = (front_cleared and any_tof_cleared and self._wiggle_phase_timer >= 0.10)
+            is_open_exit = (
+                (not self._wiggle_require_motion)
+                and front_cleared
+                and any_tof_cleared
+                and self._wiggle_phase_timer >= 0.10
+            )
             if is_open_exit or is_moving_freely:
                 self._wiggle_attempts = 0
                 if current_v < -0.15:

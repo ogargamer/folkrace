@@ -25,9 +25,9 @@ import math
 from typing import Dict, List, Optional, Tuple, Any, Union
 import numpy as np
 
-# Ensure brain directory is on sys.path
+# Ensure brain directory is on sys.path only when run standalone (avoid shadowing controller planner_config)
 CURR_DIR = os.path.dirname(os.path.abspath(__file__))
-if CURR_DIR not in sys.path:
+if __package__ in (None, "") and CURR_DIR not in sys.path:
     sys.path.insert(0, CURR_DIR)
 
 try:
@@ -76,6 +76,9 @@ try:
         COSTMAP_PERSISTENCE_FRAMES,
         GAP_USE_TRUE_APERTURE,
         WEIGHT_GAP_CENTER,
+        SCOUT_OBS_WIDTH_M,
+        SCOUT_STRAIGHT_PEN_K,
+        SCOUT_STRAIGHT_EXP_K,
         TOF_MAX_RANGE_M,
         WHEELBASE,
     )
@@ -108,6 +111,9 @@ except ImportError:
         COSTMAP_PERSISTENCE_FRAMES,
         GAP_USE_TRUE_APERTURE,
         WEIGHT_GAP_CENTER,
+        SCOUT_OBS_WIDTH_M,
+        SCOUT_STRAIGHT_PEN_K,
+        SCOUT_STRAIGHT_EXP_K,
         TOF_MAX_RANGE_M,
         WHEELBASE,
     )
@@ -150,6 +156,7 @@ class AutonomousBrain:
             arc_lookahead_m=RECOVERY_ARC_LOOKAHEAD_M,
         )
         self.watchdog = AntiWrongWayWatchdog()
+        self.watchdog.seed_initial_breadcrumbs(0.0, 0.0, 0.0)
         self.ramp_detector = RampDetector()
 
         # 3. Dynamic Tuning Parameters
@@ -158,7 +165,7 @@ class AutonomousBrain:
         self.target_lookahead_m = 2.40
         self.aggr_dist_far = 2.40
         self.aggr_dist_close = 1.00
-        self.aggr_min_scale = 0.30
+        self.aggr_min_scale = 0.85
         self.steer_deadband = 0.002
         self.v_cruise_min = V_MIN_CRUISE
         self.v_cruise_max = V_MAX_CRUISE
@@ -170,6 +177,7 @@ class AutonomousBrain:
         self.cached_target_speed = 0.0
         self.rate_limited_speed = 0.0
         self.was_recovering = False
+        self._vel_stall_timer = 0.0
         self.mode_desc = "SL_MPC"
         self.last_aww_status = None
         self.last_gap_info = (0.0, 1.0, 0.50, 0.0)
@@ -200,7 +208,7 @@ class AutonomousBrain:
         self.target_lookahead_m = float(genes.get("target_lookahead_m", 2.40))
         self.aggr_dist_far = float(genes.get("aggr_dist_far_m", 2.40))
         self.aggr_dist_close = float(genes.get("aggr_dist_close_m", 1.00))
-        self.aggr_min_scale = float(genes.get("aggr_min_scale", 0.30))
+        self.aggr_min_scale = max(0.10, min(1.0, float(genes.get("aggr_min_scale", 0.85))))
         self.steer_deadband = float(genes.get("steer_deadband_rad", 0.002))
         self.v_cruise_min = float(genes.get("v_cruise_min", V_MIN_CRUISE))
         self.v_cruise_max = float(genes.get("v_cruise_max", V_MAX_CRUISE))
@@ -228,8 +236,10 @@ class AutonomousBrain:
             gap_dist_thresh_m=float(genes.get("gap_dist_thresh_m", 0.95)),
             alt_min_separation_m=float(genes.get("alt_min_separation_m", 0.25)),
             alt_aperture_bias=float(genes.get("alt_aperture_bias", 1.80)),
-            scout_obs_width_m=float(genes.get("scout_obs_width_m", 0.22)),
+            scout_obs_width_m=float(genes.get("scout_obs_width_m", SCOUT_OBS_WIDTH_M)),
             scout_block_dist_m=float(genes.get("scout_block_dist_m", self.target_lookahead_m)),
+            scout_straight_pen_k=float(genes.get("scout_straight_pen_k", SCOUT_STRAIGHT_PEN_K)),
+            scout_straight_exp_k=float(genes.get("scout_straight_exp_k", SCOUT_STRAIGHT_EXP_K)),
             w_gap_clear=float(genes.get("w_gap_clear", genes.get("alt_lookahead_depth_weight", 3.00))),
         )
 
@@ -302,7 +312,7 @@ class AutonomousBrain:
         self.costmap.clear()
         self.pose_tracker.reset(start_pose[0], start_pose[1], start_pose[2])
         self.recovery_manager.reset()
-        self.watchdog.reset()
+        self.watchdog.reset(seed_pose=start_pose)
         self.ramp_detector.reset()
         self.last_aww_status = None
         if hasattr(self.planner, "reset_active_target"):
@@ -313,6 +323,7 @@ class AutonomousBrain:
         self.cached_target_speed = 0.0
         self.rate_limited_speed = 0.0
         self.was_recovering = False
+        self._vel_stall_timer = 0.0
         self.mode_desc = "SL_MPC"
         self.cached_f_tof = TOF_MAX_RANGE_M
 
@@ -513,7 +524,16 @@ class AutonomousBrain:
 
         # 9. Stuck Detection & Shield Reverse Evaluation
         _shield_cur = plan_res.get("shield", {})
-        is_stall = (min_fwd_dist < 0.20 and v_est < 0.35 and raw_target_speed > 0.5)
+        is_close_stall = (min_fwd_dist < 0.20 and v_est < 0.35 and raw_target_speed > 0.5)
+        if self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
+            if abs(v_est) < 0.12 and abs(raw_target_speed) > 0.50:
+                self._vel_stall_timer += dt
+            else:
+                self._vel_stall_timer = 0.0
+        else:
+            self._vel_stall_timer = 0.0
+        is_vel_stall = (self._vel_stall_timer >= 0.60)
+        is_stall = is_close_stall or is_vel_stall
         is_wall_contact = (min_fwd_dist <= 0.05)
         shield_reverse = bool(_shield_cur.get("reverse_suggested", False))
 
@@ -525,12 +545,14 @@ class AutonomousBrain:
         )
 
         if (shield_reverse or is_wall_contact or is_stall) and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
+            open_front_stall = bool(is_vel_stall and not shield_reverse and not is_wall_contact and min_fwd_dist >= 0.25)
             _arc_cl = self.recovery_manager.evaluate_costmap_escape_arcs(hazard_mask, self.costmap)
             _is_l_pin, _is_r_pin = self.recovery_manager.evaluate_pinned_state(hazard_mask, self.costmap, clean_tofs)
             _side = self.recovery_manager.resolve_escape_steer_dir(
                 arc_clearance=_arc_cl, heading_err=float(theta_g),
                 is_left_pinned=_is_l_pin, is_right_pinned=_is_r_pin,
             )
+            self._vel_stall_timer = 0.0
             self.recovery_manager.trigger_emergency_recovery(
                 heading_err=float(theta_g),
                 steer_dir=_side,
@@ -546,6 +568,7 @@ class AutonomousBrain:
                 is_left_pinned=_is_l_pin,
                 is_right_pinned=_is_r_pin,
                 is_wrong_way=is_aww_wrong_way,
+                open_front_stall=open_front_stall,
             )
 
         # 10. Execute Recovery State Machine
@@ -593,6 +616,7 @@ class AutonomousBrain:
             if self.was_recovering:
                 self.was_recovering = False
                 self.active_steer = steer_actual_rad
+                self._vel_stall_timer = 0.0
 
             target_speed = raw_target_speed
             target_steer = raw_target_steer
@@ -622,7 +646,7 @@ class AutonomousBrain:
                     err_frac = (err_mag - self.steer_deadband) / max(0.001, (0.05 - self.steer_deadband))
                     err_scale = float(0.90 + err_frac * (1.0 - 0.90))
 
-                steer_aggressiveness = float(max(0.85, min(1.0, dist_scale * err_scale)))
+                steer_aggressiveness = float(max(0.10, min(1.0, dist_scale * err_scale)))
                 self.active_steer = max(
                     -MAX_STEERING_RAD,
                     min(MAX_STEERING_RAD, self.active_steer + steer_aggressiveness * steer_delta),

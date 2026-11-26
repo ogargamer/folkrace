@@ -137,8 +137,6 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     ("scout_obs_width_m",    0.05,   0.45,   float,  0.176,  "Effective obstacle width (m) for angular shadow projection"),
     ("scout_straight_pen_k", 0.50,   5.00,   float,  0.637,  "Base straight obstacle penalty scaling factor"),
     ("scout_straight_exp_k", 0.10,   3.00,   float,  1.922,  "Exponential curvature factor peaking at dead center (0 deg)"),
-    ("gap_latch_hysteresis", 0.20,   3.50,   float,  2.345,  "Gap scout corridor latch score margin"),
-    ("gap_latch_dist_m",     0.12,   0.60,   float,  0.253,  "Gap scout corridor latch spatial association radius (m)"),
     # Dual-Path Line Choice & Challenger Selection (Primary vs Alternative)
     ("alt_min_separation_m", 0.05,   0.40,   float,  0.116,  "Min lateral separation (m) between primary and challenger lines"),
     ("alt_aperture_bias",    1.00,   4.00,   float,  3.309,  "Challenger aperture width bias multiplier"),
@@ -147,7 +145,7 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     # Straight Quieting & Anti-Oscillation Adaptive Steering Response
     ("aggr_dist_far_m",      2.30,   2.30,   float,  2.30,   "Forward clearance distance (m) to engage max straight quieting"),
     ("aggr_dist_close_m",    0.80,   1.30,   float,  1.042,  "Emergency distance threshold (m) below which 100% steering authority is engaged"),
-    ("aggr_min_scale",       0.70,   1.00,   float,  0.719,  "Minimal steering authority scale on open straights"),
+    ("aggr_min_scale",       0.70,   1.00,   float,  0.850,  "Minimal steering authority scale on open straights"),
     ("steer_deadband_rad",   0.000,  0.005,  float,  0.002,  "Steering error deadband (rad) for sensor noise quieting"),
     # Stuck & Emergency Recovery
     ("recovery_clearance_exit_m", 0.25, 0.25, float, 0.25,   "Front clearance threshold (m) to conclude reverse and center steering"),
@@ -286,7 +284,6 @@ def generate_logical_initial_population(
             "w_gap_steer": 1.00, "w_gap_straight": 0.50,
             "w_side_clearance": 2.80,
             "gap_dist_exp_k": 0.60, "gap_dist_thresh_m": 0.95,
-            "gap_latch_hysteresis": 1.25, "gap_latch_dist_m": 0.28,
             "alt_min_separation_m": 0.15, "alt_aperture_bias": 1.80, "alt_switch_hysteresis": 8.00,
             "w_gap_clear": 5.00,
             "aggr_dist_far_m": 2.30, "aggr_dist_close_m": 1.00, "aggr_min_scale": 0.72,
@@ -307,7 +304,6 @@ def generate_logical_initial_population(
             "w_gap_steer": 0.80, "w_gap_straight": 0.50,
             "w_side_clearance": 2.50,
             "gap_dist_exp_k": 0.70, "gap_dist_thresh_m": 0.95,
-            "gap_latch_hysteresis": 1.10, "gap_latch_dist_m": 0.25,
             "alt_min_separation_m": 0.15, "alt_aperture_bias": 1.80, "alt_switch_hysteresis": 7.00,
             "w_gap_clear": 6.00,
             "aggr_dist_far_m": 2.30, "aggr_dist_close_m": 1.10, "aggr_min_scale": 0.75,
@@ -328,7 +324,6 @@ def generate_logical_initial_population(
             "w_gap_steer": 1.10, "w_gap_straight": 0.40,
             "w_side_clearance": 3.20,
             "gap_dist_exp_k": 0.50, "gap_dist_thresh_m": 0.98,
-            "gap_latch_hysteresis": 1.50, "gap_latch_dist_m": 0.32,
             "alt_min_separation_m": 0.20, "alt_aperture_bias": 2.00, "alt_switch_hysteresis": 12.00,
             "w_gap_clear": 4.00,
             "aggr_dist_far_m": 2.30, "aggr_dist_close_m": 1.20, "aggr_min_scale": 0.80,

@@ -42,6 +42,9 @@ try:
         GAP_DIST_EXP_K,
         ALT_MIN_SEPARATION_M,
         ALT_APERTURE_BIAS,
+        SCOUT_OBS_WIDTH_M,
+        SCOUT_STRAIGHT_PEN_K,
+        SCOUT_STRAIGHT_EXP_K,
     )
 except ImportError:
     from planner_config import (
@@ -65,6 +68,9 @@ except ImportError:
         GAP_DIST_EXP_K,
         ALT_MIN_SEPARATION_M,
         ALT_APERTURE_BIAS,
+        SCOUT_OBS_WIDTH_M,
+        SCOUT_STRAIGHT_PEN_K,
+        SCOUT_STRAIGHT_EXP_K,
     )
 
 # 16-Channel Physical ToF Sensor Mounting Poses
@@ -132,10 +138,10 @@ class ToFGapScout:
         gap_progress_margin_m: Optional[float] = None,
         alt_min_separation_m: float = ALT_MIN_SEPARATION_M,
         alt_aperture_bias: float = ALT_APERTURE_BIAS,
-        scout_obs_width_m: float = 0.22,
+        scout_obs_width_m: float = SCOUT_OBS_WIDTH_M,
         scout_block_dist_m: Optional[float] = None,
-        scout_straight_pen_k: float = 2.50,
-        scout_straight_exp_k: float = 1.50,
+        scout_straight_pen_k: float = SCOUT_STRAIGHT_PEN_K,
+        scout_straight_exp_k: float = SCOUT_STRAIGHT_EXP_K,
         ray_origin_offset_m: float = 0.0575,
         w_gap_clear: float = 3.00,
         **kwargs,

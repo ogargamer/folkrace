@@ -182,6 +182,7 @@ class BreadcrumbWatchdog:
         self.last_in_lane_opposing_count: int = 0
         self._last_add_time_s: Optional[float] = None
         self._was_frozen: bool = False
+        self._seeded_needs_timestamp: bool = False
 
     @property
     def effective_lookback_m(self) -> float:
@@ -209,6 +210,54 @@ class BreadcrumbWatchdog:
         self.last_in_lane_opposing_count = 0
         self._last_add_time_s = None
         self._was_frozen = False
+        self._seeded_needs_timestamp = False
+
+    def _stamp_seeded_if_needed(self, now_s: Optional[float]) -> None:
+        if self._seeded_needs_timestamp and now_s is not None:
+            t_stamp = float(now_s)
+            for bc in self.breadcrumbs:
+                bc.timestamp = t_stamp
+            if self._last_add_time_s is None:
+                self._last_add_time_s = t_stamp
+            self._seeded_needs_timestamp = False
+
+    def seed_initial_breadcrumbs(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        yaw: float = 0.0,
+        now_s: Optional[float] = None,
+    ) -> int:
+        """Pre-populates synthetic breadcrumbs behind the starting pose for Turn-1 protection."""
+        self.reset()
+        seed_len = 0.5 * self.effective_lookback_m
+        spacing = max(0.01, float(self.spacing_m))
+        n_steps = max(1, int(round(seed_len / spacing)))
+        t_stamp = float(now_s) if now_s is not None else 0.0
+        sin_y = math.sin(yaw)
+        cos_y = math.cos(yaw)
+        # Forward vector is (-sin(yaw), cos(yaw)), so behind is (+sin(yaw), -cos(yaw)).
+        for k in range(n_steps, -1, -1):
+            d_back = k * spacing
+            bx = float(x) + d_back * sin_y
+            by = float(y) - d_back * cos_y
+            self.breadcrumbs.append(
+                Breadcrumb(
+                    x=bx,
+                    y=by,
+                    yaw=float(yaw),
+                    v=self._V_MIN_MPS,
+                    timestamp=t_stamp,
+                    s_dist=-d_back,
+                )
+            )
+        self.cumulative_dist_m = 0.0
+        self.last_x = float(x)
+        self.last_y = float(y)
+        self.last_yaw = float(yaw)
+        self._seeded_needs_timestamp = (now_s is None)
+        self._last_add_time_s = t_stamp if now_s is not None else None
+        return len(self.breadcrumbs)
 
     def add_point(
         self,
@@ -223,6 +272,7 @@ class BreadcrumbWatchdog:
         freeze_old_state: Optional[bool] = None,
         dt: Optional[float] = None,
     ):
+        self._stamp_seeded_if_needed(now_s)
         state_str = getattr(state, "value", getattr(state, "name", str(state)))
         in_recovery = state_str not in ("DRIVE", "NORMAL_DRIVE")
         is_reversing = (v < 0.0)
@@ -394,6 +444,7 @@ class BreadcrumbWatchdog:
           - Heading opposition check: diff >= 110 deg.
         Returns: (is_wrong_way, confidence, target_recovery_yaw, sightline_rays)
         """
+        self._stamp_seeded_if_needed(now_s)
         self.last_in_lane_opposing_count = 0
         if len(self.breadcrumbs) < 5:
             return False, 0.0, 0.0, []
@@ -754,7 +805,7 @@ class AntiWrongWayWatchdog:
         self.mode = mode
         self.reset()
 
-    def reset(self):
+    def reset(self, seed_pose: Optional[Tuple[float, float, float]] = None):
         self.breadcrumb_watchdog.reset()
         self.latest_status = WrongWayStatus()
         self.consecutive_ww_steps = 0
@@ -763,6 +814,25 @@ class AntiWrongWayWatchdog:
         self._last_update_s = None
         self._was_in_rec_180 = False
         self._last_frozen = False
+        if seed_pose is not None and not (self.mode == WrongWayOptionMode.DISABLED or self.mode == "DISABLED"):
+            self.breadcrumb_watchdog.seed_initial_breadcrumbs(
+                x=float(seed_pose[0]),
+                y=float(seed_pose[1]),
+                yaw=float(seed_pose[2]),
+            )
+
+    def seed_initial_breadcrumbs(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        yaw: float = 0.0,
+        now_s: Optional[float] = None,
+    ) -> int:
+        """Resets watchdog state and pre-populates Turn-1 breadcrumbs behind the starting pose."""
+        if self.mode == WrongWayOptionMode.DISABLED or self.mode == "DISABLED":
+            return 0
+        self.reset()
+        return self.breadcrumb_watchdog.seed_initial_breadcrumbs(x=x, y=y, yaw=yaw, now_s=now_s)
 
     def record_breadcrumb(
         self,

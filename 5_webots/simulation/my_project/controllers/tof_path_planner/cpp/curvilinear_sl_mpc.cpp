@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mpc_qp_tables.hpp"
+#include "sl_mpc_vehicle_params.hpp"
 #include "osqp.h"
 #include "workspace.h"
 
@@ -15,29 +16,29 @@
 #endif
 
 // ==============================================================================
-// VEHICLE & SOLVER CONSTANTS (Matching planner_config.py)
+// VEHICLE & SOLVER CONSTANTS (Synced from vehicle_config.json via sl_mpc_vehicle_params.hpp)
 // ==============================================================================
 static constexpr double PI_CONST = 3.14159265358979323846;
-static constexpr double WHEELBASE_CONST = 0.1325;
-static constexpr double VEHICLE_MASS_CONST = 0.600;
-static constexpr double IZ_CONST = 0.0025;
-static constexpr double LF_CONST = 0.06625;
-static constexpr double LR_CONST = 0.06625;
+static constexpr double WHEELBASE_CONST = SL_MPC_WHEELBASE_M;
+static constexpr double VEHICLE_MASS_CONST = SL_MPC_VEHICLE_MASS_KG;
+static constexpr double IZ_CONST = SL_MPC_IZ_KG_M2;
+static constexpr double LF_CONST = SL_MPC_LF_M;
+static constexpr double LR_CONST = SL_MPC_LR_M;
 static constexpr double C_AF_CONST = 34.0;
 static constexpr double C_AR_CONST = 38.0;
-static constexpr double TIRE_MU_CONST = 0.85;
-static constexpr double GRAVITY_G_CONST = 9.81;
+static constexpr double TIRE_MU_CONST = SL_MPC_TIRE_MU;
+static constexpr double GRAVITY_G_CONST = SL_MPC_GRAVITY_G;
 static constexpr double MAX_STEERING_RAD_CONST =
-    0.562285; // ~32.22 deg 45% Ackermann center limit (yields 35.0 deg
-              // inner, 30.0 deg outer)
+    SL_MPC_MAX_STEERING_RAD; // ~32.22 deg 45% Ackermann center limit (yields 35.0 deg
+                             // inner, 30.0 deg outer)
 static constexpr double MAX_SERVO_RATE_RAD_S_CONST =
-    22.0; // Full PTK 9497 servo slew rate (matches SERVO_MAX_SPEED_RAD_S)
+    SL_MPC_MAX_SERVO_RATE_RAD_S; // Full PTK 9497 servo slew rate (matches SERVO_MAX_SPEED_RAD_S)
 static constexpr double MPC_WEIGHT_SLACK_EPS_CONST = 500.0;
 static constexpr double MPC_FRICTION_OCTAGON_C1_CONST = 1.2;
 static constexpr double MPC_TARGET_SPEED_MPS_CONST = 4.50;
 static constexpr double V_MIN_CRUISE_CONST = 0.60;
 static constexpr double V_MAX_CRUISE_CONST = 5.50;
-static constexpr double DT_PLANNER_CONST = 1.0 / 60.0;
+static constexpr double DT_PLANNER_CONST = SL_MPC_DT_PLANNER_S;
 
 // Maximum trajectory points capacity
 static constexpr int MAX_TRAJ_POINTS = 64;

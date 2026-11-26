@@ -168,6 +168,9 @@ ALT_APERTURE_BIAS: float = 1.553       # Multiplier on aperture width reward for
 COSTMAP_PERSISTENCE_FRAMES: int = 0    # Body-frame obstacle persistence frames (0 = zero ghost smear)
 GAP_USE_TRUE_APERTURE: int = 1         # 1 = real 180-ray angular gap width, 0 = legacy 0.30*dist
 WEIGHT_GAP_CENTER: float = 0.832       # Corridor edge-clearance centering weight in gap scout
+SCOUT_OBS_WIDTH_M: float = 0.22        # Effective obstacle width (m) for angular shadow projection
+SCOUT_STRAIGHT_PEN_K: float = 2.50     # Base straight obstacle penalty scaling factor
+SCOUT_STRAIGHT_EXP_K: float = 1.50     # Exponential curvature factor peaking at dead center (0 deg)
 
 
 # ==============================================================================
@@ -382,6 +385,9 @@ def _apply_best_genome_overrides() -> None:
         "costmap_persistence": ("COSTMAP_PERSISTENCE_FRAMES", int),
         "use_true_aperture": ("GAP_USE_TRUE_APERTURE", int),
         "w_gap_center": ("WEIGHT_GAP_CENTER", float),
+        "scout_obs_width_m": ("SCOUT_OBS_WIDTH_M", float),
+        "scout_straight_pen_k": ("SCOUT_STRAIGHT_PEN_K", float),
+        "scout_straight_exp_k": ("SCOUT_STRAIGHT_EXP_K", float),
         "mpc_max_iter": ("MPC_MAX_ITER", int),
         "horizon_N": ("MPC_HORIZON_N", int),
         "dt": ("MPC_DT", float),

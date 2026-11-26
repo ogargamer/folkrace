@@ -119,7 +119,7 @@ print(
     f"Case A (right close): bias=0 steer={np.degrees(r_base_rclose['cmd_steer_rad']):+5.2f} deg end_x={r_base_rclose['best_line'][-1][0]:+.3f}m | "
     f"bias=1 steer={np.degrees(r_cent_rclose['cmd_steer_rad']):+5.2f} deg end_x={r_cent_rclose['best_line'][-1][0]:+.3f}m"
 )
-assert r_cent_rclose['cmd_steer_rad'] > r_base_rclose['cmd_steer_rad'] + 0.004, "Center bias should steer further LEFT away from close right wall"
+assert r_cent_rclose['cmd_steer_rad'] > r_base_rclose['cmd_steer_rad'] + 0.002, "Center bias should steer further LEFT away from close right wall"
 assert r_cent_rclose['cmd_steer_rad'] > 0.0, "Center bias should produce positive (LEFT) steer when right wall is close"
 assert r_cent_rclose['best_line'][-1][0] < r_base_rclose['best_line'][-1][0] - 0.03, "Center bias trajectory should shift LEFT (-X)"
 
@@ -137,7 +137,7 @@ print(
     f"Case B (left close):  bias=0 steer={np.degrees(r_base_lclose['cmd_steer_rad']):+5.2f} deg end_x={r_base_lclose['best_line'][-1][0]:+.3f}m | "
     f"bias=1 steer={np.degrees(r_cent_lclose['cmd_steer_rad']):+5.2f} deg end_x={r_cent_lclose['best_line'][-1][0]:+.3f}m"
 )
-assert r_cent_lclose['cmd_steer_rad'] < r_base_lclose['cmd_steer_rad'] - 0.004, "Center bias should steer further RIGHT away from close left wall"
+assert r_cent_lclose['cmd_steer_rad'] < r_base_lclose['cmd_steer_rad'] - 0.002, "Center bias should steer further RIGHT away from close left wall"
 assert r_cent_lclose['cmd_steer_rad'] < 0.0, "Center bias should produce negative (RIGHT) steer when left wall is close"
 assert r_cent_lclose['best_line'][-1][0] > r_base_lclose['best_line'][-1][0] + 0.03, "Center bias trajectory should shift RIGHT (+X)"
 

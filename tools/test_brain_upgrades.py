@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+Unit tests for Robotex Folkrace upgrades:
+  1. Synced 1.0 kg vehicle dynamics in sl_mpc_vehicle_params.hpp and brain/vehicle_params.py
+  2. Open-front velocity stall detector -> direct WIGGLE_ESCAPE without premature exit
+  3. Seeded Turn-1 anti-wrong-way breadcrumbs (timestamping, expiry, odometry pruning)
+  4. Genome parameter wiring (scout_straight_pen_k, scout_straight_exp_k, aggr_min_scale)
+     and dead-code cleanup (gap_latch_*, brain.planner_config Section 8)
+"""
+
+import json
+import math
+import os
+import sys
+
+import numpy as np
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from brain.autonomous_brain import AutonomousBrain
+from brain.anti_wrong_way_watchdog import AntiWrongWayWatchdog, BreadcrumbWatchdog, wrap_to_pi
+from brain.stuck_recovery_manager import StuckRecoveryState
+import brain.planner_config as brain_pc
+import brain.vehicle_params as vp
+from brain.cpp_smart_hybrid_costmap import SENSOR_NAMES
+
+
+def _open_tofs(dist_m: float = 2.40) -> dict:
+    return {name: float(dist_m) for name in SENSOR_NAMES}
+
+
+def test_synced_sl_mpc_params():
+    print("\n[Test 1] Synced 1.0 kg vehicle dynamics...")
+    hpp_path = os.path.join(
+        REPO_ROOT,
+        "5_webots",
+        "simulation",
+        "my_project",
+        "controllers",
+        "tof_path_planner",
+        "cpp",
+        "sl_mpc_vehicle_params.hpp",
+    )
+    assert os.path.isfile(hpp_path), f"Missing {hpp_path}"
+    with open(hpp_path, "r", encoding="utf-8") as f:
+        hpp = f.read()
+
+    for token in ("1.000", "0.004500", "0.062500", "0.070000", "0.132500"):
+        assert token in hpp, f"Expected {token} in sl_mpc_vehicle_params.hpp"
+
+    assert math.isclose(vp.VEHICLE_MASS, 1.0, rel_tol=1e-6)
+    assert math.isclose(vp.VEHICLE_IZ_KG_M2, 0.0045, rel_tol=1e-6)
+    assert math.isclose(vp.FRONT_AXLE_OFFSET_M, 0.0625, rel_tol=1e-6)
+    assert math.isclose(vp.REAR_AXLE_OFFSET_M, -0.0700, rel_tol=1e-6)
+    assert math.isclose(vp.WHEELBASE, 0.1325, rel_tol=1e-6)
+    print("  -> PASSED")
+
+
+def test_open_front_stuck_detector():
+    print("\n[Test 2] Open-front velocity stall -> WIGGLE_ESCAPE...")
+    brain = AutonomousBrain(disable_alt_solver=True)
+    brain.reset((0.0, 0.0, 0.0))
+    tofs_open = _open_tofs(2.40)
+    dt = 0.05
+    t = 0.0
+
+    # 1. Stalled (v_est = 0.0) for 0.55 s (< 0.60 s) -> must NOT trigger recovery yet
+    for _ in range(11):  # 11 * 0.05 = 0.55 s
+        t += dt
+        brain.step(tofs_open, v_est=0.0, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=t, full_telemetry=False)
+    assert brain.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE, (
+        f"Triggered too early at {t:.2f}s: {brain.recovery_manager.state}"
+    )
+
+    # 2. Cross >= 0.60 s threshold -> must jump directly into WIGGLE_ESCAPE
+    t += dt
+    brain.step(tofs_open, v_est=0.0, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=t, full_telemetry=False)
+    assert brain.recovery_manager.state == StuckRecoveryState.WIGGLE_ESCAPE, (
+        f"Expected WIGGLE_ESCAPE on open-front stall, got {brain.recovery_manager.state}"
+    )
+    assert brain._vel_stall_timer == 0.0, "Velocity stall timer must reset on recovery entry"
+
+    # 3. While still stalled (v_est = 0.0) with open front, WIGGLE_ESCAPE must NOT abort at 0.10 s
+    seen_signs = set()
+    for _ in range(10):  # 0.50 s across >1 wiggle phase
+        t += dt
+        v_cmd, steer_cmd, _ = brain.step(
+            tofs_open, v_est=0.0, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=t, full_telemetry=False
+        )
+        assert brain.recovery_manager.state == StuckRecoveryState.WIGGLE_ESCAPE, (
+            f"WIGGLE_ESCAPE exited prematurely while still stalled at t={t:.2f}s"
+        )
+        if abs(v_cmd) > 0.05:
+            seen_signs.add(1 if v_cmd > 0 else -1)
+    assert seen_signs == {1, -1}, f"Expected alternating fwd/rev wiggle pulses, saw {seen_signs}"
+
+    # 4. Once robot breaks free (abs(v_est) >= 0.25), WIGGLE_ESCAPE exits cleanly to NORMAL_DRIVE
+    t += dt
+    brain.step(tofs_open, v_est=0.35, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=t, full_telemetry=False)
+    assert brain.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE, (
+        f"Expected NORMAL_DRIVE after breaking free, got {brain.recovery_manager.state}"
+    )
+    assert brain._vel_stall_timer == 0.0
+
+    # 5. Blocked-front (< 0.25 m) velocity stall enters PIVOT_REVERSE, and brain.reset() clears timer
+    brain.reset((0.0, 0.0, 0.0))
+    tofs_blocked = _open_tofs(0.22)
+    for _ in range(13):  # 0.65 s
+        t += dt
+        brain.step(tofs_blocked, v_est=0.0, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=t, full_telemetry=False)
+    assert brain.recovery_manager.state == StuckRecoveryState.PIVOT_REVERSE, (
+        f"Expected PIVOT_REVERSE for blocked front, got {brain.recovery_manager.state}"
+    )
+
+    brain._vel_stall_timer = 0.42
+    brain.reset((0.0, 0.0, 0.0))
+    assert brain._vel_stall_timer == 0.0
+    print("  -> PASSED")
+
+
+def test_seeded_turn1_breadcrumbs():
+    print("\n[Test 3] Seeded Turn-1 anti-wrong-way breadcrumbs...")
+    dog = BreadcrumbWatchdog(lookback_m=8.0, duration_scale=0.35, spacing_m=0.05, max_timeout_s=6.0)
+    count = dog.seed_initial_breadcrumbs(0.0, 0.0, 0.0)
+    assert count >= 25
+    s_dists = [bc.s_dist for bc in dog.breadcrumbs]
+    assert math.isclose(s_dists[0], -1.40, abs_tol=0.06), f"First s_dist={s_dists[0]}"
+    assert math.isclose(s_dists[-1], 0.0, abs_tol=1e-6), f"Last s_dist={s_dists[-1]}"
+    assert math.isclose(dog.breadcrumbs[0].y, -1.40, abs_tol=0.06)
+
+    # First check_wrong_way at non-zero wall/sim time stamps seeded breadcrumbs and detects Turn-1 180 spin
+    hazard_clear = np.zeros((175, 168), dtype=np.uint8)
+    is_ww, conf, tgt_yaw, _ = dog.check_wrong_way(0.0, 0.0, math.pi, hazard_mask=hazard_clear, now_s=100.0)
+    assert is_ww is True, "Seeded breadcrumbs must detect Turn-1 180 spin immediately"
+    assert conf >= 0.70
+    assert abs(wrap_to_pi(tgt_yaw - 0.0)) < 0.1
+    assert all(math.isclose(bc.timestamp, 100.0) for bc in dog.breadcrumbs)
+
+    # Natural expiry via max_timeout_s
+    dog.add_point(0.0, 0.0, 0.0, v=0.0, now_s=106.5, state="DRIVE")
+    assert len(dog.breadcrumbs) == 0, "Seeded breadcrumbs must expire after max_timeout_s"
+
+    # Natural pruning via driving forward past 1.4 m (beyond effective_lookback_m = 2.8 m)
+    dog.seed_initial_breadcrumbs(0.0, 0.0, 0.0, now_s=0.0)
+    t = 0.0
+    for i in range(1, 70):  # drive to y = 3.45 m
+        t += 0.03
+        dog.add_point(0.0, i * 0.05, 0.0, v=1.5, now_s=t, state="DRIVE")
+    assert all(bc.s_dist > 0.0 for bc in dog.breadcrumbs), "Seeded s_dist <= 0 should prune after driving > 2.8 m"
+
+    # AutonomousBrain.reset() automatically seeds Turn-1 breadcrumbs
+    brain = AutonomousBrain(disable_alt_solver=True)
+    brain.reset((1.0, 2.0, 0.0))
+    assert len(brain.watchdog.breadcrumb_watchdog.breadcrumbs) >= 25
+    assert math.isclose(brain.watchdog.breadcrumb_watchdog.breadcrumbs[-1].x, 1.0, abs_tol=1e-6)
+    assert math.isclose(brain.watchdog.breadcrumb_watchdog.breadcrumbs[-1].y, 2.0, abs_tol=1e-6)
+    print("  -> PASSED")
+
+
+def test_param_wiring_and_cleanup():
+    print("\n[Test 4] Genome param wiring & dead-code cleanup...")
+    genome_path = os.path.join(REPO_ROOT, "5_webots", "optimization", "ga_planner_optimizer", "best_planner_genome.json")
+    with open(genome_path, "r", encoding="utf-8") as f:
+        genes = json.load(f)["genes"]
+
+    assert "gap_latch_hysteresis" not in genes
+    assert "gap_latch_dist_m" not in genes
+    assert math.isclose(brain_pc.SCOUT_STRAIGHT_PEN_K, float(genes["scout_straight_pen_k"]), rel_tol=1e-6)
+    assert math.isclose(brain_pc.SCOUT_STRAIGHT_EXP_K, float(genes["scout_straight_exp_k"]), rel_tol=1e-6)
+
+    brain_default = AutonomousBrain(disable_alt_solver=True)
+    assert math.isclose(brain_default.gap_scout.scout_straight_pen_k, float(genes["scout_straight_pen_k"]), rel_tol=1e-6)
+    assert math.isclose(brain_default.gap_scout.scout_straight_exp_k, float(genes["scout_straight_exp_k"]), rel_tol=1e-6)
+
+    custom = dict(genes)
+    custom["scout_straight_pen_k"] = 3.21
+    custom["scout_straight_exp_k"] = 0.42
+    custom["aggr_min_scale"] = 0.50
+    brain_custom = AutonomousBrain(genes=custom, disable_alt_solver=True)
+    assert math.isclose(brain_custom.gap_scout.scout_straight_pen_k, 3.21, rel_tol=1e-6)
+    assert math.isclose(brain_custom.gap_scout.scout_straight_exp_k, 0.42, rel_tol=1e-6)
+    assert math.isclose(brain_custom.aggr_min_scale, 0.50, rel_tol=1e-6)
+
+    # Verify Section 8 dead constants are removed from brain.planner_config
+    for dead_attr in ("ENABLE_OPTICAL_FLOW_SENSOR", "ENABLE_TRACTION_DRIFT_CONTROL", "K_BETA", "BETA_DRIFT_RAD"):
+        assert not hasattr(brain_pc, dead_attr), f"Dead constant {dead_attr} still in brain.planner_config"
+
+    # Verify aggr_min_scale = 0.50 actually scales steering below 0.85 on open straight
+    brain_custom.reset((0.0, 0.0, 0.0))
+    brain_custom.active_steer = 0.0
+    brain_custom.planner.plan = lambda *a, **kw: {"cmd_steer_rad": 0.40, "cmd_speed_mps": 2.0, "shield": {"active": False}}
+    _, steer_out, _ = brain_custom.step(
+        _open_tofs(2.40), v_est=1.5, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=1.0 / 60.0, sim_time_s=0.05, full_telemetry=False
+    )
+    # With aggr_min_scale=0.50 and err_scale=1.0, step = 0.50 * 0.40 = 0.20 rad (< 0.85 * 0.40 = 0.34 rad)
+    assert steer_out < 0.25, f"Expected steer_out < 0.25 (unblocked aggr_min_scale=0.50), got {steer_out}"
+    print("  -> PASSED")
+
+
+if __name__ == "__main__":
+    test_synced_sl_mpc_params()
+    test_open_front_stuck_detector()
+    test_seeded_turn1_breadcrumbs()
+    test_param_wiring_and_cleanup()
+    print("\nALL BRAIN UPGRADE TESTS PASSED!")
