@@ -58,12 +58,17 @@ struct SharedControlOutputs {
   float delta_omega_tv;
   float delta_vtrq_tv;
   float vtrq_max_FL;
+  float vtrq_max_FR;
   float vtrq_max_RL;
   float vtrq_max_RR;
   float vtrq_ff_FL;
+  float vtrq_ff_FR;
   float vtrq_ff_RL;
   float vtrq_ff_RR;
   bool is_countersteering;
+  uint8_t wheel_health_mask;
+  uint8_t isolated_wheel_mask;
+  bool ramp_active;
 
   // Fused Odometry
   float v_est;
@@ -129,6 +134,7 @@ static std::atomic<int64_t> s_core0_heartbeat_us{0};
 static std::atomic<int64_t> s_last_binary_cmd_us{0};
 static std::atomic<int64_t> s_last_cli_drive_us{0};
 static std::atomic<uint32_t> s_stm32_pending_ops{0};
+static std::atomic<bool> s_clear_wheel_isolation{false};
 static float s_pending_pid_kp = 0.1f;
 static float s_pending_pid_ki = 1.5f;
 static bool s_pending_dfu_front = true;
@@ -246,6 +252,16 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
   static bool s_prev_diff_valid = false;
   static bool s_front_seen_online = false;
   static bool s_rear_seen_online = false;
+  static float s_last_v_est = 0.0f;
+  static uint8_t s_isolated_wheel_mask = 0;
+  static float s_wheel_anom_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  static uint8_t s_enc_bad_ticks[4] = {0, 0, 0, 0};
+  static uint8_t s_dis_ticks[4] = {0, 0, 0, 0};
+  static uint32_t s_drive_active_ticks = 0;
+  static float s_pitch_filt_deg = 0.0f;
+  static bool s_pitch_filt_init = false;
+  static bool s_ramp_active = false;
+  static float s_ramp_hold_s = 0.0f;
 
   for (;;) {
     // Wait for deterministic hardware timer notification
@@ -263,6 +279,16 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
 
     uint32_t t_start_cycles = esp_cpu_get_ccount();
 
+    if (s_clear_wheel_isolation.exchange(false, std::memory_order_acq_rel)) {
+      s_isolated_wheel_mask = 0;
+      for (int i = 0; i < 4; i++) {
+        s_wheel_anom_s[i] = 0.0f;
+        s_enc_bad_ticks[i] = 0;
+        s_dis_ticks[i] = 0;
+      }
+      s_drive_active_ticks = 0;
+    }
+
     // 1. Read latest snapshot from Core 0 via lock-free triple buffer
     s_sensorInputs.updateRead();
     const SharedSensorInputs &inputs = s_sensorInputs.getReadBuffer();
@@ -276,9 +302,15 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     if (s_drive_stopped) {
       s_front_seen_online = front_conn;
       s_rear_seen_online = rear_conn;
+      s_drive_active_ticks = 0;
+      for (int i = 0; i < 4; i++) {
+        s_dis_ticks[i] = 0;
+        s_wheel_anom_s[i] = 0.0f;
+      }
     } else {
       if (front_conn) s_front_seen_online = true;
       if (rear_conn) s_rear_seen_online = true;
+      if (s_drive_active_ticks < 100000U) s_drive_active_ticks++;
     }
 
     int64_t core0_hb = s_core0_heartbeat_us.load(std::memory_order_acquire);
@@ -288,18 +320,47 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
                       ((now_us - s_last_binary_cmd_us.load(std::memory_order_acquire)) > AUTO_CMD_TIMEOUT_US);
     bool cli_stale = !s_drive_stopped && (s_cli_override_active || inputs.fake_data_mode) &&
                      ((now_us - s_last_cli_drive_us.load(std::memory_order_acquire)) > CLI_DRIVE_TIMEOUT_US);
-    bool front_lost = s_front_seen_online && !front_conn;
-    bool rear_lost = s_rear_seen_online && !rear_conn;
-    bool axle_fault = (front_conn && s_stm32Link.getFront().hasFault()) ||
-                      (rear_conn && s_stm32Link.getRear().hasFault());
-    bool hard_fault_trip = core0_stale || (!s_drive_stopped && (front_lost || rear_lost || axle_fault));
-    bool cmd_timeout_trip = auto_stale || cli_stale;
-    if (hard_fault_trip || cmd_timeout_trip) {
-      if (!s_drive_stopped && (front_lost || rear_lost || axle_fault)) {
-        s_estop_latched = true;
+
+    // Build live 4-bit wheel health mask [FL, FR, RL, RR]
+    uint8_t wheel_mask = WHEEL_MASK_ALL;
+    if (!inputs.fake_data_mode) {
+      const STM32Channel &f_ch = s_stm32Link.getFront();
+      const STM32Channel &r_ch = s_stm32Link.getRear();
+
+      const bool ch_conn[4]  = {front_conn, front_conn, rear_conn, rear_conn};
+      const bool ch_fault[4] = {f_ch.isM1Fault(), f_ch.isM2Fault(), r_ch.isM1Fault(), r_ch.isM2Fault()};
+      const bool ch_enc[4]   = {f_ch.isEnc1Ok(), f_ch.isEnc2Ok(), r_ch.isEnc1Ok(), r_ch.isEnc2Ok()};
+      const bool ch_en[4]    = {f_ch.isM1Enabled(), f_ch.isM2Enabled(), r_ch.isM1Enabled(), r_ch.isM2Enabled()};
+
+      const bool cmd_active[4] = {
+        s_prev_diff_valid && (fabsf(s_prev_diff.rpm_FL) > 5.0f || s_prev_diff.vtrq_max_FL > 0.25f || s_prev_diff.vtrq_min_FL < -0.25f),
+        s_prev_diff_valid && (fabsf(s_prev_diff.rpm_FR) > 5.0f || s_prev_diff.vtrq_max_FR > 0.25f || s_prev_diff.vtrq_min_FR < -0.25f),
+        s_prev_diff_valid && (fabsf(s_prev_diff.rpm_RL) > 5.0f || s_prev_diff.vtrq_max_RL > 0.25f || s_prev_diff.vtrq_min_RL < -0.25f),
+        s_prev_diff_valid && (fabsf(s_prev_diff.rpm_RR) > 5.0f || s_prev_diff.vtrq_max_RR > 0.25f || s_prev_diff.vtrq_min_RR < -0.25f)
+      };
+
+      wheel_mask = 0;
+      for (int i = 0; i < 4; i++) {
+        uint8_t bit = (uint8_t)(1u << i);
+        bool ok = ch_conn[i] && !ch_fault[i] && ((s_isolated_wheel_mask & bit) == 0);
+
+        if (ch_conn[i] && !ch_enc[i]) {
+          if (s_enc_bad_ticks[i] < 255) s_enc_bad_ticks[i]++;
+          if (s_enc_bad_ticks[i] >= 5) ok = false; // 12.5 ms debounce @ 400 Hz
+        } else {
+          s_enc_bad_ticks[i] = 0;
+        }
+
+        if (!s_drive_stopped && !s_estop_latched && s_drive_active_ticks > 20 &&
+            ch_conn[i] && cmd_active[i] && !ch_en[i]) {
+          if (s_dis_ticks[i] < 255) s_dis_ticks[i]++;
+          if (s_dis_ticks[i] >= 20) ok = false; // 50 ms debounce @ 400 Hz
+        } else {
+          s_dis_ticks[i] = 0;
+        }
+
+        if (ok) wheel_mask |= bit;
       }
-      s_drive_stopped = true;
-      s_prev_diff_valid = false;
     }
 
     // Working variables
@@ -332,6 +393,7 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       fr_rpm = sim_rpm;
       rl_rpm = sim_rpm;
       rr_rpm = sim_rpm;
+      s_ramp_active = false;
     } else {
       // Live Sensor Inputs from Core 0
       target_v = inputs.override_active ? inputs.target_v : 0.0f;
@@ -346,49 +408,179 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       rl_rpm = WHEEL_SIGN_RL * s_stm32Link.getRL_RPM();
       rr_rpm = WHEEL_SIGN_RR * s_stm32Link.getRR_RPM();
 
-      // Hardware Ramp Speed Governor (Safety speed ceiling on incline/pitch)
-      const float ramp_pitch_threshold_deg = 8.0f;
-      const float ramp_speed_ceiling_mps = 2.0f;
-      if (fabsf(inputs.pitch_deg) >= ramp_pitch_threshold_deg) {
+      // Uniform Hardware Ramp Speed Governor (2.5 m/s @ 8.0 deg + LPF + 5.0 deg exit hysteresis + 0.30s hold)
+      constexpr float kRampPitchEnterDeg = 8.0f;
+      constexpr float kRampPitchExitDeg  = 5.0f;
+      constexpr float kRampHoldTimeS     = 0.30f;
+      constexpr float kRampSpeedLimitMps = 2.5f;
+      constexpr float kPitchLpfTauS      = 0.050f;
+      constexpr float kPitchAlpha = CONTROL_LOOP_DT_S / (kPitchLpfTauS + CONTROL_LOOP_DT_S);
+
+      if (!s_pitch_filt_init) {
+        s_pitch_filt_deg = inputs.pitch_deg;
+        s_pitch_filt_init = true;
+      } else {
+        s_pitch_filt_deg += kPitchAlpha * (inputs.pitch_deg - s_pitch_filt_deg);
+      }
+
+      float abs_pitch_deg = fabsf(s_pitch_filt_deg);
+      if (abs_pitch_deg >= kRampPitchEnterDeg) {
+        s_ramp_active = true;
+        s_ramp_hold_s = kRampHoldTimeS;
+      } else if (s_ramp_hold_s > 0.0f) {
+        s_ramp_hold_s = fmaxf(0.0f, s_ramp_hold_s - CONTROL_LOOP_DT_S);
+        if (s_ramp_hold_s <= 0.0f) {
+          if (abs_pitch_deg < kRampPitchExitDeg) {
+            s_ramp_active = false;
+          } else {
+            s_ramp_hold_s = kRampHoldTimeS;
+          }
+        }
+      } else if (abs_pitch_deg < kRampPitchExitDeg) {
+        s_ramp_active = false;
+      }
+
+      if (s_ramp_active) {
         if (target_v > 0.0f) {
-          target_v = fminf(target_v, ramp_speed_ceiling_mps);
+          target_v = fminf(target_v, kRampSpeedLimitMps);
         } else if (target_v < 0.0f) {
-          target_v = fmaxf(target_v, -ramp_speed_ceiling_mps);
+          target_v = fmaxf(target_v, -kRampSpeedLimitMps);
         }
       }
     }
 
-    // 2. Estimate axle torque effort from previous tick's commanded V_trq bounds & FF
+    // 2. Estimate axle torque effort from previous tick & run 400 Hz cross-wheel fault isolation
     float front_vtrq_avg = 0.0f;
     float rear_vtrq_avg = 0.0f;
     if (s_prev_diff_valid && !s_estop_latched && !s_drive_stopped) {
       constexpr float rpm_to_rad_s = (2.0f * 3.14159265f) / 60.0f;
-      float vtrq_fl = estimateWheelVtrq(s_prev_diff.omega_FL, s_prev_diff.vtrq_min_FL,
-                                        s_prev_diff.vtrq_max_FL, s_prev_diff.vtrq_ff_FL,
-                                        fl_rpm * rpm_to_rad_s);
-      float vtrq_fr = estimateWheelVtrq(s_prev_diff.omega_FR, s_prev_diff.vtrq_min_FR,
-                                        s_prev_diff.vtrq_max_FR, s_prev_diff.vtrq_ff_FR,
-                                        fr_rpm * rpm_to_rad_s);
-      float vtrq_rl = estimateWheelVtrq(s_prev_diff.omega_RL, s_prev_diff.vtrq_min_RL,
-                                        s_prev_diff.vtrq_max_RL, s_prev_diff.vtrq_ff_RL,
-                                        rl_rpm * rpm_to_rad_s);
-      float vtrq_rr = estimateWheelVtrq(s_prev_diff.omega_RR, s_prev_diff.vtrq_min_RR,
-                                        s_prev_diff.vtrq_max_RR, s_prev_diff.vtrq_ff_RR,
-                                        rr_rpm * rpm_to_rad_s);
-#if TEMP_3WD_FR_DEAD
-      (void)vtrq_fr;
-      front_vtrq_avg = vtrq_fl;
-#else
-      front_vtrq_avg = 0.5f * (vtrq_fl + vtrq_fr);
-#endif
-      rear_vtrq_avg = 0.5f * (vtrq_rl + vtrq_rr);
+      constexpr float rpm_to_mps = rpm_to_rad_s * VEHICLE_WHEEL_RADIUS_M * VEHICLE_MOTOR_DIR;
+
+      float vtrq_est[4] = {
+        estimateWheelVtrq(s_prev_diff.omega_FL, s_prev_diff.vtrq_min_FL,
+                          s_prev_diff.vtrq_max_FL, s_prev_diff.vtrq_ff_FL,
+                          fl_rpm * rpm_to_rad_s),
+        estimateWheelVtrq(s_prev_diff.omega_FR, s_prev_diff.vtrq_min_FR,
+                          s_prev_diff.vtrq_max_FR, s_prev_diff.vtrq_ff_FR,
+                          fr_rpm * rpm_to_rad_s),
+        estimateWheelVtrq(s_prev_diff.omega_RL, s_prev_diff.vtrq_min_RL,
+                          s_prev_diff.vtrq_max_RL, s_prev_diff.vtrq_ff_RL,
+                          rl_rpm * rpm_to_rad_s),
+        estimateWheelVtrq(s_prev_diff.omega_RR, s_prev_diff.vtrq_min_RR,
+                          s_prev_diff.vtrq_max_RR, s_prev_diff.vtrq_ff_RR,
+                          rr_rpm * rpm_to_rad_s)
+      };
+
+      // Cross-wheel single-motor anomaly check (400 Hz): isolate 1 stuck/fighting motor to Hi-Z
+      int healthy_cnt_pre = 0;
+      for (int i = 0; i < 4; i++) {
+        if (wheel_mask & (1u << i)) healthy_cnt_pre++;
+      }
+      if (!inputs.fake_data_mode && healthy_cnt_pre >= 3 && fabsf(s_last_v_est) > 0.60f) {
+        const float move_dir = (s_last_v_est >= 0.0f) ? 1.0f : -1.0f;
+        const float v_w[4] = {
+          fl_rpm * rpm_to_mps, fr_rpm * rpm_to_mps,
+          rl_rpm * rpm_to_mps, rr_rpm * rpm_to_mps
+        };
+        const float v_cmd_w[4] = {
+          s_prev_diff.v_FL, s_prev_diff.v_FR,
+          s_prev_diff.v_RL, s_prev_diff.v_RR
+        };
+        const bool torque_ok[4] = {
+          (move_dir > 0.0f) ? (s_prev_diff.vtrq_max_FL > 0.50f) : (s_prev_diff.vtrq_min_FL < -0.50f),
+          (move_dir > 0.0f) ? (s_prev_diff.vtrq_max_FR > 0.50f) : (s_prev_diff.vtrq_min_FR < -0.50f),
+          (move_dir > 0.0f) ? (s_prev_diff.vtrq_max_RL > 0.50f) : (s_prev_diff.vtrq_min_RL < -0.50f),
+          (move_dir > 0.0f) ? (s_prev_diff.vtrq_max_RR > 0.50f) : (s_prev_diff.vtrq_min_RR < -0.50f)
+        };
+
+        int moving_healthy = 0;
+        for (int i = 0; i < 4; i++) {
+          if ((wheel_mask & (1u << i)) && (v_w[i] * move_dir > 0.45f)) {
+            moving_healthy++;
+          }
+        }
+
+        int anom_cnt = 0;
+        int anom_idx = -1;
+        if (moving_healthy >= 2) {
+          for (int i = 0; i < 4; i++) {
+            if (!(wheel_mask & (1u << i))) continue;
+            if ((v_cmd_w[i] * move_dir > 0.35f) && torque_ok[i]) {
+              bool stuck_zero = (fabsf(v_w[i]) < 0.08f);
+              bool fighting = (v_w[i] * move_dir < -0.15f) ||
+                              ((v_w[i] * move_dir < 0.25f * fabsf(s_last_v_est)) &&
+                               (vtrq_est[i] * move_dir > 1.50f));
+              if (stuck_zero || fighting) {
+                anom_cnt++;
+                anom_idx = i;
+              }
+            }
+          }
+        }
+
+        if (anom_cnt == 1 && anom_idx >= 0) {
+          for (int i = 0; i < 4; i++) {
+            if (i == anom_idx) {
+              s_wheel_anom_s[i] += CONTROL_LOOP_DT_S;
+            } else {
+              s_wheel_anom_s[i] = fmaxf(0.0f, s_wheel_anom_s[i] - 2.0f * CONTROL_LOOP_DT_S);
+            }
+          }
+          if (s_wheel_anom_s[anom_idx] >= 0.50f) {
+            uint8_t bit = (uint8_t)(1u << anom_idx);
+            s_isolated_wheel_mask |= bit;
+            wheel_mask &= (uint8_t)~bit;
+            s_stm32Link.disableWheel(bit);
+          }
+        } else {
+          for (int i = 0; i < 4; i++) {
+            s_wheel_anom_s[i] = fmaxf(0.0f, s_wheel_anom_s[i] - 2.0f * CONTROL_LOOP_DT_S);
+          }
+        }
+      }
+
+      if ((wheel_mask & WHEEL_MASK_FRONT) == WHEEL_MASK_FRONT) {
+        front_vtrq_avg = 0.5f * (vtrq_est[0] + vtrq_est[1]);
+      } else if (wheel_mask & WHEEL_BIT_FL) {
+        front_vtrq_avg = vtrq_est[0];
+      } else if (wheel_mask & WHEEL_BIT_FR) {
+        front_vtrq_avg = vtrq_est[1];
+      }
+
+      if ((wheel_mask & WHEEL_MASK_REAR) == WHEEL_MASK_REAR) {
+        rear_vtrq_avg = 0.5f * (vtrq_est[2] + vtrq_est[3]);
+      } else if (wheel_mask & WHEEL_BIT_RL) {
+        rear_vtrq_avg = vtrq_est[2];
+      } else if (wheel_mask & WHEEL_BIT_RR) {
+        rear_vtrq_avg = vtrq_est[3];
+      }
     }
 
-    // 3. Execute 4WD Electronic Differential, Axle Envelopes & Rear TV
-    static float s_last_v_est = 0.0f;
+    // Evaluate drivetrain viability: allow 4WD -> 3WD -> 2WD; E-stop only if <2 healthy wheels or same-side pair dead
+    int healthy_count = 0;
+    for (int i = 0; i < 4; i++) {
+      if (wheel_mask & (1u << i)) healthy_count++;
+    }
+    bool both_left_dead  = ((wheel_mask & WHEEL_MASK_LEFT) == 0);
+    bool both_right_dead = ((wheel_mask & WHEEL_MASK_RIGHT) == 0);
+    bool drivetrain_unusable = !inputs.fake_data_mode &&
+                               (s_front_seen_online || s_rear_seen_online) &&
+                               ((healthy_count < 2) || both_left_dead || both_right_dead);
+    bool hard_fault_trip = core0_stale || (!s_drive_stopped && drivetrain_unusable);
+    bool cmd_timeout_trip = auto_stale || cli_stale;
+    if (hard_fault_trip || cmd_timeout_trip) {
+      if (!s_drive_stopped && drivetrain_unusable) {
+        s_estop_latched = true;
+      }
+      s_drive_stopped = true;
+      s_prev_diff_valid = false;
+    }
+
+    // 3. Execute 4WD/3WD/2WD Electronic Differential, Axle Envelopes & Rear TV
     ElectronicDiffOutputs diff =
         s_ediff.update(target_v, target_steer, gyro_z, CONTROL_LOOP_DT_S,
-                       DEFAULT_ROAD_MU, s_last_v_est, gyro_seq, gyro_ts_us);
+                       DEFAULT_ROAD_MU, s_last_v_est, gyro_seq, gyro_ts_us,
+                       wheel_mask);
 
     // 4. Command Single Steering Servo on LEDC PWM (GPIO 21 @ 333 Hz)
     float servo_pulse_cmd =
@@ -402,7 +594,7 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     FusionOutputs fusion =
         s_fusion.update(fl_rpm, fr_rpm, rl_rpm, rr_rpm, gyro_z, accel_fwd,
                         diff.steer_rad, CONTROL_LOOP_DT_S, front_vtrq_avg,
-                        rear_vtrq_avg);
+                        rear_vtrq_avg, wheel_mask);
     s_last_v_est = fusion.v_est;
 
     // 6. Measure Compute Latency (Cycles -> Microseconds @ 240 MHz)
@@ -453,22 +645,42 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       }
       s_prev_diff_valid = false;
     } else {
-      STM32WheelCmd cmd_fl = mapWheelToSTM32(diff.rpm_FL, diff.vtrq_min_FL,
-                                             diff.vtrq_max_FL, diff.vtrq_ff_FL,
-                                             WHEEL_SIGN_FL);
-#if TEMP_3WD_FR_DEAD
-      STM32WheelCmd cmd_fr = {0.0f, 0.0f, 0.0f, 0.0f};
-#else
-      STM32WheelCmd cmd_fr = mapWheelToSTM32(diff.rpm_FR, diff.vtrq_min_FR,
-                                             diff.vtrq_max_FR, diff.vtrq_ff_FR,
-                                             WHEEL_SIGN_FR);
-#endif
-      STM32WheelCmd cmd_rl = mapWheelToSTM32(diff.rpm_RL, diff.vtrq_min_RL,
-                                             diff.vtrq_max_RL, diff.vtrq_ff_RL,
-                                             WHEEL_SIGN_RL);
-      STM32WheelCmd cmd_rr = mapWheelToSTM32(diff.rpm_RR, diff.vtrq_min_RR,
-                                             diff.vtrq_max_RR, diff.vtrq_ff_RR,
-                                             WHEEL_SIGN_RR);
+      // Retry per-motor Hi-Z disable if an isolated motor still reports enabled
+      if (s_isolated_wheel_mask != 0) {
+        if ((s_isolated_wheel_mask & WHEEL_BIT_FL) && s_stm32Link.getFront().isM1Enabled()) {
+          s_stm32Link.disableWheel(WHEEL_BIT_FL);
+        }
+        if ((s_isolated_wheel_mask & WHEEL_BIT_FR) && s_stm32Link.getFront().isM2Enabled()) {
+          s_stm32Link.disableWheel(WHEEL_BIT_FR);
+        }
+        if ((s_isolated_wheel_mask & WHEEL_BIT_RL) && s_stm32Link.getRear().isM1Enabled()) {
+          s_stm32Link.disableWheel(WHEEL_BIT_RL);
+        }
+        if ((s_isolated_wheel_mask & WHEEL_BIT_RR) && s_stm32Link.getRear().isM2Enabled()) {
+          s_stm32Link.disableWheel(WHEEL_BIT_RR);
+        }
+      }
+      const STM32WheelCmd zero_cmd = {0.0f, 0.0f, 0.0f, 0.0f};
+      STM32WheelCmd cmd_fl = (wheel_mask & WHEEL_BIT_FL)
+                                 ? mapWheelToSTM32(diff.rpm_FL, diff.vtrq_min_FL,
+                                                   diff.vtrq_max_FL, diff.vtrq_ff_FL,
+                                                   WHEEL_SIGN_FL)
+                                 : zero_cmd;
+      STM32WheelCmd cmd_fr = (wheel_mask & WHEEL_BIT_FR)
+                                 ? mapWheelToSTM32(diff.rpm_FR, diff.vtrq_min_FR,
+                                                   diff.vtrq_max_FR, diff.vtrq_ff_FR,
+                                                   WHEEL_SIGN_FR)
+                                 : zero_cmd;
+      STM32WheelCmd cmd_rl = (wheel_mask & WHEEL_BIT_RL)
+                                 ? mapWheelToSTM32(diff.rpm_RL, diff.vtrq_min_RL,
+                                                   diff.vtrq_max_RL, diff.vtrq_ff_RL,
+                                                   WHEEL_SIGN_RL)
+                                 : zero_cmd;
+      STM32WheelCmd cmd_rr = (wheel_mask & WHEEL_BIT_RR)
+                                 ? mapWheelToSTM32(diff.rpm_RR, diff.vtrq_min_RR,
+                                                   diff.vtrq_max_RR, diff.vtrq_ff_RR,
+                                                   WHEEL_SIGN_RR)
+                                 : zero_cmd;
       s_stm32Link.sendDriveTorque(cmd_fl, cmd_fr, cmd_rl, cmd_rr);
       s_prev_diff = diff;
       s_prev_diff_valid = true;
@@ -497,12 +709,17 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     out.delta_omega_tv = diff.delta_omega_tv;
     out.delta_vtrq_tv = diff.delta_vtrq_tv;
     out.vtrq_max_FL = diff.vtrq_max_FL;
+    out.vtrq_max_FR = diff.vtrq_max_FR;
     out.vtrq_max_RL = diff.vtrq_max_RL;
     out.vtrq_max_RR = diff.vtrq_max_RR;
     out.vtrq_ff_FL = diff.vtrq_ff_FL;
+    out.vtrq_ff_FR = diff.vtrq_ff_FR;
     out.vtrq_ff_RL = diff.vtrq_ff_RL;
     out.vtrq_ff_RR = diff.vtrq_ff_RR;
     out.is_countersteering = diff.is_countersteering;
+    out.wheel_health_mask = wheel_mask;
+    out.isolated_wheel_mask = s_isolated_wheel_mask;
+    out.ramp_active = s_ramp_active;
 
     out.v_est = fusion.v_est;
     out.v_wheels = fusion.v_wheels;
@@ -651,27 +868,45 @@ static void handleAsciiCommand(const char *raw_line) {
         c.delta_omega_tv,
         c.delta_vtrq_tv);
     Serial.printf(
-        " Vtrq Envelope: FL(max=%.2f ff=%+.2f) RL(max=%.2f ff=%+.2f) RR(max=%.2f ff=%+.2f)\n",
+        " Vtrq Envelope: FL(max=%.2f ff=%+.2f) FR(max=%.2f ff=%+.2f) RL(max=%.2f ff=%+.2f) RR(max=%.2f ff=%+.2f)\n",
         c.vtrq_max_FL, c.vtrq_ff_FL,
+        c.vtrq_max_FR, c.vtrq_ff_FR,
         c.vtrq_max_RL, c.vtrq_ff_RL,
         c.vtrq_max_RR, c.vtrq_ff_RR);
+    Serial.printf(
+        " Drivetrain: Mask=0x%X [FL:%d FR:%d RL:%d RR:%d] | Isolated=0x%X | Ramp=%s\n",
+        c.wheel_health_mask,
+        (c.wheel_health_mask & WHEEL_BIT_FL) ? 1 : 0,
+        (c.wheel_health_mask & WHEEL_BIT_FR) ? 1 : 0,
+        (c.wheel_health_mask & WHEEL_BIT_RL) ? 1 : 0,
+        (c.wheel_health_mask & WHEEL_BIT_RR) ? 1 : 0,
+        c.isolated_wheel_mask,
+        c.ramp_active ? "LIMIT(2.5m/s)" : "OFF");
     Serial.printf(" STM32 Front (FL/FR): %s | Actual RPM: %+.1f / %+.1f | "
-                  "Pkts: %u (Err: %u) | En: %d/%d | Prog: %u%%\n",
+                  "Pkts: %u (Err: %u) | En: %d/%d | Enc: %d/%d | Flt: %d/%d | Prog: %u%%\n",
                   s_stm32Link.isFrontConnected() ? "ONLINE" : "OFFLINE",
                   s_stm32Link.getFL_RPM(), s_stm32Link.getFR_RPM(),
                   s_stm32Link.getFront().getValidPacketCount(),
                   s_stm32Link.getFront().getChecksumErrorCount(),
                   s_stm32Link.getFront().isM1Enabled(),
                   s_stm32Link.getFront().isM2Enabled(),
+                  s_stm32Link.getFront().isEnc1Ok(),
+                  s_stm32Link.getFront().isEnc2Ok(),
+                  s_stm32Link.getFront().isM1Fault(),
+                  s_stm32Link.getFront().isM2Fault(),
                   s_stm32Link.getFront().getCalibProgress());
     Serial.printf(" STM32 Rear  (RL/RR): %s | Actual RPM: %+.1f / %+.1f | "
-                  "Pkts: %u (Err: %u) | En: %d/%d | Prog: %u%%\n",
+                  "Pkts: %u (Err: %u) | En: %d/%d | Enc: %d/%d | Flt: %d/%d | Prog: %u%%\n",
                   s_stm32Link.isRearConnected() ? "ONLINE" : "OFFLINE",
                   s_stm32Link.getRL_RPM(), s_stm32Link.getRR_RPM(),
                   s_stm32Link.getRear().getValidPacketCount(),
                   s_stm32Link.getRear().getChecksumErrorCount(),
                   s_stm32Link.getRear().isM1Enabled(),
                   s_stm32Link.getRear().isM2Enabled(),
+                  s_stm32Link.getRear().isEnc1Ok(),
+                  s_stm32Link.getRear().isEnc2Ok(),
+                  s_stm32Link.getRear().isM1Fault(),
+                  s_stm32Link.getRear().isM2Fault(),
                   s_stm32Link.getRear().getCalibProgress());
     Serial.println(
         F("========================================================\n"));
@@ -688,6 +923,7 @@ static void handleAsciiCommand(const char *raw_line) {
              line.equalsIgnoreCase("START")) {
     s_estop_latched = false;
     s_drive_stopped = false;
+    s_clear_wheel_isolation.store(true, std::memory_order_release);
     s_stm32_pending_ops.fetch_or(STM32_OP_ENABLE, std::memory_order_release);
     Serial.println(F(">>> ⚡ MOTORS ENABLED ON ALL STM32s."));
   } else if (line.equalsIgnoreCase("DISABLE") ||
@@ -812,6 +1048,7 @@ static void handleAsciiCommand(const char *raw_line) {
     s_manual_servo_direct = false;
     s_fake_data_active = false;
     s_drive_stopped = true;
+    s_clear_wheel_isolation.store(true, std::memory_order_release);
     s_ediff.reset();
     s_fusion.reset();
     s_servo.setPulseUs(fmaxf(

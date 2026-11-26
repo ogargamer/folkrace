@@ -64,6 +64,7 @@ struct ElectronicDiffOutputs {
     VehicleSlipState slip_state;
     float yaw_error;          // Measured gyro_z minus omega_ref (rad/s)
     bool is_countersteering;  // True when steering is opposing active oversteer spin
+    uint8_t wheel_health_mask; // Active 4-bit [FL, FR, RL, RR] health mask
 };
 
 class ElectronicDifferential4WD {
@@ -97,7 +98,8 @@ public:
         float mu = DEFAULT_ROAD_MU,
         float v_curr = 0.0f,
         uint32_t gyro_seq = 0,
-        uint64_t gyro_ts_us = 0
+        uint64_t gyro_ts_us = 0,
+        uint8_t wheel_health_mask = WHEEL_MASK_ALL
     );
 
     void setGyroAssistEnabled(bool enabled) { gyro_assist_enabled_ = enabled; }

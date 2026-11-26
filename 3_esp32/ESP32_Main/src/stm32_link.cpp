@@ -201,6 +201,18 @@ void STM32DualLink::disableDrivers() {
     rear_.disableDrivers();
 }
 
+void STM32DualLink::disableWheel(uint8_t wheel_bit) {
+    if (wheel_bit == WHEEL_BIT_FL) {
+        front_.disableMotor(1);
+    } else if (wheel_bit == WHEEL_BIT_FR) {
+        front_.disableMotor(2);
+    } else if (wheel_bit == WHEEL_BIT_RL) {
+        rear_.disableMotor(1);
+    } else if (wheel_bit == WHEEL_BIT_RR) {
+        rear_.disableMotor(2);
+    }
+}
+
 void STM32DualLink::setPID(float kp, float ki) {
     front_.setPID(kp, ki);
     rear_.setPID(kp, ki);

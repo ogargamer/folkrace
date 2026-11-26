@@ -43,7 +43,8 @@ public:
         float steer_rad,
         float dt = CONTROL_LOOP_DT_S,
         float front_vtrq_avg = 0.0f,
-        float rear_vtrq_avg = 0.0f
+        float rear_vtrq_avg = 0.0f,
+        uint8_t wheel_health_mask = WHEEL_MASK_ALL
     );
 
     float getVelocityEst() const { return v_est_; }

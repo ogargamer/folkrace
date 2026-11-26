@@ -99,6 +99,8 @@ enum STM32CommandMode : uint8_t {
     STM32_CMD_ESTOP      = 0x01, // Immediate E-stop: cut PWM, zero voltage, disable drivers
     STM32_CMD_ENABLE     = 0x02, // Enable motor drivers
     STM32_CMD_DISABLE    = 0x03, // Disable motor drivers (Hi-Z, non-latched stop)
+    STM32_CMD_DISABLE_M1 = 0x04, // Disable ONLY Motor 1 (Hi-Z, leave M2 running)
+    STM32_CMD_DISABLE_M2 = 0x05, // Disable ONLY Motor 2 (Hi-Z, leave M1 running)
     STM32_CMD_CALIB_M1   = 0x10, // Start Motor 1 Calibration (param1=align_voltage)
     STM32_CMD_CALIB_M2   = 0x11, // Start Motor 2 Calibration (param1=align_voltage)
     STM32_CMD_SET_PID    = 0x20, // Set velocity PID (param1=Kp, param2=Ki)
@@ -125,9 +127,11 @@ static_assert(sizeof(STM32MotorCommandPacket) == 24, "STM32MotorCommandPacket mu
 #define STM32_STATUS_M2_ENABLED     (1 << 1)
 #define STM32_STATUS_CALIB_ACTIVE   (1 << 2)
 #define STM32_STATUS_STALL_WARNING  (1 << 3)
-#define STM32_STATUS_LATCHED_FAULT  (1 << 4)
+#define STM32_STATUS_M1_FAULT       (1 << 4)
 #define STM32_STATUS_ENC1_OK        (1 << 5)
 #define STM32_STATUS_ENC2_OK        (1 << 6)
+#define STM32_STATUS_M2_FAULT       (1 << 7)
+#define STM32_STATUS_LATCHED_FAULT  (STM32_STATUS_M1_FAULT | STM32_STATUS_M2_FAULT)
 
 struct __attribute__((packed)) STM32FeedbackPacket {
     uint8_t header[2];      // 0xAA, 0x55
@@ -216,6 +220,8 @@ HardwareTimer *foc_timer = nullptr;
 // ----------------------------------------------------------------------------
 volatile bool m1_enabled = false;
 volatile bool m2_enabled = false;
+volatile bool m1_host_disabled = false;
+volatile bool m2_host_disabled = false;
 volatile bool m1_calibrated = false;
 volatile bool m2_calibrated = false;
 
@@ -357,25 +363,49 @@ enum class StallState : uint8_t {
     NORMAL          = 0,
     WARNING         = 1,
     FOLDBACK        = 2,
-    UNWEDGE_DITHER  = 3,
-    LATCHED_FAULT   = 4
+    LATCHED_FAULT   = 3
 };
 
 struct IndustrialStallGuard {
     StallState state = StallState::NORMAL;
     float energy_accumulator = 0.0f;
-    uint32_t state_timer = 0;
-    uint8_t recovery_attempts = 0;
+    uint32_t foldback_trip_ms[STALL_MAX_RECOVERY_TRIES] = {0};
+    uint8_t foldback_trip_count = 0;
     uint8_t enc_fault_ticks = 0;
     bool latched_fault = false;
 
     void reset() {
         state = StallState::NORMAL;
         energy_accumulator = 0.0f;
-        state_timer = 0;
-        recovery_attempts = 0;
+        for (uint8_t i = 0; i < STALL_MAX_RECOVERY_TRIES; i++) {
+            foldback_trip_ms[i] = 0;
+        }
+        foldback_trip_count = 0;
         enc_fault_ticks = 0;
         latched_fault = false;
+    }
+
+    void pruneTrips(uint32_t now_ms) {
+        uint8_t write_idx = 0;
+        for (uint8_t i = 0; i < foldback_trip_count; i++) {
+            if ((uint32_t)(now_ms - foldback_trip_ms[i]) <= STALL_REPEAT_WINDOW_MS) {
+                foldback_trip_ms[write_idx++] = foldback_trip_ms[i];
+            }
+        }
+        foldback_trip_count = write_idx;
+    }
+
+    uint8_t recordFoldbackTrip(uint32_t now_ms) {
+        pruneTrips(now_ms);
+        if (foldback_trip_count < STALL_MAX_RECOVERY_TRIES) {
+            foldback_trip_ms[foldback_trip_count++] = now_ms;
+        } else {
+            for (uint8_t i = 1; i < STALL_MAX_RECOVERY_TRIES; i++) {
+                foldback_trip_ms[i - 1] = foldback_trip_ms[i];
+            }
+            foldback_trip_ms[STALL_MAX_RECOVERY_TRIES - 1] = now_ms;
+        }
+        return foldback_trip_count;
     }
 };
 
@@ -1068,29 +1098,53 @@ void sendBinaryTelemetry(); // Forward declaration for real-time telemetry strea
 static bool s_calib_isolation_active = false;
 static bool s_saved_telemetry_state = true;
 
+void disableSingleMotor(int motor_id, bool clear_fault) {
+    if (motor_id == 1) {
+        m1_enabled = false;
+        motor1.enabled = 0;
+        GPIOA->BSRR = GPIO_BSRR_BR3; // PA3 (M1_EN) LOW
+        TIM2->CR1 &= ~TIM_CR1_UDIS;
+        TIM2->CCR1 = 0; TIM2->CCR2 = 0; TIM2->CCR3 = 0;
+        TIM2->EGR  = TIM_EGR_UG;
+        motor1.voltage.q = 0.0f;
+        motor1.voltage.d = 0.0f;
+        motor1.setPhaseVoltage(0.0f, 0.0f, 0.0f);
+        motor1.disable();
+        driver1.disable();
+        digitalWrite(M1_EN, LOW);
+        resetMotorTorqueCtrl(m1_ctrl, m1_target_rpm, motor1.shaft_velocity, true);
+        if (clear_fault) {
+            stall_guard1.reset();
+            m1_host_disabled = false;
+            motor1.voltage_limit = MOTOR_VOLTAGE_LIMIT;
+            motor1.PID_velocity.limit = motor1.voltage_limit;
+        }
+    } else if (motor_id == 2) {
+        m2_enabled = false;
+        motor2.enabled = 0;
+        GPIOA->BSRR = GPIO_BSRR_BR7; // PA7 (M2_EN) LOW
+        TIM3->CR1 &= ~TIM_CR1_UDIS;
+        TIM3->CCR1 = 0; TIM3->CCR2 = 0; TIM3->CCR3 = 0;
+        TIM3->EGR  = TIM_EGR_UG;
+        motor2.voltage.q = 0.0f;
+        motor2.voltage.d = 0.0f;
+        motor2.setPhaseVoltage(0.0f, 0.0f, 0.0f);
+        motor2.disable();
+        driver2.disable();
+        digitalWrite(M2_EN, LOW);
+        resetMotorTorqueCtrl(m2_ctrl, m2_target_rpm, motor2.shaft_velocity, true);
+        if (clear_fault) {
+            stall_guard2.reset();
+            m2_host_disabled = false;
+            motor2.voltage_limit = MOTOR_VOLTAGE_LIMIT;
+            motor2.PID_velocity.limit = motor2.voltage_limit;
+        }
+    }
+}
+
 void disableBothDrivers() {
-    m1_enabled = false;
-    m2_enabled = false;
-    resetMotorTorqueCtrl(m1_ctrl, m1_target_rpm, motor1.shaft_velocity, true);
-    resetMotorTorqueCtrl(m2_ctrl, m2_target_rpm, motor2.shaft_velocity, true);
-
-    motor1.voltage.q = 0.0f;
-    motor1.voltage.d = 0.0f;
-    motor2.voltage.q = 0.0f;
-    motor2.voltage.d = 0.0f;
-
-    motor1.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-    motor2.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-
-    motor1.disable();
-    motor2.disable();
-    driver1.disable();
-    driver2.disable();
-    digitalWrite(M1_EN, LOW);
-    digitalWrite(M2_EN, LOW);
-
-    stall_guard1.reset();
-    stall_guard2.reset();
+    disableSingleMotor(1, true);
+    disableSingleMotor(2, true);
 }
 
 void triggerGlobalEmergencyStop() {
@@ -2641,6 +2695,7 @@ void processCommand(const char *cmd) {
 
     if (strcmp(cmd, "E1") == 0) {
         g_estop_active = false;
+        m1_host_disabled = false;
         stall_guard1.reset();
         motor1.voltage_limit = MOTOR_VOLTAGE_LIMIT;
         motor1.PID_velocity.limit = motor1.voltage_limit;
@@ -2655,6 +2710,7 @@ void processCommand(const char *cmd) {
     }
     if (strcmp(cmd, "E2") == 0) {
         g_estop_active = false;
+        m2_host_disabled = false;
         stall_guard2.reset();
         motor2.voltage_limit = MOTOR_VOLTAGE_LIMIT;
         motor2.PID_velocity.limit = motor2.voltage_limit;
@@ -2669,6 +2725,8 @@ void processCommand(const char *cmd) {
     }
     if (strcmp(cmd, "E") == 0 || strcmp(cmd, "e") == 0) {
         g_estop_active = false;
+        m1_host_disabled = false;
+        m2_host_disabled = false;
         stall_guard1.reset();
         stall_guard2.reset();
         motor1.voltage_limit = MOTOR_VOLTAGE_LIMIT;
@@ -2692,54 +2750,17 @@ void processCommand(const char *cmd) {
     }
 
     if (strcmp(cmd, "D1") == 0) {
-        m1_enabled = false;
-        motor1.disable();
-        driver1.disable();
-        digitalWrite(M1_EN, LOW);
-        resetMotorTorqueCtrl(m1_ctrl, m1_target_rpm, motor1.shaft_velocity, true);
-        motor1.voltage.q = 0.0f;
-        motor1.voltage.d = 0.0f;
-        stall_guard1.reset();
-        motor1.voltage_limit = MOTOR_VOLTAGE_LIMIT;
-        motor1.PID_velocity.limit = motor1.voltage_limit;
+        disableSingleMotor(1, true);
         Serial.println(">>> M1: DISABLED");
         return;
     }
     if (strcmp(cmd, "D2") == 0) {
-        m2_enabled = false;
-        motor2.disable();
-        driver2.disable();
-        digitalWrite(M2_EN, LOW);
-        resetMotorTorqueCtrl(m2_ctrl, m2_target_rpm, motor2.shaft_velocity, true);
-        motor2.voltage.q = 0.0f;
-        motor2.voltage.d = 0.0f;
-        stall_guard2.reset();
-        motor2.voltage_limit = MOTOR_VOLTAGE_LIMIT;
-        motor2.PID_velocity.limit = motor2.voltage_limit;
+        disableSingleMotor(2, true);
         Serial.println(">>> M2: DISABLED");
         return;
     }
     if (strcmp(cmd, "D") == 0 || strcmp(cmd, "d") == 0) {
-        m1_enabled = false;
-        m2_enabled = false;
-        motor1.disable();
-        motor2.disable();
-        driver1.disable();
-        driver2.disable();
-        digitalWrite(M1_EN, LOW);
-        digitalWrite(M2_EN, LOW);
-        resetMotorTorqueCtrl(m1_ctrl, m1_target_rpm, motor1.shaft_velocity, true);
-        resetMotorTorqueCtrl(m2_ctrl, m2_target_rpm, motor2.shaft_velocity, true);
-        motor1.voltage.q = 0.0f;
-        motor1.voltage.d = 0.0f;
-        motor2.voltage.q = 0.0f;
-        motor2.voltage.d = 0.0f;
-        stall_guard1.reset();
-        stall_guard2.reset();
-        motor1.voltage_limit = MOTOR_VOLTAGE_LIMIT;
-        motor1.PID_velocity.limit = motor1.voltage_limit;
-        motor2.voltage_limit = MOTOR_VOLTAGE_LIMIT;
-        motor2.PID_velocity.limit = motor2.voltage_limit;
+        disableBothDrivers();
         Serial.println(">>> BOTH MOTORS: DISABLED");
         return;
     }
@@ -3285,18 +3306,25 @@ void updateStallGuard(int id, BLDCMotor &motor, FastBLDCDriver3PWM &driver,
                       MotorTorqueCtrl &ctrl,
                       volatile bool &enabled, volatile float &target_rpm,
                       IndustrialStallGuard &guard, float dt) {
-    if (!enabled) {
+    (void)driver;
+    (void)en_pin;
+    (void)target_rpm;
+
+    if (guard.latched_fault) {
+        if (enabled) {
+            disableSingleMotor(id, false);
+        }
         ctrl.stall_vtrq_cap = MOTOR_VOLTAGE_LIMIT;
-        guard.reset();
         return;
     }
 
-    if (guard.latched_fault) {
-        enabled = false;
-        motor.disable();
-        driver.disable();
-        digitalWrite(en_pin, LOW);
-        resetMotorTorqueCtrl(ctrl, target_rpm, motor.shaft_velocity, true);
+    if (!enabled) {
+        ctrl.stall_vtrq_cap = MOTOR_VOLTAGE_LIMIT;
+        guard.energy_accumulator = fmaxf(0.0f, guard.energy_accumulator - (STALL_I2T_LEAK_RATE * dt));
+        if (guard.energy_accumulator < (STALL_I2T_TRIP_ENERGY * STALL_CLEAR_ENERGY_RATIO)) {
+            guard.state = StallState::NORMAL;
+        }
+        guard.enc_fault_ticks = 0;
         return;
     }
 
@@ -3306,14 +3334,10 @@ void updateStallGuard(int id, BLDCMotor &motor, FastBLDCDriver3PWM &driver,
         if (guard.enc_fault_ticks < 255) {
             guard.enc_fault_ticks++;
         }
-        if (guard.enc_fault_ticks >= 5) {
+        if (guard.enc_fault_ticks >= 5) { // 25 ms debounce @ 200 Hz
             guard.state = StallState::LATCHED_FAULT;
             guard.latched_fault = true;
-            enabled = false;
-            motor.disable();
-            driver.disable();
-            digitalWrite(en_pin, LOW);
-            resetMotorTorqueCtrl(ctrl, target_rpm, motor.shaft_velocity, true);
+            disableSingleMotor(id, false);
             Serial.print("[ENC_FAULT]:M"); Serial.println(id);
             return;
         }
@@ -3335,20 +3359,25 @@ void updateStallGuard(int id, BLDCMotor &motor, FastBLDCDriver3PWM &driver,
 
     bool stall_qualified = effort_active && !is_reversing && (motion_stalled || severe_lag);
 
-    // Thermal I^2*t leaky energy accumulator
+    // Thermal I^2*t leaky energy accumulator (capped so cooldown to 30% stays bounded)
     if (stall_qualified) {
         float excess = (abs_effort * abs_effort) - (STALL_I2T_CONT_VOLTS * STALL_I2T_CONT_VOLTS);
         if (excess > 0.0f) {
-            guard.energy_accumulator += excess * dt;
+            guard.energy_accumulator = fminf(STALL_I2T_TRIP_ENERGY * 1.15f,
+                                             guard.energy_accumulator + excess * dt);
         }
     } else {
         guard.energy_accumulator = fmaxf(0.0f, guard.energy_accumulator - (STALL_I2T_LEAK_RATE * dt));
     }
 
-    // Progressive Multi-Stage Mitigation FSM
+    const float clear_energy = STALL_I2T_TRIP_ENERGY * STALL_CLEAR_ENERGY_RATIO;
+    uint32_t now_ms = millis();
+
+    // Progressive Thermal Foldback FSM (zero 20 kHz ISR overhead, no unwedge dither)
     switch (guard.state) {
         case StallState::NORMAL:
             ctrl.stall_vtrq_cap = MOTOR_VOLTAGE_LIMIT;
+            guard.pruneTrips(now_ms);
             if (guard.energy_accumulator >= (STALL_I2T_TRIP_ENERGY * 0.60f)) {
                 guard.state = StallState::WARNING;
             }
@@ -3356,52 +3385,37 @@ void updateStallGuard(int id, BLDCMotor &motor, FastBLDCDriver3PWM &driver,
 
         case StallState::WARNING:
             ctrl.stall_vtrq_cap = MOTOR_VOLTAGE_LIMIT;
-            if (guard.energy_accumulator < (STALL_I2T_TRIP_ENERGY * 0.30f)) {
+            if (guard.energy_accumulator < clear_energy) {
                 guard.state = StallState::NORMAL;
             } else if (guard.energy_accumulator >= STALL_I2T_TRIP_ENERGY) {
-                guard.state = StallState::FOLDBACK;
-                guard.state_timer = millis();
-                ctrl.stall_vtrq_cap = STALL_FOLDBACK_VOLTS;
-                Serial.print("[STALL_FOLDBACK]:M"); Serial.println(id);
+                uint8_t trips = guard.recordFoldbackTrip(now_ms);
+                if (trips >= STALL_MAX_RECOVERY_TRIES) {
+                    guard.state = StallState::LATCHED_FAULT;
+                    guard.latched_fault = true;
+                    disableSingleMotor(id, false);
+                    Serial.print("[STALL_FAULT]:M"); Serial.println(id);
+                } else {
+                    guard.state = StallState::FOLDBACK;
+                    ctrl.stall_vtrq_cap = STALL_FOLDBACK_VOLTS;
+                    Serial.print("[STALL_FOLDBACK]:M"); Serial.println(id);
+                }
             }
             break;
 
         case StallState::FOLDBACK:
             ctrl.stall_vtrq_cap = STALL_FOLDBACK_VOLTS;
-            if (millis() - guard.state_timer >= 300) {
-                if (guard.recovery_attempts < STALL_MAX_RECOVERY_TRIES) {
-                    guard.recovery_attempts++;
-                    guard.state = StallState::UNWEDGE_DITHER;
-                    guard.state_timer = millis();
-                    setMotorCommand(ctrl, target_rpm, -target_rpm * 0.5f,
-                                    -STALL_FOLDBACK_VOLTS, STALL_FOLDBACK_VOLTS, 0.0f);
-                } else {
-                    guard.state = StallState::LATCHED_FAULT;
-                    guard.latched_fault = true;
-                    enabled = false;
-                    driver.disable();
-                    resetMotorTorqueCtrl(ctrl, target_rpm, motor.shaft_velocity, true);
-                    Serial.print("[STALL_FAULT]:M"); Serial.println(id);
-                }
-            }
-            break;
-
-        case StallState::UNWEDGE_DITHER:
-            ctrl.stall_vtrq_cap = STALL_FOLDBACK_VOLTS;
-            if (abs_actual >= STALL_VELOCITY_FLOOR_RPM * 2.0f) {
-                guard.reset();
+            if (guard.energy_accumulator < clear_energy) {
+                guard.state = StallState::NORMAL;
                 ctrl.stall_vtrq_cap = MOTOR_VOLTAGE_LIMIT;
                 Serial.print("[STALL_CLEAR]:M"); Serial.println(id);
-            } else if (millis() - guard.state_timer >= STALL_DITHER_PULSE_MS) {
-                guard.state = StallState::FOLDBACK;
-                guard.state_timer = millis();
             }
             break;
 
         case StallState::LATCHED_FAULT:
-            enabled = false;
-            driver.disable();
-            resetMotorTorqueCtrl(ctrl, target_rpm, motor.shaft_velocity, true);
+            if (enabled) {
+                disableSingleMotor(id, false);
+            }
+            ctrl.stall_vtrq_cap = MOTOR_VOLTAGE_LIMIT;
             break;
     }
 }
@@ -3450,7 +3464,7 @@ void sendBinaryTelemetry() {
     if (!encoder1.last_no_mag) s1 |= (1 << 2);
     if (encoder1.last_parity_ok) s1 |= (1 << 3);
     if (m1_is_stalled)         s1 |= (1 << 4);
-    if (stall_guard1.state == StallState::WARNING || stall_guard1.state == StallState::FOLDBACK || stall_guard1.state == StallState::UNWEDGE_DITHER || stall_guard1.latched_fault) {
+    if (stall_guard1.state == StallState::WARNING || stall_guard1.state == StallState::FOLDBACK || stall_guard1.latched_fault) {
         s1 |= (1 << 4);
     }
     if (m1_calib_active)       s1 |= (1 << 5);
@@ -3469,7 +3483,7 @@ void sendBinaryTelemetry() {
     if (!encoder2.last_no_mag) s2 |= (1 << 2);
     if (encoder2.last_parity_ok) s2 |= (1 << 3);
     if (m2_is_stalled)         s2 |= (1 << 4);
-    if (stall_guard2.state == StallState::WARNING || stall_guard2.state == StallState::FOLDBACK || stall_guard2.state == StallState::UNWEDGE_DITHER || stall_guard2.latched_fault) {
+    if (stall_guard2.state == StallState::WARNING || stall_guard2.state == StallState::FOLDBACK || stall_guard2.latched_fault) {
         s2 |= (1 << 4);
     }
     if (m2_calib_active)       s2 |= (1 << 5);
@@ -3515,9 +3529,10 @@ void sendESP32Feedback() {
     if (m2_enabled) st |= STM32_STATUS_M2_ENABLED;
     if (m1_calib_active || m2_calib_active) st |= STM32_STATUS_CALIB_ACTIVE;
     if (stall_guard1.state != StallState::NORMAL || stall_guard2.state != StallState::NORMAL) st |= STM32_STATUS_STALL_WARNING;
-    if (stall_guard1.latched_fault || stall_guard2.latched_fault) st |= STM32_STATUS_LATCHED_FAULT;
-    if (encoder1.last_parity_ok && !encoder1.last_no_mag) st |= STM32_STATUS_ENC1_OK;
-    if (encoder2.last_parity_ok && !encoder2.last_no_mag) st |= STM32_STATUS_ENC2_OK;
+    if (stall_guard1.latched_fault) st |= STM32_STATUS_M1_FAULT;
+    if (stall_guard2.latched_fault) st |= STM32_STATUS_M2_FAULT;
+    if (encoder1.is_connected && encoder1.last_parity_ok && !encoder1.last_no_mag) st |= STM32_STATUS_ENC1_OK;
+    if (encoder2.is_connected && encoder2.last_parity_ok && !encoder2.last_no_mag) st |= STM32_STATUS_ENC2_OK;
     resp.status_flags = st;
 
     resp.m1_actual_rpm = motor1.shaftVelocity() * 9.54929659f;
@@ -3621,16 +3636,34 @@ void processESP32Link() {
                         case STM32_CMD_ENABLE:
                             if (!s_calib_isolation_active) {
                                 g_estop_active = false;
-                                m1_ctrl.updateKe(motor1.KV_rating);
-                                m2_ctrl.updateKe(motor2.KV_rating);
-                                resetMotorTorqueCtrl(m1_ctrl, m1_target_rpm, motor1.shaft_velocity, true);
-                                resetMotorTorqueCtrl(m2_ctrl, m2_target_rpm, motor2.shaft_velocity, true);
-                                m1_enabled = true;
-                                m2_enabled = true;
-                                driver1.enable();
-                                driver2.enable();
-                                motor1.enable();
-                                motor2.enable();
+                                m1_host_disabled = false;
+                                m2_host_disabled = false;
+                                stall_guard1.reset();
+                                stall_guard2.reset();
+
+                                if (encoder1.is_connected && !encoder1.last_no_mag) {
+                                    m1_ctrl.updateKe(motor1.KV_rating);
+                                    resetMotorTorqueCtrl(m1_ctrl, m1_target_rpm, motor1.shaft_velocity, true);
+                                    m1_enabled = true;
+                                    driver1.enable();
+                                    motor1.enable();
+                                } else {
+                                    disableSingleMotor(1, false);
+                                    stall_guard1.state = StallState::LATCHED_FAULT;
+                                    stall_guard1.latched_fault = true;
+                                }
+
+                                if (encoder2.is_connected && !encoder2.last_no_mag) {
+                                    m2_ctrl.updateKe(motor2.KV_rating);
+                                    resetMotorTorqueCtrl(m2_ctrl, m2_target_rpm, motor2.shaft_velocity, true);
+                                    m2_enabled = true;
+                                    driver2.enable();
+                                    motor2.enable();
+                                } else {
+                                    disableSingleMotor(2, false);
+                                    stall_guard2.state = StallState::LATCHED_FAULT;
+                                    stall_guard2.latched_fault = true;
+                                }
                             }
                             break;
 
@@ -3638,6 +3671,28 @@ void processESP32Link() {
                             if (!s_calib_isolation_active) {
                                 have_latest_drive = false;
                                 disableBothDrivers();
+                            }
+                            break;
+
+                        case STM32_CMD_DISABLE_M1:
+                            if (!s_calib_isolation_active) {
+                                m1_host_disabled = true;
+                                disableSingleMotor(1, false);
+                                latest_drive_m1 = 0.0f;
+                                latest_m1_vmin_mv = 0;
+                                latest_m1_vmax_mv = 0;
+                                latest_m1_vff_mv = 0;
+                            }
+                            break;
+
+                        case STM32_CMD_DISABLE_M2:
+                            if (!s_calib_isolation_active) {
+                                m2_host_disabled = true;
+                                disableSingleMotor(2, false);
+                                latest_drive_m2 = 0.0f;
+                                latest_m2_vmin_mv = 0;
+                                latest_m2_vmax_mv = 0;
+                                latest_m2_vff_mv = 0;
                             }
                             break;
 
@@ -3714,24 +3769,32 @@ void processESP32Link() {
     }
 
     if (have_latest_drive && !g_estop_active && !s_calib_isolation_active) {
-        setMotorCommand(m1_ctrl, m1_target_rpm, latest_drive_m1,
-                        (float)latest_m1_vmin_mv * 0.001f,
-                        (float)latest_m1_vmax_mv * 0.001f,
-                        (float)latest_m1_vff_mv * 0.001f);
-        setMotorCommand(m2_ctrl, m2_target_rpm, latest_drive_m2,
-                        (float)latest_m2_vmin_mv * 0.001f,
-                        (float)latest_m2_vmax_mv * 0.001f,
-                        (float)latest_m2_vff_mv * 0.001f);
+        if (!stall_guard1.latched_fault && !m1_host_disabled) {
+            setMotorCommand(m1_ctrl, m1_target_rpm, latest_drive_m1,
+                            (float)latest_m1_vmin_mv * 0.001f,
+                            (float)latest_m1_vmax_mv * 0.001f,
+                            (float)latest_m1_vff_mv * 0.001f);
+        }
+        if (!stall_guard2.latched_fault && !m2_host_disabled) {
+            setMotorCommand(m2_ctrl, m2_target_rpm, latest_drive_m2,
+                            (float)latest_m2_vmin_mv * 0.001f,
+                            (float)latest_m2_vmax_mv * 0.001f,
+                            (float)latest_m2_vff_mv * 0.001f);
+        }
 
-        // Never auto-enable disabled drivers on an idle (0, 0, 0) command.
-        if (((fabsf(latest_drive_m1) > 0.01f) || (latest_m1_vmin_mv != 0) || (latest_m1_vmax_mv != 0)) && !m1_enabled) {
+        // Never auto-enable disabled drivers on an idle (0, 0, 0) command or faulted/isolated motor.
+        if (!m1_enabled && !stall_guard1.latched_fault && !m1_host_disabled &&
+            encoder1.is_connected && !encoder1.last_no_mag &&
+            ((fabsf(latest_drive_m1) > 0.01f) || (latest_m1_vmin_mv != 0) || (latest_m1_vmax_mv != 0))) {
             m1_ctrl.updateKe(motor1.KV_rating);
             resetMotorTorqueCtrl(m1_ctrl, m1_target_rpm, motor1.shaft_velocity, false);
             m1_enabled = true;
             driver1.enable();
             motor1.enable();
         }
-        if (((fabsf(latest_drive_m2) > 0.01f) || (latest_m2_vmin_mv != 0) || (latest_m2_vmax_mv != 0)) && !m2_enabled) {
+        if (!m2_enabled && !stall_guard2.latched_fault && !m2_host_disabled &&
+            encoder2.is_connected && !encoder2.last_no_mag &&
+            ((fabsf(latest_drive_m2) > 0.01f) || (latest_m2_vmin_mv != 0) || (latest_m2_vmax_mv != 0))) {
             m2_ctrl.updateKe(motor2.KV_rating);
             resetMotorTorqueCtrl(m2_ctrl, m2_target_rpm, motor2.shaft_velocity, false);
             m2_enabled = true;

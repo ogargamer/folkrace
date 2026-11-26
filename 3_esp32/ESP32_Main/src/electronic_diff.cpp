@@ -41,14 +41,12 @@ constexpr float kOverspeedFloorRadS = 18.0f;      // ~0.50 m/s safety overspeed 
 constexpr float kUnderspeedFloorRadS = 16.0f;     // ~0.44 m/s ABS underspeed floor below v_est
 constexpr float kSlipCeilingRatio = 0.15f;        // 15% high-speed longitudinal slip allowance
 
-#if TEMP_3WD_FR_DEAD
-constexpr float kKaFront = 0.0f;                  // Zero front FF while FR is dead to prevent asymmetric torque steer
-constexpr float kKaRear  = 0.72f;                 // Compensate rear FF in temporary 3WD mode
-constexpr float kTemp3wdFlVtrqCap = 1.50f;        // Keep FL drive torque low until FR is restored
-#else
-constexpr float kKaFront = 0.61f;                 // 4WD launch FF gain (V / (m/s^2))
-constexpr float kKaRear  = 0.61f;                 // 4WD launch FF gain (V / (m/s^2))
-#endif
+constexpr float kKa4wdFront = 0.61f;              // 4WD launch FF gain (V / (m/s^2))
+constexpr float kKa4wdRear  = 0.61f;              // 4WD launch FF gain (V / (m/s^2))
+constexpr float kKa3wdHealthyAxle = 0.72f;        // Boosted FF on surviving 2-wheel axle in 3WD
+constexpr float kKa2wdHealthyAxle = 0.85f;        // Boosted FF on surviving 2-wheel axle in 2WD (RWD/FWD)
+constexpr float kSingleFrontWheelVtrqCap = 1.50f; // Cap surviving front wheel torque in 3WD to prevent torque steer
+constexpr float kSingleRearWheelVtrqCap  = 1.50f; // Cap surviving rear wheel torque in 3WD to prevent yaw pull
 
 // Rear Torque Vectoring & Axle Envelope defaults
 constexpr float kTvDeadbandRadS = 0.20f;          // +/- 0.20 rad/s deadband on yaw rate error
@@ -59,6 +57,7 @@ constexpr float kDefaultOversteerMuCap = 1.20f;   // Oversteer reference grip ca
 constexpr float kTvSlipRatioMax = 0.10f;          // 10% wheel speed slip ceiling (8-12% Shore A22 peak)
 constexpr float kTvSlipFloorRadS = 4.0f;          // 3-5 rad/s low-speed TV slip floor
 constexpr float kFrontTurnMinFrac = 0.15f;        // Reserve ~85% front friction circle at full steering lock
+constexpr float kFrontTurnMinFracFwd2wd = 0.45f;  // Retain cornering drive authority in 2WD FWD fallback
 } // namespace
 
 ElectronicDifferential4WD::ElectronicDifferential4WD(
@@ -135,11 +134,53 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     float mu,
     float v_curr,
     uint32_t gyro_seq,
-    uint64_t gyro_ts_us
+    uint64_t gyro_ts_us,
+    uint8_t wheel_health_mask
 ) {
     ElectronicDiffOutputs out;
     const float safe_dt = (dt > 1e-5f) ? dt : CONTROL_LOOP_DT_S;
     const float safe_mu = fmaxf(0.10f, mu);
+
+    const bool fl_ok = (wheel_health_mask & WHEEL_BIT_FL) != 0;
+    const bool fr_ok = (wheel_health_mask & WHEEL_BIT_FR) != 0;
+    const bool rl_ok = (wheel_health_mask & WHEEL_BIT_RL) != 0;
+    const bool rr_ok = (wheel_health_mask & WHEEL_BIT_RR) != 0;
+    const int front_ok_cnt = (fl_ok ? 1 : 0) + (fr_ok ? 1 : 0);
+    const int rear_ok_cnt  = (rl_ok ? 1 : 0) + (rr_ok ? 1 : 0);
+    out.wheel_health_mask = wheel_health_mask;
+
+    float ka_front = kKa4wdFront;
+    float ka_rear  = kKa4wdRear;
+    bool effective_rear_tv = rear_tv_enabled_;
+    if (front_ok_cnt == 2 && rear_ok_cnt == 2) {
+        // 4WD: symmetric 4WD + Rear TV + full front FF
+        ka_front = kKa4wdFront;
+        ka_rear  = kKa4wdRear;
+    } else if (front_ok_cnt == 1 && rear_ok_cnt == 2) {
+        // 3WD (1 front dead): zero front FF, boost rear FF, keep Rear TV
+        ka_front = 0.0f;
+        ka_rear  = kKa3wdHealthyAxle;
+    } else if (front_ok_cnt == 2 && rear_ok_cnt == 1) {
+        // 3WD (1 rear dead): disable Rear TV, boost front FF, zero rear FF
+        ka_front = kKa3wdHealthyAxle;
+        ka_rear  = 0.0f;
+        effective_rear_tv = false;
+    } else if (front_ok_cnt == 0 && rear_ok_cnt == 2) {
+        // 2WD RWD: disable Rear TV, symmetric rear 2WD
+        ka_front = 0.0f;
+        ka_rear  = kKa2wdHealthyAxle;
+        effective_rear_tv = false;
+    } else if (front_ok_cnt == 2 && rear_ok_cnt == 0) {
+        // 2WD FWD: disable Rear TV, symmetric front 2WD
+        ka_front = kKa2wdHealthyAxle;
+        ka_rear  = 0.0f;
+        effective_rear_tv = false;
+    } else {
+        // Diagonal 2WD / fallback: zero FF and disable Rear TV
+        ka_front = 0.0f;
+        ka_rear  = 0.0f;
+        effective_rear_tv = false;
+    }
 
     // -------------------------------------------------------------------------
     // 1. Driver Steering Intent (Speed-Capped & Asymmetric Slew)
@@ -367,8 +408,8 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     if (fabsf(v_err_long) > 0.05f) {
         a_x_cmd = fmaxf(-kFfDecelMaxMps2, fminf(kFfAccelMaxMps2, v_err_long / kFfTrackTauS));
     }
-    float v_ff_front_base = kKaFront * a_x_cmd;
-    float v_ff_rear_base  = kKaRear  * a_x_cmd;
+    float v_ff_front_base = ka_front * a_x_cmd;
+    float v_ff_rear_base  = ka_rear  * a_x_cmd;
 
     // -------------------------------------------------------------------------
     // 5. Kinematic Yaw Rate & 45% Geometric Ackermann Knuckle Headings
@@ -441,8 +482,11 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         out.v_FL = fl_x * cosf(out.steer_left_rad) + front_y * sinf(out.steer_left_rad);
         out.v_FR = fr_x * cosf(out.steer_right_rad) + front_y * sinf(out.steer_right_rad);
 
-        float v_peak = fmaxf(fmaxf(fabsf(out.v_FL), fabsf(out.v_FR)),
-                             fmaxf(fabsf(out.v_RL), fabsf(out.v_RR)));
+        float v_peak = 0.0f;
+        if (fl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_FL));
+        if (fr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_FR));
+        if (rl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RL));
+        if (rr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RR));
         out.scale_factor = 1.0f;
         if (v_peak > v_max_wheel_) {
             out.scale_factor = v_max_wheel_ / v_peak;
@@ -464,12 +508,19 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         out.rpm_RL = out.omega_RL * rad_s_to_rpm;
         out.rpm_RR = out.omega_RR * rad_s_to_rpm;
 
-        out.vtrq_min_FL = out.vtrq_min_FR = -kVtrqFullV;
-        out.vtrq_max_FL = out.vtrq_max_FR =  kVtrqFullV;
-        out.vtrq_ff_FL  = out.vtrq_ff_FR  = fmaxf(-kVtrqFullV, fminf(kVtrqFullV, v_ff_front_base));
-        out.vtrq_min_RL = out.vtrq_min_RR = -kVtrqFullV;
-        out.vtrq_max_RL = out.vtrq_max_RR =  kVtrqFullV;
-        out.vtrq_ff_RL  = out.vtrq_ff_RR  = fmaxf(-kVtrqFullV, fminf(kVtrqFullV, v_ff_rear_base));
+        float rev_f_cap = (front_ok_cnt == 1) ? kSingleFrontWheelVtrqCap : kVtrqFullV;
+        float rev_r_cap = (rear_ok_cnt == 1)  ? kSingleRearWheelVtrqCap  : kVtrqFullV;
+        out.vtrq_min_FL = out.vtrq_min_FR = -rev_f_cap;
+        out.vtrq_max_FL = out.vtrq_max_FR =  rev_f_cap;
+        out.vtrq_ff_FL  = out.vtrq_ff_FR  = (front_ok_cnt == 1) ? 0.0f : fmaxf(-rev_f_cap, fminf(rev_f_cap, v_ff_front_base));
+        out.vtrq_min_RL = out.vtrq_min_RR = -rev_r_cap;
+        out.vtrq_max_RL = out.vtrq_max_RR =  rev_r_cap;
+        out.vtrq_ff_RL  = out.vtrq_ff_RR  = (rear_ok_cnt == 1)  ? 0.0f : fmaxf(-rev_r_cap, fminf(rev_r_cap, v_ff_rear_base));
+
+        if (!fl_ok) { out.v_FL = out.omega_FL = out.rpm_FL = 0.0f; out.vtrq_min_FL = out.vtrq_max_FL = out.vtrq_ff_FL = 0.0f; }
+        if (!fr_ok) { out.v_FR = out.omega_FR = out.rpm_FR = 0.0f; out.vtrq_min_FR = out.vtrq_max_FR = out.vtrq_ff_FR = 0.0f; }
+        if (!rl_ok) { out.v_RL = out.omega_RL = out.rpm_RL = 0.0f; out.vtrq_min_RL = out.vtrq_max_RL = out.vtrq_ff_RL = 0.0f; }
+        if (!rr_ok) { out.v_RR = out.omega_RR = out.rpm_RR = 0.0f; out.vtrq_min_RR = out.vtrq_max_RR = out.vtrq_ff_RR = 0.0f; }
         return out;
     }
 
@@ -540,7 +591,8 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // 9. Front Axle Envelope (Zero L/R Vectoring + Steering-Coupled V_trq)
     // -------------------------------------------------------------------------
     float steer_norm = fmaxf(0.0f, fminf(1.0f, fabsf(current_steer_rad_) / fmaxf(1e-4f, max_steer_rad_)));
-    float front_steer_scale = kFrontTurnMinFrac + (1.0f - kFrontTurnMinFrac) * (1.0f - steer_norm) * (1.0f - steer_norm);
+    float front_turn_min_frac = (rear_ok_cnt == 0) ? kFrontTurnMinFracFwd2wd : kFrontTurnMinFrac;
+    float front_steer_scale = front_turn_min_frac + (1.0f - front_turn_min_frac) * (1.0f - steer_norm) * (1.0f - steer_norm);
     bool is_braking = (effective_target_v < v_curr - 0.10f) && (v_curr > 0.20f);
 
     float v_f_max = front_env_enabled_ ? (kVtrqFullV * front_steer_scale) : kVtrqFullV;
@@ -564,9 +616,12 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         v_f_ff  *= (1.0f - us_frac);
     }
 
-#if TEMP_3WD_FR_DEAD
-    v_f_max = fminf(v_f_max, kTemp3wdFlVtrqCap);
-#endif
+    if (front_ok_cnt == 1) {
+        // 3WD / single surviving front wheel: cap torque and zero FF to prevent torque steer
+        v_f_max = fminf(v_f_max, kSingleFrontWheelVtrqCap);
+        v_f_min = fmaxf(v_f_min, -kSingleFrontWheelVtrqCap);
+        v_f_ff  = 0.0f;
+    }
     v_f_ff = fmaxf(v_f_min, fminf(v_f_max, v_f_ff));
     out.vtrq_min_FL = out.vtrq_min_FR = v_f_min;
     out.vtrq_max_FL = out.vtrq_max_FR = v_f_max;
@@ -577,7 +632,7 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // -------------------------------------------------------------------------
     float delta_omega_tv = 0.0f;
     float delta_vtrq_tv = 0.0f;
-    if (rear_tv_enabled_ && speed_abs >= v_slip_gate_) {
+    if (effective_rear_tv && speed_abs >= v_slip_gate_) {
         float e_psi = is_os ? (-excess_yaw) : (omega_tv_target_ - gyro_z_rad_s);
         float e_db = 0.0f;
         if (fabsf(e_psi) > kTvDeadbandRadS) {
@@ -629,6 +684,12 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
             v_max_RR = inner_max;
             v_ff_RR  = is_countersteering ? 0.0f : fmaxf(0.0f, fminf(inner_max, v_ff_rear_base + delta_vtrq_tv));
         }
+    } else if (front_ok_cnt == 0 && rear_ok_cnt == 2) {
+        // Symmetric 2WD RWD fallback (no front axle)
+        v_max_RL = v_max_RR = kVtrqFullV;
+        v_min_RL = v_min_RR = is_braking ? -kVtrqFullV : -1.0f;
+        v_ff_RL  = fmaxf(v_min_RL, fminf(v_max_RL, v_ff_rear_base));
+        v_ff_RR  = fmaxf(v_min_RR, fminf(v_max_RR, v_ff_rear_base));
     } else {
         float lat_sig = v_yaw * gyro_z_rad_s + 0.35f * v_yaw * omega_tv_target_;
         float lat_load = fmaxf(0.0f, fminf(1.0f, fabsf(v_yaw * gyro_z_rad_s) / fmaxf(1.0f, safe_mu * GRAVITY_G_CONST)));
@@ -653,6 +714,16 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         }
         v_ff_RL = fmaxf(v_min_RL, fminf(v_max_RL, v_ff_rear_base - delta_vtrq_tv));
         v_ff_RR = fmaxf(v_min_RR, fminf(v_max_RR, v_ff_rear_base + delta_vtrq_tv));
+    }
+
+    if (rear_ok_cnt == 1) {
+        // 3WD (1 rear wheel dead): cap surviving rear wheel torque and zero FF to prevent yaw pull
+        v_max_RL = fminf(v_max_RL, kSingleRearWheelVtrqCap);
+        v_min_RL = fmaxf(v_min_RL, -kSingleRearWheelVtrqCap);
+        v_ff_RL  = 0.0f;
+        v_max_RR = fminf(v_max_RR, kSingleRearWheelVtrqCap);
+        v_min_RR = fmaxf(v_min_RR, -kSingleRearWheelVtrqCap);
+        v_ff_RR  = 0.0f;
     }
 
     out.vtrq_min_RL = v_min_RL;
@@ -680,8 +751,11 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     out.v_FR = fr_x * cosf(out.steer_right_rad) + front_y * sinf(out.steer_right_rad);
 
     // Proportional saturation scaling (preserve turning radius at speed limit)
-    float v_peak = fmaxf(fmaxf(fabsf(out.v_FL), fabsf(out.v_FR)),
-                         fmaxf(fabsf(out.v_RL), fabsf(out.v_RR)));
+    float v_peak = 0.0f;
+    if (fl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_FL));
+    if (fr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_FR));
+    if (rl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RL));
+    if (rr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RR));
     out.scale_factor = 1.0f;
     if (v_peak > v_max_wheel_) {
         out.scale_factor = v_max_wheel_ / v_peak;
@@ -703,6 +777,11 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     out.rpm_FR = out.omega_FR * rad_s_to_rpm;
     out.rpm_RL = out.omega_RL * rad_s_to_rpm;
     out.rpm_RR = out.omega_RR * rad_s_to_rpm;
+
+    if (!fl_ok) { out.v_FL = out.omega_FL = out.rpm_FL = 0.0f; out.vtrq_min_FL = out.vtrq_max_FL = out.vtrq_ff_FL = 0.0f; }
+    if (!fr_ok) { out.v_FR = out.omega_FR = out.rpm_FR = 0.0f; out.vtrq_min_FR = out.vtrq_max_FR = out.vtrq_ff_FR = 0.0f; }
+    if (!rl_ok) { out.v_RL = out.omega_RL = out.rpm_RL = 0.0f; out.vtrq_min_RL = out.vtrq_max_RL = out.vtrq_ff_RL = 0.0f; }
+    if (!rr_ok) { out.v_RR = out.omega_RR = out.rpm_RR = 0.0f; out.vtrq_min_RR = out.vtrq_max_RR = out.vtrq_ff_RR = 0.0f; }
 
     return out;
 }

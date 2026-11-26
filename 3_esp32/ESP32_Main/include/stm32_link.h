@@ -36,6 +36,7 @@ public:
     void emergencyStop() { sendPacket(STM32_CMD_ESTOP); }
     void enableDrivers() { sendPacket(STM32_CMD_ENABLE); }
     void disableDrivers() { sendPacket(STM32_CMD_DISABLE); }
+    void disableMotor(int motor_id) { sendPacket(motor_id == 1 ? STM32_CMD_DISABLE_M1 : STM32_CMD_DISABLE_M2); }
     void setPID(float kp, float ki) { sendPacket(STM32_CMD_SET_PID, kp, ki); }
     void startCalibration(int motor_id, float align_voltage = 4.0f) {
         sendPacket(motor_id == 1 ? STM32_CMD_CALIB_M1 : STM32_CMD_CALIB_M2, align_voltage, 0.0f);
@@ -51,11 +52,15 @@ public:
     uint8_t getStatusFlags() const { return isConnected() ? status_flags_ : 0; }
     uint8_t getCalibProgress() const { return isConnected() ? calib_progress_ : 0; }
 
-    bool isM1Enabled() const { return (status_flags_ & STM32_STATUS_M1_ENABLED) != 0; }
-    bool isM2Enabled() const { return (status_flags_ & STM32_STATUS_M2_ENABLED) != 0; }
-    bool isCalibActive() const { return (status_flags_ & STM32_STATUS_CALIB_ACTIVE) != 0; }
-    bool isStalled() const { return (status_flags_ & STM32_STATUS_STALL_WARNING) != 0; }
-    bool hasFault() const { return (status_flags_ & STM32_STATUS_LATCHED_FAULT) != 0; }
+    bool isM1Enabled() const { return isConnected() && ((status_flags_ & STM32_STATUS_M1_ENABLED) != 0); }
+    bool isM2Enabled() const { return isConnected() && ((status_flags_ & STM32_STATUS_M2_ENABLED) != 0); }
+    bool isCalibActive() const { return isConnected() && ((status_flags_ & STM32_STATUS_CALIB_ACTIVE) != 0); }
+    bool isStalled() const { return isConnected() && ((status_flags_ & STM32_STATUS_STALL_WARNING) != 0); }
+    bool isM1Fault() const { return isConnected() && ((status_flags_ & STM32_STATUS_M1_FAULT) != 0); }
+    bool isM2Fault() const { return isConnected() && ((status_flags_ & STM32_STATUS_M2_FAULT) != 0); }
+    bool hasFault() const { return isConnected() && ((status_flags_ & STM32_STATUS_LATCHED_FAULT) != 0); }
+    bool isEnc1Ok() const { return isConnected() && ((status_flags_ & STM32_STATUS_ENC1_OK) != 0); }
+    bool isEnc2Ok() const { return isConnected() && ((status_flags_ & STM32_STATUS_ENC2_OK) != 0); }
 
     uint32_t getValidPacketCount() const { return valid_packet_count_; }
     uint32_t getChecksumErrorCount() const { return checksum_error_count_; }
@@ -102,6 +107,7 @@ public:
     void emergencyStop();
     void enableDrivers();
     void disableDrivers();
+    void disableWheel(uint8_t wheel_bit);
     void setPID(float kp, float ki);
     void saveFlash();
     void enterDFU(bool front = true, bool rear = true);

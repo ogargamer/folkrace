@@ -343,7 +343,8 @@ bool init_and_upload_firmware(VL53L8CX_Configuration *p_dev,
   status |= vl53l8cx_set_ranging_frequency_hz(p_dev, current_frequency_hz);
   status |= vl53l8cx_set_target_order(p_dev, current_target_order);
   status |= vl53l8cx_set_sharpener_percent(p_dev, current_sharpener);
-  status |= vl53l8cx_set_VHV_repeat_count(p_dev, 14400);
+  // Run VHV temperature calibration once on start_ranging() (0 disables periodic mid-heat recalibration pauses).
+  status |= vl53l8cx_set_VHV_repeat_count(p_dev, 0);
 
   if (status != 0) {
     TOF_LOG("[WARN] %s config status non-zero: %u\n", ctx->name, status);

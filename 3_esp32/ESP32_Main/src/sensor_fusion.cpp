@@ -40,10 +40,18 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     float steer_rad,
     float dt,
     float front_vtrq_avg,
-    float rear_vtrq_avg
+    float rear_vtrq_avg,
+    uint8_t wheel_health_mask
 ) {
     FusionOutputs out;
     float step_dt = (dt > 0.0f) ? dt : dt_;
+
+    const bool fl_ok = (wheel_health_mask & WHEEL_BIT_FL) != 0;
+    const bool fr_ok = (wheel_health_mask & WHEEL_BIT_FR) != 0;
+    const bool rl_ok = (wheel_health_mask & WHEEL_BIT_RL) != 0;
+    const bool rr_ok = (wheel_health_mask & WHEEL_BIT_RR) != 0;
+    const bool has_front = fl_ok || fr_ok;
+    const bool has_rear  = rl_ok || rr_ok;
 
     // 1. Convert shaft RPM to linear rolling speeds (m/s)
     // Motor direction convention: positive RPM moves vehicle forward with VEHICLE_MOTOR_DIR = 1.0
@@ -53,80 +61,110 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     float v_rl = rl_rpm * rpm_to_mps;
     float v_rr = rr_rpm * rpm_to_mps;
 
-    // 2. Rear Axle unsteered speed
-    float v_rear_avg = 0.5f * (v_rl + v_rr);
-    out.v_rear_avg = v_rear_avg;
-
-    // 3. Front Axle: Project steered wheels along vehicle longitudinal body axis
+    // 2. Rear & Front Axle averages using only healthy wheels
     float cos_steer = cosf(steer_rad);
     float v_fl_proj = v_fl * cos_steer;
     float v_fr_proj = v_fr * cos_steer;
-#if TEMP_3WD_FR_DEAD
-    (void)v_fr_proj;
-    float v_front_avg = v_fl_proj;
-#else
-    float v_front_avg = 0.5f * (v_fl_proj + v_fr_proj);
-#endif
+
+    float v_rear_avg = 0.0f;
+    if (rl_ok && rr_ok) {
+        v_rear_avg = 0.5f * (v_rl + v_rr);
+    } else if (rl_ok) {
+        v_rear_avg = v_rl;
+    } else if (rr_ok) {
+        v_rear_avg = v_rr;
+    }
+
+    float v_front_avg = 0.0f;
+    if (fl_ok && fr_ok) {
+        v_front_avg = 0.5f * (v_fl_proj + v_fr_proj);
+    } else if (fl_ok) {
+        v_front_avg = v_fl_proj;
+    } else if (fr_ok) {
+        v_front_avg = v_fr_proj;
+    }
+
+    if (!has_rear && has_front) v_rear_avg = v_front_avg;
+    if (!has_front && has_rear) v_front_avg = v_rear_avg;
+    out.v_rear_avg = v_rear_avg;
     out.v_front_avg = v_front_avg;
 
-    // 4. Project each wheel onto chassis centerline (sign: +gyro_z = left turn)
-    float v_rl_body = v_rl + 0.5f * W_r_ * gyro_z_rad_s;
-    float v_rr_body = v_rr - 0.5f * W_r_ * gyro_z_rad_s;
-    float v_fl_body = v_fl_proj + 0.5f * W_f_ * gyro_z_rad_s;
-    float v_fr_body = v_fr_proj - 0.5f * W_f_ * gyro_z_rad_s;
+    // 4. Project each healthy wheel onto chassis centerline (sign: +gyro_z = left turn)
+    float w[4];
+    int n = 0;
+    if (rl_ok) w[n++] = v_rl + 0.5f * W_r_ * gyro_z_rad_s;
+    if (rr_ok) w[n++] = v_rr - 0.5f * W_r_ * gyro_z_rad_s;
+    if (fl_ok) w[n++] = v_fl_proj + 0.5f * W_f_ * gyro_z_rad_s;
+    if (fr_ok) w[n++] = v_fr_proj - 0.5f * W_f_ * gyro_z_rad_s;
 
-    // 5. Reference wheel selection by torque sign
-    float v_trq_avg = 0.5f * (front_vtrq_avg + rear_vtrq_avg);
+    // Insertion sort ascending over n <= 4 healthy wheels
+    for (int i = 1; i < n; i++) {
+        float key = w[i];
+        int j = i - 1;
+        while (j >= 0 && w[j] > key) {
+            w[j + 1] = w[j];
+            j--;
+        }
+        w[j + 1] = key;
+    }
+
+    // 5. Reference wheel selection by torque sign (4WD / 3WD / 2WD / 1WD)
+    float v_trq_avg = 0.0f;
+    if (has_front && has_rear) {
+        v_trq_avg = 0.5f * (front_vtrq_avg + rear_vtrq_avg);
+    } else if (has_front) {
+        v_trq_avg = front_vtrq_avg;
+    } else if (has_rear) {
+        v_trq_avg = rear_vtrq_avg;
+    }
+
     float v_wheel_ref = 0.0f;
-
-#if TEMP_3WD_FR_DEAD
-    (void)v_fr_body;
-    // 3WD fallback: sort [RL, RR, FL] ascending
-    float w0 = v_rl_body;
-    float w1 = v_rr_body;
-    float w2 = v_fl_body;
-    if (w0 > w1) std::swap(w0, w1);
-    if (w1 > w2) std::swap(w1, w2);
-    if (w0 > w1) std::swap(w0, w1);
-
-    if (v_trq_avg > 0.35f) {
-        // Positive drive: lowest (capped front wheel) unless dead-zero guard trips
-        v_wheel_ref = (fabsf(w1) > 0.30f && fabsf(w0) < 0.05f) ? w1 : w0;
-    } else if (v_trq_avg < -0.35f) {
-        // Braking / negative drive: highest unless single-wheel upward outlier
-        v_wheel_ref = (fabsf(w2 - w1) < 1.50f) ? w2 : w1;
+    if (n == 4) {
+        if (v_trq_avg > 0.35f) {
+            // Positive drive: 2nd-lowest (rejects rear spin + 1 faulty low outlier)
+            v_wheel_ref = w[1];
+        } else if (v_trq_avg < -0.35f) {
+            // Braking: 2nd-highest (rejects locking wheels + 1 faulty high outlier)
+            v_wheel_ref = w[2];
+        } else {
+            // Coasting / light load: median of 4
+            v_wheel_ref = 0.5f * (w[1] + w[2]);
+        }
+    } else if (n == 3) {
+        if (v_trq_avg > 0.35f) {
+            // Positive drive: lowest unless dead-zero guard trips
+            v_wheel_ref = (fabsf(w[1]) > 0.30f && fabsf(w[0]) < 0.05f) ? w[1] : w[0];
+        } else if (v_trq_avg < -0.35f) {
+            // Braking / negative drive: highest unless single-wheel upward outlier
+            v_wheel_ref = (fabsf(w[2] - w[1]) < 1.50f) ? w[2] : w[1];
+        } else {
+            v_wheel_ref = w[1];
+        }
+    } else if (n == 2) {
+        if (v_trq_avg > 0.35f) {
+            v_wheel_ref = (fabsf(w[1]) > 0.30f && fabsf(w[0]) < 0.05f) ? w[1] : w[0];
+        } else if (v_trq_avg < -0.35f) {
+            v_wheel_ref = (fabsf(w[1] - w[0]) < 1.50f) ? w[1] : w[0];
+        } else {
+            v_wheel_ref = 0.5f * (w[0] + w[1]);
+        }
+    } else if (n == 1) {
+        v_wheel_ref = w[0];
     } else {
-        v_wheel_ref = w1;
+        v_wheel_ref = v_est_;
     }
-#else
-    // 4WD: sort [RL, RR, FL, FR] ascending into w0 <= w1 <= w2 <= w3
-    float w0 = v_rl_body;
-    float w1 = v_rr_body;
-    float w2 = v_fl_body;
-    float w3 = v_fr_body;
-    if (w0 > w1) std::swap(w0, w1);
-    if (w2 > w3) std::swap(w2, w3);
-    if (w0 > w2) std::swap(w0, w2);
-    if (w1 > w3) std::swap(w1, w3);
-    if (w1 > w2) std::swap(w1, w2);
-
-    if (v_trq_avg > 0.35f) {
-        // Positive drive: 2nd-lowest (rejects rear spin + 1 faulty low outlier)
-        v_wheel_ref = w1;
-    } else if (v_trq_avg < -0.35f) {
-        // Braking: 2nd-highest (rejects locking wheels + 1 faulty high outlier)
-        v_wheel_ref = w2;
-    } else {
-        // Coasting / light load: median of 4
-        v_wheel_ref = 0.5f * (w1 + w2);
-    }
-#endif
     out.v_wheels = v_wheel_ref;
 
-    // 6. Dynamic Slip Estimation
-    float rear_diff_yaw_rate = (v_rr - v_rl) / fmaxf(0.01f, W_r_);
-    float diff_error = fabsf(rear_diff_yaw_rate - gyro_z_rad_s);
-    float axle_discrepancy = fabsf(v_front_avg - v_rear_avg);
+    // 6. Dynamic Slip Estimation (only across healthy pairs/axles)
+    float diff_error = 0.0f;
+    if (rl_ok && rr_ok) {
+        float rear_diff_yaw_rate = (v_rr - v_rl) / fmaxf(0.01f, W_r_);
+        diff_error = fabsf(rear_diff_yaw_rate - gyro_z_rad_s);
+    } else if (fl_ok && fr_ok) {
+        float front_diff_yaw_rate = (v_fr_proj - v_fl_proj) / fmaxf(0.01f, W_f_);
+        diff_error = fabsf(front_diff_yaw_rate - gyro_z_rad_s);
+    }
+    float axle_discrepancy = (has_front && has_rear) ? fabsf(v_front_avg - v_rear_avg) : 0.0f;
     float wheel_accel = (v_wheel_ref - v_est_) / fmaxf(1e-4f, step_dt);
     float accel_mismatch = fabsf(wheel_accel - accel_fwd_m_s2);
 
@@ -139,8 +177,18 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     out.slip_ratio = slip_indicator;
 
     // 7. Inertial Prediction & Torque/Slip-Gated Complementary Fusion
-    float min_axle_vtrq = fminf(fabsf(front_vtrq_avg), fabsf(rear_vtrq_avg));
-    float max_axle_vtrq = fmaxf(fabsf(front_vtrq_avg), fabsf(rear_vtrq_avg));
+    float min_axle_vtrq = 0.0f;
+    float max_axle_vtrq = 0.0f;
+    if (has_front && has_rear) {
+        min_axle_vtrq = fminf(fabsf(front_vtrq_avg), fabsf(rear_vtrq_avg));
+        max_axle_vtrq = fmaxf(fabsf(front_vtrq_avg), fabsf(rear_vtrq_avg));
+    } else if (has_front) {
+        min_axle_vtrq = fabsf(front_vtrq_avg);
+        max_axle_vtrq = fabsf(front_vtrq_avg);
+    } else if (has_rear) {
+        min_axle_vtrq = fabsf(rear_vtrq_avg);
+        max_axle_vtrq = fabsf(rear_vtrq_avg);
+    }
     float trq_t = fminf(1.0f, fmaxf(0.0f, (min_axle_vtrq - 0.80f) / (2.20f - 0.80f)));
     float beta_trq = 0.20f - trq_t * (0.20f - 0.035f);
     float beta_slip = 0.20f - 0.165f * slip_indicator;

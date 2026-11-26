@@ -43,13 +43,23 @@
 // servo pulses, slip thresholds, and friction parameters are synchronized from
 // brain/vehicle_config.json via include/vehicle_params.h.
 
-// --- 4WD Wheel Polarity & Temporary 3WD Toggle ---
+// --- 4WD Wheel Polarity & Live 4-Bit Wheel Health Mask ---
 // Physical shaft polarity so +RPM always drives the chassis forward.
 #define WHEEL_SIGN_FL     ( 1.0f)
-#define WHEEL_SIGN_FR     ( 1.0f) // Verify on bench when FR driver is restored
+#define WHEEL_SIGN_FR     ( 1.0f) // BENCH-VERIFY polarity before first live 4WD run
 #define WHEEL_SIGN_RL     ( 1.0f)
 #define WHEEL_SIGN_RR     (-1.0f) // Inverted physical mount vs FL/RL
-#define TEMP_3WD_FR_DEAD  1       // Temporary 3WD workaround: flip to 0 once FR driver is fixed
+
+// Live 4-bit Wheel Health Mask [FL, FR, RL, RR]
+#define WHEEL_BIT_FL      (1u << 0)
+#define WHEEL_BIT_FR      (1u << 1)
+#define WHEEL_BIT_RL      (1u << 2)
+#define WHEEL_BIT_RR      (1u << 3)
+#define WHEEL_MASK_ALL    (WHEEL_BIT_FL | WHEEL_BIT_FR | WHEEL_BIT_RL | WHEEL_BIT_RR)
+#define WHEEL_MASK_FRONT  (WHEEL_BIT_FL | WHEEL_BIT_FR)
+#define WHEEL_MASK_REAR   (WHEEL_BIT_RL | WHEEL_BIT_RR)
+#define WHEEL_MASK_LEFT   (WHEEL_BIT_FL | WHEEL_BIT_RL)
+#define WHEEL_MASK_RIGHT  (WHEEL_BIT_FR | WHEEL_BIT_RR)
 
 // =============================================================================
 // STM32 FOC Dual-Motor Real-Time 400 Hz Protocol
@@ -64,6 +74,8 @@ enum STM32CommandMode : uint8_t {
     STM32_CMD_ESTOP      = 0x01, // Immediate E-stop: cut PWM, zero voltage, disable drivers
     STM32_CMD_ENABLE     = 0x02, // Enable motor drivers
     STM32_CMD_DISABLE    = 0x03, // Disable motor drivers (Hi-Z, non-latched stop)
+    STM32_CMD_DISABLE_M1 = 0x04, // Disable ONLY Motor 1 (Hi-Z, leave M2 running)
+    STM32_CMD_DISABLE_M2 = 0x05, // Disable ONLY Motor 2 (Hi-Z, leave M1 running)
     STM32_CMD_CALIB_M1   = 0x10, // Start Motor 1 Calibration (param1=align_voltage)
     STM32_CMD_CALIB_M2   = 0x11, // Start Motor 2 Calibration (param1=align_voltage)
     STM32_CMD_SET_PID    = 0x20, // Set velocity PID (param1=Kp, param2=Ki)
@@ -92,9 +104,11 @@ static_assert(sizeof(STM32MotorCommandPacket) == 24, "STM32MotorCommandPacket mu
 #define STM32_STATUS_M2_ENABLED     (1 << 1)
 #define STM32_STATUS_CALIB_ACTIVE   (1 << 2)
 #define STM32_STATUS_STALL_WARNING  (1 << 3)
-#define STM32_STATUS_LATCHED_FAULT  (1 << 4)
+#define STM32_STATUS_M1_FAULT       (1 << 4)
 #define STM32_STATUS_ENC1_OK        (1 << 5)
 #define STM32_STATUS_ENC2_OK        (1 << 6)
+#define STM32_STATUS_M2_FAULT       (1 << 7)
+#define STM32_STATUS_LATCHED_FAULT  (STM32_STATUS_M1_FAULT | STM32_STATUS_M2_FAULT)
 
 // 13-Byte High-Speed Feedback Packet (received from STM32 in 400 Hz ping-pong reply)
 struct __attribute__((__packed__)) STM32FeedbackPacket {

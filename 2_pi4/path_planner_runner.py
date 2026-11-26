@@ -177,8 +177,7 @@ def run_path_planner():
     planner_running = False
     was_mcu_main_connected = False
     was_driving_links_ok = False
-    seen_stm32_front = False
-    seen_stm32_rear = False
+    prev_drive_mode_tag = "NONE"
     brake_until = 0.0
 
     live_tof_list: List[float] = [0.0] * 16
@@ -345,19 +344,26 @@ def run_path_planner():
             was_mcu_main_connected = mcu_main_now
 
             if not planner_running:
-                seen_stm32_front = False
-                seen_stm32_rear = False
+                prev_drive_mode_tag = "NONE"
             elif mcu_main_now:
-                if stm32_front_now:
-                    seen_stm32_front = True
-                if stm32_rear_now:
-                    seen_stm32_rear = True
+                if stm32_front_now and stm32_rear_now:
+                    drive_mode_tag = "4WD"
+                elif stm32_front_now:
+                    drive_mode_tag = "2WD_FWD"
+                elif stm32_rear_now:
+                    drive_mode_tag = "2WD_RWD"
+                else:
+                    drive_mode_tag = "OFFLINE"
 
-            axles_ok = (
-                (not seen_stm32_front or stm32_front_now)
-                and (not seen_stm32_rear or stm32_rear_now)
-                and (stm32_front_now or stm32_rear_now)
-            )
+                if drive_mode_tag != prev_drive_mode_tag:
+                    if prev_drive_mode_tag == "4WD" and drive_mode_tag in ("2WD_FWD", "2WD_RWD"):
+                        print(f"[Planner Core 1] ⚠ Axle degraded: 4WD -> {drive_mode_tag} (continuing)")
+                    elif prev_drive_mode_tag in ("2WD_FWD", "2WD_RWD") and drive_mode_tag == "4WD":
+                        print("[Planner Core 1] ✅ Both STM32 axles online: 4WD restored")
+                    prev_drive_mode_tag = drive_mode_tag
+
+            # Permit single-axle 2WD (FWD or RWD) if one STM32 disconnects; stop only if both are offline
+            axles_ok = stm32_front_now or stm32_rear_now
 
             # 2. Execute Shared Autonomous Brain Step (only when started AND Main, ToF & STM32 links are live)
             driving_links_ok = has_live_sensor_feed and mcu_main_now and axles_ok

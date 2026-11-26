@@ -197,8 +197,11 @@
 #define STALL_FOLDBACK_VOLTS                                                   \
   2.00f // Safe continuous holding voltage during foldback (V)
 #define STALL_MAX_RECOVERY_TRIES                                               \
-  3                              // Dither unwedge attempts before hard shutdown
-#define STALL_DITHER_PULSE_MS 80 // Duration of reverse recovery pulse (ms)
+  3 // Repeated foldback trips within window before single-motor Hi-Z isolation
+#define STALL_REPEAT_WINDOW_MS                                                 \
+  10000UL // Sliding window (ms) for repeated foldback isolation
+#define STALL_CLEAR_ENERGY_RATIO                                               \
+  0.30f // Auto-clear foldback when I^2*t energy cools below 30%
 
 // Real-Time Control Loop Frequencies
 #define FOC_COMMUTATION_HZ                                                     \
