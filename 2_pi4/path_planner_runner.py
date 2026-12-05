@@ -264,6 +264,15 @@ def run_path_planner():
                         hud_active_until = time.monotonic() + 3.0
                     elif p_cmd == "HUD_OFF":
                         hud_active_until = 0.0
+                    elif p_cmd == "NEW_SESSION_RESET_FLOW":
+                        if getattr(brain, "track_flow", None) is not None:
+                            brain.track_flow.reset()
+                        if hasattr(brain.costmap, "set_track_flow"):
+                            brain.costmap.set_track_flow(0.0, 0.0)
+                        if hasattr(brain.planner, "set_track_flow_state"):
+                            brain.planner.set_track_flow_state(0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0)
+                        new_sid = flog_logger.rotate_session()
+                        print(f"[Planner Core 1] 🆕 NEW SESSION ({new_sid}) & IMU Track Flow reset to 0")
                 except (BlockingIOError, socket.error):
                     break
                 except Exception:
@@ -435,8 +444,11 @@ def run_path_planner():
                 brain.recovery_manager.reset()
                 brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
                 brain.pose_tracker.reset()
+                # Preserve learned track flow across brief stop/starts on the same track;
+                # mark paused so Bayes filter smoothly re-localizes on restart.
+                # Use NEW_SESSION_RESET_FLOW button to explicitly clear track flow from 0.
                 if getattr(brain, "track_flow", None) is not None:
-                    brain.track_flow.reset()
+                    brain.track_flow._was_paused = True
                 mode_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "STANDBY")
                 status_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "OFFLINE")
                 brain_telem = {
@@ -593,6 +605,8 @@ def run_path_planner():
                 telemetry["flog_frames"] = flog_logger.total_frames_recorded
                 telemetry["flog_dropped"] = flog_logger.dropped_frames
                 telemetry["flog_bytes"] = flog_logger.total_bytes_written
+                if getattr(brain, "track_flow", None) is not None and "track_flow" not in telemetry:
+                    telemetry["track_flow"] = brain.track_flow.get_telemetry_dict()
 
                 if need_full_telem:
                     if active_mcu and "rpms_act" in active_mcu:

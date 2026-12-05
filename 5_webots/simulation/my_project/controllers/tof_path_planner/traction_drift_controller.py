@@ -8,52 +8,40 @@
 """
 
 import math
+import os
+import sys
 from typing import Dict, Any, Optional
 
-try:
-    from .planner_config import (
-        WHEELBASE,
-        TRACK_REAR,
-        MAX_STEERING_RAD,
-        ENABLE_TRACTION_DRIFT_CONTROL,
-        V_ARM_DRIFT_MPS,
-        V_DISARM_CRAWL_MPS,
-        V_CRAWL_FLOOR_MPS,
-        BETA_SCRUB_RAD,
-        BETA_DRIFT_RAD,
-        BETA_SPIN_RAD,
-        K_BETA,
-        K_YAW_RATE,
-        K_YAW_DOT,
-        K_RECOVERY_RELAX,
-        ANTI_SNAP_HOLD_TIME_S,
-        D_BETA_LP_ALPHA,
-        ENABLE_DYNAMIC_MU_SCALING,
-        ALPHA_SLEW_DROP_RATE,
-        ALPHA_SLEW_RISE_RATE,
-    )
-except ImportError:
-    from planner_config import (
-        WHEELBASE,
-        TRACK_REAR,
-        MAX_STEERING_RAD,
-        ENABLE_TRACTION_DRIFT_CONTROL,
-        V_ARM_DRIFT_MPS,
-        V_DISARM_CRAWL_MPS,
-        V_CRAWL_FLOOR_MPS,
-        BETA_SCRUB_RAD,
-        BETA_DRIFT_RAD,
-        BETA_SPIN_RAD,
-        K_BETA,
-        K_YAW_RATE,
-        K_YAW_DOT,
-        K_RECOVERY_RELAX,
-        ANTI_SNAP_HOLD_TIME_S,
-        D_BETA_LP_ALPHA,
-        ENABLE_DYNAMIC_MU_SCALING,
-        ALPHA_SLEW_DROP_RATE,
-        ALPHA_SLEW_RISE_RATE,
-    )
+_CURR_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_CURR_DIR, "..", "..", "..", "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from brain.planner_config import (
+    WHEELBASE,
+    TRACK_REAR,
+    MAX_STEERING_RAD,
+    V_MIN_CRUISE,
+)
+
+# Webots-only optional drift & optical-flow controller constants (disabled by default)
+ENABLE_OPTICAL_FLOW_SENSOR: bool = False
+ENABLE_TRACTION_DRIFT_CONTROL: bool = False
+V_ARM_DRIFT_MPS: float = V_MIN_CRUISE
+V_DISARM_CRAWL_MPS: float = 0.60
+V_CRAWL_FLOOR_MPS: float = 0.40
+BETA_SCRUB_RAD: float = math.radians(3.5)
+BETA_DRIFT_RAD: float = math.radians(7.5)
+BETA_SPIN_RAD: float = math.radians(18.0)
+K_BETA: float = 1.10
+K_YAW_RATE: float = 0.06
+K_YAW_DOT: float = 0.015
+K_RECOVERY_RELAX: float = 0.45
+ANTI_SNAP_HOLD_TIME_S: float = 0.080
+D_BETA_LP_ALPHA: float = 0.43
+ENABLE_DYNAMIC_MU_SCALING: bool = False
+ALPHA_SLEW_DROP_RATE: float = 4.0
+ALPHA_SLEW_RISE_RATE: float = 2.5
 
 
 class TractionDriftController:

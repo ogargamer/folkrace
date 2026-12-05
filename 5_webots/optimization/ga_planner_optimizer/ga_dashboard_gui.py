@@ -84,7 +84,7 @@ from ga_planner_config import (
 )
 from ga_optimizer import GAController, run_genetic_algorithm, HISTORY_CSV_FILE, BEST_GENOME_FILE, CHECKPOINT_FILE
 
-SL_MPC_DLL_PATH = os.path.join(MY_PROJECT_DIR, "controllers", "tof_path_planner", "curvilinear_sl_mpc.dll")
+SL_MPC_DLL_PATH = os.path.join(os.path.dirname(WEBOTS_DIR), "brain", "curvilinear_sl_mpc.dll")
 CPP_SL_MPC_AVAILABLE = os.path.exists(SL_MPC_DLL_PATH)
 
 PLANNER_COLORS = {

@@ -586,6 +586,8 @@ class BinaryFlightLogger:
         self.min_free_space_bytes = int(min_free_space_bytes)
         self.max_dir_bytes = int(max_dir_bytes)
 
+        self.session_name = session_name
+        self._rotate_seq = 0
         now_dt = datetime.datetime.now()
         timestamp_str = now_dt.strftime("%Y%m%d_%H%M%S")
         self.session_id = f"{session_name}_{timestamp_str}" if session_name else f"session_{timestamp_str}"
@@ -635,6 +637,8 @@ class BinaryFlightLogger:
                 while True:
                     try:
                         chunk = self.queue.get_nowait()
+                        if isinstance(chunk, tuple) and len(chunk) >= 4 and chunk[0] == "__ROTATE__":
+                            continue
                         remaining.extend(chunk)
                         cnt += 1
                     except queue.Empty:
@@ -654,6 +658,55 @@ class BinaryFlightLogger:
                     pass
                 self._fp = None
         print(f"[FlogLogger] Stopped. Frames: {self.total_frames_recorded}, Dropped: {self.dropped_frames}")
+
+    def rotate_session(self) -> str:
+        """
+        Non-blocking session rotation for Core 1:
+        Creates a new .flog session ID + header and enqueues an atomic file switch
+        handled by the Core 2/3 writer thread (flush + fsync + close old, open new).
+        """
+        now_dt = datetime.datetime.now()
+        timestamp_str = now_dt.strftime("%Y%m%d_%H%M%S")
+        base_id = f"{self.session_name}_{timestamp_str}" if self.session_name else f"session_{timestamp_str}"
+        if base_id == self.session_id or os.path.exists(os.path.join(self.output_dir, f"{base_id}.flog")):
+            self._rotate_seq += 1
+            new_session_id = f"{base_id}_{self._rotate_seq:02d}"
+        else:
+            new_session_id = base_id
+
+        new_created_at = now_dt.isoformat()
+        new_start_ts = time.time()
+        new_flog_path = os.path.join(self.output_dir, f"{new_session_id}.flog")
+        new_meta = dict(self.meta)
+        new_meta["session_id"] = new_session_id
+        new_meta["created_at"] = new_created_at
+        new_header = build_flog_header(new_start_ts, new_meta)
+
+        self.session_id = new_session_id
+        self.created_at = new_created_at
+        self.session_start_timestamp = new_start_ts
+        self.flog_path = new_flog_path
+        self.meta = new_meta
+        self.header_bytes = new_header
+        self.total_frames_recorded = 0
+        self.dropped_frames = 0
+        self.total_bytes_written = len(new_header)
+
+        if self.running:
+            sentinel = ("__ROTATE__", new_session_id, new_flog_path, new_header)
+            try:
+                self.queue.put_nowait(sentinel)
+            except queue.Full:
+                try:
+                    self.queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.queue.put_nowait(sentinel)
+                except queue.Full:
+                    pass
+        print(f"[FlogLogger] Rotating to new flight log session: {new_flog_path}")
+        return new_session_id
 
     def record_frame_bytes(self, frame_bytes: bytes) -> bool:
         """Strictly non-blocking ingestion of a pre-packed 161-byte frame."""
@@ -680,20 +733,61 @@ class BinaryFlightLogger:
         dirty_since_fsync = False
         disk_check_counter = 0
 
+        def _handle_rotate(new_path: str, new_hdr: bytes) -> None:
+            nonlocal buf, buf_frames, last_flush, last_fsync, dirty_since_fsync
+            if self._fp is not None:
+                try:
+                    if buf:
+                        self._fp.write(buf)
+                        buf.clear()
+                        buf_frames = 0
+                    self._fp.flush()
+                    os.fsync(self._fp.fileno())
+                except Exception as e:
+                    print(f"[FlogLogger] Flush error on rotate: {e}")
+                finally:
+                    try:
+                        self._fp.close()
+                    except Exception:
+                        pass
+                    self._fp = None
+            try:
+                self._fp = open(new_path, "wb")
+                self._fp.write(new_hdr)
+                self._fp.flush()
+                os.fsync(self._fp.fileno())
+                dirty_since_fsync = False
+                last_flush = time.monotonic()
+                last_fsync = last_flush
+            except Exception as e:
+                print(f"[FlogLogger] Failed opening rotated log {new_path}: {e}")
+                self._fp = None
+
         while self.running or not self.queue.empty():
+            rotated = False
             try:
                 item = self.queue.get(timeout=0.05)
-                buf.extend(item)
-                buf_frames += 1
-                while buf_frames < self.batch_frames:
-                    try:
-                        item = self.queue.get_nowait()
-                        buf.extend(item)
-                        buf_frames += 1
-                    except queue.Empty:
-                        break
+                if isinstance(item, tuple) and len(item) >= 4 and item[0] == "__ROTATE__":
+                    _handle_rotate(item[2], item[3])
+                    rotated = True
+                else:
+                    buf.extend(item)
+                    buf_frames += 1
+                    while buf_frames < self.batch_frames:
+                        try:
+                            item = self.queue.get_nowait()
+                            if isinstance(item, tuple) and len(item) >= 4 and item[0] == "__ROTATE__":
+                                _handle_rotate(item[2], item[3])
+                                rotated = True
+                                break
+                            buf.extend(item)
+                            buf_frames += 1
+                        except queue.Empty:
+                            break
             except queue.Empty:
                 pass
+            if rotated:
+                continue
 
             now = time.monotonic()
             should_flush = (buf_frames >= self.batch_frames) or (buf_frames > 0 and (now - last_flush) >= self.flush_interval_s)

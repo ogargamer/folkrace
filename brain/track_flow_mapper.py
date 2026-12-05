@@ -34,10 +34,69 @@
 ================================================================================
 """
 
+import ctypes
 import math
+import os
+import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
+
+
+_TF_CPP_LIB = None
+_TF_CPP_AVAILABLE = False
+
+
+def _load_track_flow_cpp():
+    """Loads native C++ track-flow hot-path exports from brain/curvilinear_sl_mpc.{dll,so}."""
+    global _TF_CPP_LIB, _TF_CPP_AVAILABLE
+    if _TF_CPP_LIB is not None:
+        return _TF_CPP_LIB
+
+    curr_dir = os.path.dirname(os.path.abspath(__file__))
+    lib_ext = ".dll" if sys.platform == "win32" else ".so"
+    candidates = [
+        os.path.join(curr_dir, f"curvilinear_sl_mpc{lib_ext}"),
+        os.path.abspath(os.path.join(curr_dir, "..", "2_pi4", f"curvilinear_sl_mpc{lib_ext}")),
+    ]
+    c_dbl_p = ctypes.POINTER(ctypes.c_double)
+    c_int_p = ctypes.POINTER(ctypes.c_int)
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+            if not (hasattr(lib, "tf_bayes_step") and hasattr(lib, "tf_rebuild_v_limit") and hasattr(lib, "tf_query_lookahead")):
+                continue
+            lib.tf_bayes_step.argtypes = [
+                ctypes.c_int, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, ctypes.c_int,
+                c_dbl_p, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                c_int_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p,
+            ]
+            lib.tf_bayes_step.restype = ctypes.c_int
+
+            lib.tf_rebuild_v_limit.argtypes = [
+                ctypes.c_int, c_dbl_p, c_dbl_p, ctypes.c_double,
+                ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ]
+            lib.tf_rebuild_v_limit.restype = ctypes.c_int
+
+            lib.tf_query_lookahead.argtypes = [
+                ctypes.c_int, c_dbl_p, c_dbl_p, ctypes.c_double,
+                ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                c_dbl_p,
+            ]
+            lib.tf_query_lookahead.restype = ctypes.c_int
+
+            _TF_CPP_LIB = lib
+            _TF_CPP_AVAILABLE = True
+            return lib
+        except Exception:
+            continue
+    return None
+
+
+_load_track_flow_cpp()
 
 
 def _wrap_pi(angle: float) -> float:
@@ -172,6 +231,15 @@ class ImuTrackFlowMapper:
         self._v_limit_profile: Optional[np.ndarray] = None
         self._v_limit_dirty: bool = True
 
+        # Reusable C-contiguous scratch buffers for zero-allocation native C++ calls
+        self._obs_dys_buf = np.zeros(len(self._shape_taps), dtype=np.float64)
+        self._query_out_buf = np.zeros(9, dtype=np.float64)
+        self._c_peak_i = ctypes.c_int(0)
+        self._c_s_est = ctypes.c_double(0.0)
+        self._c_mass_near = ctypes.c_double(0.0)
+        self._c_head_res = ctypes.c_double(0.0)
+        self._c_raw_conf = ctypes.c_double(0.0)
+
         # Diagnostic metrics
         self.closure_time_s: Optional[float] = None
         self.closure_dist_m: Optional[float] = None
@@ -196,6 +264,24 @@ class ImuTrackFlowMapper:
             return
         mu = max(0.25, float(mu_friction))
         self._cached_mu = mu
+        M = self.lap_bins
+        if _TF_CPP_AVAILABLE and _TF_CPP_LIB is not None:
+            k_arr = np.ascontiguousarray(self.kappa_map, dtype=np.float64)
+            v_prof = np.empty(M, dtype=np.float64)
+            rc = _TF_CPP_LIB.tf_rebuild_v_limit(
+                M,
+                k_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                v_prof.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                float(self.bin_ds_m),
+                float(mu),
+                float(self.v_corner_scale),
+                float(self.brake_decel_scale),
+            )
+            if rc == 0:
+                self._v_limit_profile = v_prof
+                self._v_limit_dirty = False
+                return
+
         g = 9.81
         lat_lim = mu * g * max(0.35, self.v_corner_scale)
         a_brake = max(1.5, mu * g * max(0.35, self.brake_decel_scale))
@@ -206,7 +292,6 @@ class ImuTrackFlowMapper:
         v_prof = np.clip(v_prof, 0.80, 10.0)
 
         # Two circular backward passes ensure exact braking envelope across wrap-around s=0
-        M = self.lap_bins
         two_a_ds = 2.0 * a_brake * self.bin_ds_m
         for _ in range(2):
             for i in range(M - 1, -1, -1):
@@ -356,13 +441,14 @@ class ImuTrackFlowMapper:
         self.lap_bins = M
         self.lap_length_m = M * self.bin_ds_m
         self.kappa_raw_map = kappa_blend.copy()
-        self.kappa_map = self._circular_smooth(kappa_blend)
-        self.heading_map = _wrap_pi_arr(raw_yaw)
-        self.pitch_map = self._circular_smooth(raw_pitch)
+        self.kappa_map = np.ascontiguousarray(self._circular_smooth(kappa_blend), dtype=np.float64)
+        self.heading_map = np.ascontiguousarray(_wrap_pi_arr(raw_yaw), dtype=np.float64)
+        self.pitch_map = np.ascontiguousarray(self._circular_smooth(raw_pitch), dtype=np.float64)
         self.map_visits = np.ones(M, dtype=np.float64)
         # Precompute multi-tap heading deltas for O(1)-overhead Bayes shape matching
-        self._map_dy_taps = np.vstack(
-            [_wrap_pi_arr(self.heading_map - np.roll(self.heading_map, int(tap))) for tap in self._shape_taps]
+        self._map_dy_taps = np.ascontiguousarray(
+            np.vstack([_wrap_pi_arr(self.heading_map - np.roll(self.heading_map, int(tap))) for tap in self._shape_taps]),
+            dtype=np.float64,
         )
         self._map_update_counter = 0
 
@@ -403,15 +489,7 @@ class ImuTrackFlowMapper:
         if b is None or self.heading_map is None or self.kappa_map is None:
             return
 
-        # 1. Motion Predict: circularly shift +1 bin and diffuse slightly (allows +/- 15% path-length diffs)
-        b_shift = np.roll(b, 1)
-        # 3-tap convolution [0.18, 0.64, 0.18] circularly
-        b_pred = 0.64 * b_shift + 0.18 * np.roll(b_shift, -1) + 0.18 * np.roll(b_shift, 1)
-        # Small uniform exploration floor enables automatic global re-localization after bumps/recoveries
-        floor_w = 0.015 if self._lost_bins > 3 else 0.0025
-        b_pred = (1.0 - floor_w) * b_pred + (floor_w / M)
-
-        # 2. Update recent yaw/kappa ring buffer
+        # Update recent yaw/kappa ring buffer
         self._yaw_hist.append(yaw_now)
         self._kappa_hist.append(kappa_now)
         max_keep = self._max_tap + 6
@@ -419,59 +497,101 @@ class ImuTrackFlowMapper:
             self._yaw_hist = self._yaw_hist[-max_keep:]
             self._kappa_hist = self._kappa_hist[-max_keep:]
 
-        # 3. Observation Likelihood
-        h_map = self.heading_map
-        # 3a. Absolute IMU heading error (with drift-tracking offset)
-        err_abs = _wrap_pi_arr((yaw_now - self._yaw_offset) - h_map)
-        # Huber-style soft clipping at 1.2 rad so temporary obstacle swerves don't wipe belief
-        err_abs_c = np.minimum(np.abs(err_abs), 1.20)
-        log_l = -0.5 * (err_abs_c / 0.36) ** 2
-
-        # 3b. Rotation-invariant multi-tap heading shape error (vectorized against precomputed map taps)
-        if len(self._yaw_hist) > self._max_tap and self._map_dy_taps is not None:
+        floor_w = 0.015 if self._lost_bins > 3 else 0.0025
+        has_shape = (len(self._yaw_hist) > self._max_tap and self._map_dy_taps is not None)
+        if has_shape:
             h_len = len(self._yaw_hist)
-            obs_dys = np.array(
-                [_wrap_pi(yaw_now - self._yaw_hist[h_len - 1 - int(tap)]) for tap in self._shape_taps],
-                dtype=np.float64,
-            )[:, None]
-            diff = np.minimum(np.abs(_wrap_pi_arr(obs_dys - self._map_dy_taps)), 1.00)
-            mean_shape_sq = np.mean(diff * diff, axis=0)
-            log_l += -0.5 * (mean_shape_sq / (0.28 * 0.28))
+            for idx_t, tap in enumerate(self._shape_taps):
+                self._obs_dys_buf[idx_t] = _wrap_pi(yaw_now - self._yaw_hist[h_len - 1 - int(tap)])
 
-        # 3c. Optional pitch cue (distinguishes upper/lower bridge levels if present)
-        if self.pitch_map is not None:
-            p_err = np.minimum(np.abs(pitch_now - self.pitch_map), 0.35)
-            log_l += -0.5 * (p_err / 0.14) ** 2
+        used_cpp = False
+        if _TF_CPP_AVAILABLE and _TF_CPP_LIB is not None and M <= 4096:
+            c_dbl_p = ctypes.POINTER(ctypes.c_double)
+            if not b.flags["C_CONTIGUOUS"]:
+                b = np.ascontiguousarray(b, dtype=np.float64)
+                self._belief = b
+            pitch_ptr = (
+                self.pitch_map.ctypes.data_as(c_dbl_p)
+                if self.pitch_map is not None
+                else ctypes.cast(0, c_dbl_p)
+            )
+            taps_ptr = (
+                self._map_dy_taps.ctypes.data_as(c_dbl_p)
+                if has_shape
+                else ctypes.cast(0, c_dbl_p)
+            )
+            rc = _TF_CPP_LIB.tf_bayes_step(
+                M,
+                b.ctypes.data_as(c_dbl_p),
+                self.heading_map.ctypes.data_as(c_dbl_p),
+                pitch_ptr,
+                taps_ptr,
+                len(self._shape_taps) if has_shape else 0,
+                self._obs_dys_buf.ctypes.data_as(c_dbl_p),
+                1 if has_shape else 0,
+                float(yaw_now - self._yaw_offset),
+                float(pitch_now),
+                float(floor_w),
+                ctypes.byref(self._c_peak_i),
+                ctypes.byref(self._c_s_est),
+                ctypes.byref(self._c_mass_near),
+                ctypes.byref(self._c_head_res),
+                ctypes.byref(self._c_raw_conf),
+            )
+            if rc == 0:
+                peak_i = int(self._c_peak_i.value)
+                s_est = float(self._c_s_est.value)
+                head_res = float(self._c_head_res.value)
+                abs_head_res = abs(head_res)
+                raw_conf = float(self._c_raw_conf.value)
+                used_cpp = True
 
-        # Apply likelihood safely
-        log_l -= float(np.max(log_l))
-        like = np.exp(log_l)
-        b_post = b_pred * like
-        s_sum = float(np.sum(b_post))
-        if s_sum > 1e-12:
-            b_post /= s_sum
-        else:
-            b_post = np.full(M, 1.0 / M, dtype=np.float64)
-        self._belief = b_post
+        if not used_cpp:
+            # 1. Motion Predict: circularly shift +1 bin and diffuse slightly (allows +/- 15% path-length diffs)
+            b_shift = np.roll(b, 1)
+            b_pred = 0.64 * b_shift + 0.18 * np.roll(b_shift, -1) + 0.18 * np.roll(b_shift, 1)
+            b_pred = (1.0 - floor_w) * b_pred + (floor_w / M)
 
-        # 4. Extract peak & local circular mean within +/- 12 bins (+/- 0.60 m)
-        peak_i = int(np.argmax(b_post))
-        win_idxs = (peak_i + self._win_offs) % M
-        win_weights = b_post[win_idxs]
-        mass_near_peak = float(np.sum(win_weights))
-        if mass_near_peak > 1e-6:
-            mean_off = float(np.sum(self._win_offs * win_weights) / mass_near_peak)
-        else:
-            mean_off = 0.0
-        s_est = (peak_i + mean_off) % M
+            # 3. Observation Likelihood
+            h_map = self.heading_map
+            err_abs = _wrap_pi_arr((yaw_now - self._yaw_offset) - h_map)
+            err_abs_c = np.minimum(np.abs(err_abs), 1.20)
+            log_l = -0.5 * (err_abs_c / 0.36) ** 2
 
-        # Heading residual at peak
-        head_res = _wrap_pi((yaw_now - self._yaw_offset) - float(h_map[peak_i]))
-        abs_head_res = abs(head_res)
+            if has_shape:
+                obs_dys = self._obs_dys_buf[:, None]
+                diff = np.minimum(np.abs(_wrap_pi_arr(obs_dys - self._map_dy_taps)), 1.00)
+                mean_shape_sq = np.mean(diff * diff, axis=0)
+                log_l += -0.5 * (mean_shape_sq / (0.28 * 0.28))
 
-        # Confidence combines belief concentration + heading agreement
-        head_conf = max(0.0, 1.0 - max(0.0, abs_head_res - 0.12) / 0.65)
-        raw_conf = mass_near_peak * head_conf
+            if self.pitch_map is not None:
+                p_err = np.minimum(np.abs(pitch_now - self.pitch_map), 0.35)
+                log_l += -0.5 * (p_err / 0.14) ** 2
+
+            log_l -= float(np.max(log_l))
+            like = np.exp(log_l)
+            b_post = b_pred * like
+            s_sum = float(np.sum(b_post))
+            if s_sum > 1e-12:
+                b_post /= s_sum
+            else:
+                b_post = np.full(M, 1.0 / M, dtype=np.float64)
+            self._belief = b_post
+
+            peak_i = int(np.argmax(b_post))
+            win_idxs = (peak_i + self._win_offs) % M
+            win_weights = b_post[win_idxs]
+            mass_near_peak = float(np.sum(win_weights))
+            if mass_near_peak > 1e-6:
+                mean_off = float(np.sum(self._win_offs * win_weights) / mass_near_peak)
+            else:
+                mean_off = 0.0
+            s_est = (peak_i + mean_off) % M
+
+            head_res = _wrap_pi((yaw_now - self._yaw_offset) - float(h_map[peak_i]))
+            abs_head_res = abs(head_res)
+            head_conf = max(0.0, 1.0 - max(0.0, abs_head_res - 0.12) / 0.65)
+            raw_conf = mass_near_peak * head_conf
         if raw_conf < 0.30:
             self._lost_bins += 1
         else:
@@ -671,10 +791,48 @@ class ImuTrackFlowMapper:
         M = self.lap_bins
         s_bin_cur = (self._s_bin_est + (self._sub_ds / self.bin_ds_m)) % M
         s_m = s_bin_cur * self.bin_ds_m
+        conf = self.confidence
+
+        if _TF_CPP_AVAILABLE and _TF_CPP_LIB is not None:
+            c_dbl_p = ctypes.POINTER(ctypes.c_double)
+            v_ptr = (
+                self._v_limit_profile.ctypes.data_as(c_dbl_p)
+                if self._v_limit_profile is not None
+                else ctypes.cast(0, c_dbl_p)
+            )
+            rc = _TF_CPP_LIB.tf_query_lookahead(
+                M,
+                self.kappa_map.ctypes.data_as(c_dbl_p),
+                v_ptr,
+                float(self.bin_ds_m),
+                float(s_bin_cur),
+                float(v_est),
+                float(self.flow_lead_s),
+                float(self.lookahead_m),
+                self._query_out_buf.ctypes.data_as(c_dbl_p),
+            )
+            if rc == 0:
+                out = self._query_out_buf
+                return TrackFlowQuery(
+                    locked=True,
+                    confidence=conf,
+                    lap_length_m=self.lap_length_m,
+                    s_m=s_m,
+                    laps_learned=self.laps_learned,
+                    kappa_now=float(out[0]),
+                    kappa_near=float(out[1]),
+                    kappa_mid=float(out[2]),
+                    kappa_far=float(out[3]),
+                    turn_sign_ahead=float(out[4]),
+                    approach_setup_signal=float(out[5]),
+                    exit_straightness=float(out[6]),
+                    v_flow_limit_mps=float(out[7]),
+                    dist_to_peak_turn_m=float(out[8]),
+                )
+
         # Speed-adaptive time-to-corner lookahead shift: starts turn-in & outside setup earlier at high speed
         lead_m = self.flow_lead_s * max(0.0, float(v_est) - 1.0)
         s_bin = (s_bin_cur + (lead_m / self.bin_ds_m)) % M
-        conf = self.confidence
 
         k_now = self._sample_window_signed_curvature(s_bin, 0.00, 0.35)
         k_near = self._sample_window_signed_curvature(s_bin, 0.25, 0.85)

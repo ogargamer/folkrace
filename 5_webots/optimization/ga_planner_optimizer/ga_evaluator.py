@@ -477,7 +477,7 @@ class ParallelWorkerPool:
             worker = fig8_q.get()
             try:
                 fitness, metrics = worker.evaluate(
-                    planner_name, genome.to_dict(), max(float(fig8_duration_s), float(duration_s) + 5.0), use_track2=False, park_opponents=True
+                    planner_name, genome.to_dict(), max(float(fig8_duration_s), float(duration_s) + 5.0), use_track2=False, park_opponents=False
                 )
                 return ("fig8", cand_idx, fitness, metrics)
             finally:
@@ -520,12 +520,13 @@ class ParallelWorkerPool:
                 f1 = float(m_t1.get("fitness", fit_main))
                 if m_t2 is not None:
                     f2 = float(m_t2.get("fitness", fit_main))
-                    # Weighted average across Track 1 (35%), Track 2 (35%), and Figure-8 (30%)
-                    # plus small 0.15 min-guard against crashing on any track
-                    avg_all = 0.35 * f1 + 0.35 * f2 + 0.30 * float(fit_f8)
+                    # Smart multi-scenario averaging: primary weight on realistic forward-traffic racing
+                    # (48% Track 1 fwd + 30% Figure-8 fwd) + 22% extreme wrong-way stress test (Track 2)
+                    # + 15% min-floor so wrong-way resilience can never collapse without hijacking forward pace
+                    avg_all = 0.48 * f1 + 0.22 * f2 + 0.30 * float(fit_f8)
                     comp_fit = round(0.85 * avg_all + 0.15 * min(f1, f2, float(fit_f8)), 2)
                 else:
-                    avg_all = 0.55 * f1 + 0.45 * float(fit_f8)
+                    avg_all = 0.58 * f1 + 0.42 * float(fit_f8)
                     comp_fit = round(0.85 * avg_all + 0.15 * min(f1, float(fit_f8)), 2)
                 m_out = dict(m_main)
                 m_out["figure8_metrics"] = m_f8

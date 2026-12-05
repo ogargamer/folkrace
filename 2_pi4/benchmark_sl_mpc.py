@@ -88,24 +88,30 @@ def run_remote_on_pi(host: str = SSH_HOST):
     subprocess.run(["ssh", host, f"mkdir -p {REMOTE_DIR}/brain {REMOTE_DIR}/data"], check=True)
 
     # 2. Sync files
-    print("[2/3] Syncing controller scripts, vehicle params, and dataset to Pi 4...")
+    print("[2/3] Syncing brain package, vehicle params, and dataset to Pi 4...")
     files_to_sync = [
         os.path.join(CURR_DIR, "benchmark_sl_mpc.py"),
         os.path.join(CURR_DIR, "build_so.sh"),
-        os.path.join(PLANNER_DIR, "planner_config.py"),
-        os.path.join(PLANNER_DIR, "planner_sl_mpc.py"),
-        os.path.join(PLANNER_DIR, "cpp_smart_hybrid_costmap.py"),
-        os.path.join(PLANNER_DIR, "tof_gap_scout.py"),
-        os.path.join(PLANNER_DIR, "ramp_detector.py"),
     ]
     scp_cmd = ["scp"] + [f for f in files_to_sync if os.path.exists(f)] + [f"{host}:{REMOTE_DIR}/"]
     subprocess.run(scp_cmd, check=True)
 
-    # Sync brain/ vehicle config & params
+    # Sync brain/ package (single source of truth)
     brain_dir = os.path.join(WORKSPACE_ROOT, "brain")
     brain_sync = [
         os.path.join(brain_dir, name)
-        for name in ("__init__.py", "vehicle_config.json", "vehicle_params.py", "mcu_telemetry_protocol.h")
+        for name in (
+            "__init__.py",
+            "vehicle_config.json",
+            "vehicle_params.py",
+            "mcu_telemetry_protocol.h",
+            "planner_config.py",
+            "planner_sl_mpc.py",
+            "cpp_smart_hybrid_costmap.py",
+            "tof_gap_scout.py",
+            "ramp_detector.py",
+            "track_flow_mapper.py",
+        )
         if os.path.isfile(os.path.join(brain_dir, name))
     ]
     if brain_sync:
@@ -164,10 +170,10 @@ def load_dataset(csv_path: str, sensor_names: List[str]):
 
 def run_physical_pi_benchmark():
     import numpy as np
-    from cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
-    from tof_gap_scout import ToFGapScout
-    from planner_sl_mpc import CurvilinearSLMPC, CPP_AVAILABLE
-    from planner_config import (
+    from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
+    from brain.tof_gap_scout import ToFGapScout
+    from brain.planner_sl_mpc import CurvilinearSLMPC, CPP_AVAILABLE
+    from brain.planner_config import (
         GRID_X_MIN,
         GRID_X_MAX,
         GRID_Y_MIN,

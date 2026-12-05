@@ -98,6 +98,7 @@ def compile_costmap(compiler: str, env: dict, cpp_dir: str, output_dir: str) -> 
 
 def compile_sl_mpc(compiler: str, env: dict, cpp_dir: str, output_dir: str) -> bool:
     source_file = os.path.join(cpp_dir, "curvilinear_sl_mpc.cpp")
+    track_flow_src = os.path.join(cpp_dir, "track_flow_core.cpp")
     dll_output = os.path.join(output_dir, "curvilinear_sl_mpc.dll")
     osqp_dir = os.path.join(cpp_dir, "osqp_codegen_sl_mpc")
     osqp_lib = os.path.join(osqp_dir, "libosqp.a")
@@ -120,6 +121,10 @@ def compile_sl_mpc(compiler: str, env: dict, cpp_dir: str, output_dir: str) -> b
         except Exception as e:
             print(f"[SL-MPC] Notice: Could not rotate existing DLL: {e}")
 
+    sources = [source_file]
+    if os.path.exists(track_flow_src):
+        sources.append(track_flow_src)
+
     cmd = [
         compiler,
         "-O3",
@@ -132,7 +137,7 @@ def compile_sl_mpc(compiler: str, env: dict, cpp_dir: str, output_dir: str) -> b
         "-Wextra",
     ] + inc_dirs + [
         "-o", dll_output,
-        source_file,
+    ] + sources + [
         osqp_lib,
     ]
 
@@ -159,10 +164,13 @@ def compile_sl_mpc(compiler: str, env: dict, cpp_dir: str, output_dir: str) -> b
 
 def main():
     cpp_dir = os.path.dirname(os.path.abspath(__file__))
-    output_dir = os.path.dirname(cpp_dir)
+    controller_dir = os.path.dirname(cpp_dir)
+    brain_dir = os.path.join(_find_workspace_root(controller_dir), "brain")
+    output_dir = brain_dir if os.path.isdir(brain_dir) else controller_dir
 
     compiler, env = find_compiler()
     print(f"[Compiler] Using: {compiler}")
+    print(f"[Output]   Target dir: {output_dir}")
 
     build_costmap = "--sl-mpc-only" not in sys.argv
     build_mpc = "--costmap-only" not in sys.argv
@@ -178,20 +186,6 @@ def main():
 
     if not success:
         sys.exit(1)
-
-    brain_dir = os.path.join(_find_workspace_root(output_dir), "brain")
-    if os.path.isdir(brain_dir):
-        built_dlls = []
-        if build_costmap:
-            built_dlls.append("smart_hybrid_costmap_front.dll")
-        if build_mpc:
-            built_dlls.append("curvilinear_sl_mpc.dll")
-        for dll_name in built_dlls:
-            src_dll = os.path.join(output_dir, dll_name)
-            dst_dll = os.path.join(brain_dir, dll_name)
-            if os.path.exists(src_dll):
-                shutil.copy2(src_dll, dst_dll)
-                print(f"[SYNC] Copied {dll_name} -> {dst_dll}")
 
     print("\n[ALL BUILDS COMPLETED SUCCESSFULLY]")
 

@@ -8,44 +8,32 @@
 """
 
 import math
+import os
+import sys
 from typing import Optional, Dict, Any
 
-try:
-    from .planner_config import (
-        WHEELBASE,
-        TRACK_REAR,
-        TRACK_FRONT,
-        TRACK_KINGPIN,
-        WHEEL_RADIUS,
-        MAX_SERVO_RAD,
-        MAX_STEERING_RAD,
-        ACKERMANN_PERCENT,
-        MOTOR_DIR,
-        V_MAX_WHEEL,
-        SERVO_MAX_SPEED_RAD_S,
-        TIRE_MU,
-        GRAVITY_G,
-        SLIP_GATE_SPEED_MPS,
-        SLIP_THRESH_SPIN_RAD_S,
-    )
-except ImportError:
-    from planner_config import (
-        WHEELBASE,
-        TRACK_REAR,
-        TRACK_FRONT,
-        TRACK_KINGPIN,
-        WHEEL_RADIUS,
-        MAX_SERVO_RAD,
-        MAX_STEERING_RAD,
-        ACKERMANN_PERCENT,
-        MOTOR_DIR,
-        V_MAX_WHEEL,
-        SERVO_MAX_SPEED_RAD_S,
-        TIRE_MU,
-        GRAVITY_G,
-        SLIP_GATE_SPEED_MPS,
-        SLIP_THRESH_SPIN_RAD_S,
-    )
+_CURR_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_CURR_DIR, "..", "..", "..", "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from brain.planner_config import (
+    WHEELBASE,
+    TRACK_REAR,
+    TRACK_FRONT,
+    TRACK_KINGPIN,
+    WHEEL_RADIUS,
+    MAX_SERVO_RAD,
+    MAX_STEERING_RAD,
+    ACKERMANN_PERCENT,
+    MOTOR_DIR,
+    V_MAX_WHEEL,
+    SERVO_MAX_SPEED_RAD_S,
+    TIRE_MU,
+    GRAVITY_G,
+    SLIP_GATE_SPEED_MPS,
+    SLIP_THRESH_SPIN_RAD_S,
+)
 
 V_SLIP_GATE = SLIP_GATE_SPEED_MPS         # m/s minimum speed to activate dynamic IMU slip detection
 THRESH_SPIN = SLIP_THRESH_SPIN_RAD_S      # rad/s gross yaw rate divergence threshold for oversteer

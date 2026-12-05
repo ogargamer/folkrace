@@ -25,8 +25,8 @@ for p in [CURR_DIR, CONTROLLERS_DIR, PROJECT_DIR, WORKSPACE_ROOT]:
     if p not in sys.path and os.path.exists(p):
         sys.path.insert(0, p)
 
-from cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
-from planner_sl_mpc import CurvilinearSLMPC
+from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
+from brain.planner_sl_mpc import CurvilinearSLMPC
 
 cm = CppSmartHybridCostmap()
 mpc = CurvilinearSLMPC(cm)

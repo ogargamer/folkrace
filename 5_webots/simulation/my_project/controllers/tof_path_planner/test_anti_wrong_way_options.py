@@ -14,14 +14,16 @@ import sys
 import time
 import os
 
-# Ensure local planners directory is in python path
+# Ensure repository root is in python path
 CURR_DIR = os.path.dirname(os.path.abspath(__file__))
-if CURR_DIR not in sys.path:
-    sys.path.insert(0, CURR_DIR)
+REPO_ROOT = os.path.abspath(os.path.join(CURR_DIR, "..", "..", "..", "..", ".."))
+for _p in (CURR_DIR, REPO_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import numpy as np
 
-from anti_wrong_way_watchdog import (
+from brain.anti_wrong_way_watchdog import (
     AntiWrongWayWatchdog,
     BreadcrumbWatchdog,
     Breadcrumb,
@@ -30,8 +32,8 @@ from anti_wrong_way_watchdog import (
     AWW_BREADCRUMB_DURATION_SCALE,
     AWW_BREADCRUMB_MAX_TIMEOUT_S,
 )
-from planner_config import GRID_X_MIN, GRID_Y_MIN, GRID_RES
-from stuck_recovery_manager import StuckRecoveryManager, StuckRecoveryState
+from brain.planner_config import GRID_X_MIN, GRID_Y_MIN, GRID_RES
+from brain.stuck_recovery_manager import StuckRecoveryManager, StuckRecoveryState
 
 
 def test_option1_breadcrumb():

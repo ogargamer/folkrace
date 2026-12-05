@@ -310,6 +310,51 @@ only_front_tofs {{
   controller "tof_path_planner"
   supervisor TRUE
 }}
+DEF MOVING_OBSTACLE only_front_tofs {{
+  translation 2.90 1.45 0.0275
+  rotation 0 0 1 0.0
+  name "opponent_fast_light"
+  controller "tof_path_planner"
+  controllerArgs [
+    "opponent_fast_light"
+  ]
+  supervisor FALSE
+  bodyMass 0.24
+  wheelMass 0.04
+  motorMaxTorque 0.14
+  motorMaxVel 125.0
+  badgeColor 1.0 0.35 0.10
+}}
+DEF MOVING_OBSTACLE_2 only_front_tofs {{
+  translation 0.00 -1.20 0.0275
+  rotation 0 0 1 3.141592653589793
+  name "opponent_reactive_light"
+  controller "tof_path_planner"
+  controllerArgs [
+    "opponent_reactive_light"
+  ]
+  supervisor FALSE
+  bodyMass 0.22
+  wheelMass 0.04
+  motorMaxTorque 0.12
+  motorMaxVel 105.0
+  badgeColor 1.0 0.85 0.10
+}}
+DEF MOVING_OBSTACLE_3 only_front_tofs {{
+  translation -2.90 -1.45 0.0275
+  rotation 0 0 1 0.0
+  name "opponent_heavy_tank"
+  controller "tof_path_planner"
+  controllerArgs [
+    "opponent_heavy_tank"
+  ]
+  supervisor FALSE
+  bodyMass 0.6
+  wheelMass 0.1
+  motorMaxTorque 0.3
+  motorMaxVel 65.0
+  badgeColor 0.8 0.15 0.95
+}}
 """
 
     os.makedirs(os.path.dirname(WORLD_OUT), exist_ok=True)

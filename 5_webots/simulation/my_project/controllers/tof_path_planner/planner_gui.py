@@ -1865,7 +1865,10 @@ class ComprehensivePlannerGUI(QMainWindow):
                 # Local 1:1 C++ costmap reconstruction on laptop (zero Pi overhead, bit-for-bit fidelity)
                 if not hasattr(self, "_local_costmap"):
                     try:
-                        from cpp_smart_hybrid_costmap import CppSmartHybridCostmap
+                        _repo_root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".."))
+                        if _repo_root not in sys.path:
+                            sys.path.insert(0, _repo_root)
+                        from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap
                         self._local_costmap = CppSmartHybridCostmap()
                     except Exception:
                         self._local_costmap = None

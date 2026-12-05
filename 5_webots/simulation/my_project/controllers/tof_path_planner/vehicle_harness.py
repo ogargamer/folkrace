@@ -47,14 +47,18 @@ for p in [CURR_DIR, CONTROLLERS_DIR, MY_PROJECT_DIR, REPO_ROOT]:
 
 from brain import AutonomousBrain
 from electronic_diff_4wd import ElectronicDifferential4WD
-from traction_drift_controller import TractionDriftController
-from cpp_smart_hybrid_costmap import CppSmartHybridCostmap
+from traction_drift_controller import (
+    TractionDriftController,
+    ENABLE_OPTICAL_FLOW_SENSOR,
+    ENABLE_TRACTION_DRIFT_CONTROL,
+)
+from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap
 from imu_encoder_fusion import IMUEncoderFusion
-from tof_gap_scout import ToFGapScout
-from planner_sl_mpc import CurvilinearSLMPC
-from stuck_recovery_manager import StuckRecoveryManager, StuckRecoveryState
-from anti_wrong_way_watchdog import AntiWrongWayWatchdog
-from planner_config import (
+from brain.tof_gap_scout import ToFGapScout
+from brain.planner_sl_mpc import CurvilinearSLMPC
+from brain.stuck_recovery_manager import StuckRecoveryManager, StuckRecoveryState
+from brain.anti_wrong_way_watchdog import AntiWrongWayWatchdog
+from brain.planner_config import (
     TIME_STEP_MS,
     DT,
     SIM_HZ,
@@ -99,8 +103,6 @@ from planner_config import (
     BRAKE_DECEL_RATIO,
     GRAVITY_G,
     SERVO_MAX_SPEED_RAD_S,
-    ENABLE_OPTICAL_FLOW_SENSOR,
-    ENABLE_TRACTION_DRIFT_CONTROL,
     ENABLE_RAMP_DETECTION,
     RAMP_SPEED_LIMIT_MPS,
     RAMP_ENTER_PITCH_DEG,
@@ -109,7 +111,7 @@ from planner_config import (
     RAMP_EXIT_TILT_DEG,
     RAMP_HOLD_TIME_S,
 )
-from ramp_detector import RampDetector
+from brain.ramp_detector import RampDetector
 
 
 def to_py(obj: Any) -> Any:

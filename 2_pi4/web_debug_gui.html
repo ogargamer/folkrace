@@ -984,6 +984,15 @@
             style="margin-top:5px;font-size:10px;color:var(--text-secondary);text-align:center;">
             STOPPED · Line calc off · Motor drivers disabled · Servo centered
           </div>
+          <button id="btnNewSessionResetFlow" class="btn-preset" onclick="newSessionAndResetTrackFlow()"
+            style="width:100%;margin-top:7px;padding:6px 8px;font-size:11px;font-weight:700;background:#162436;border:1px solid #2b4c7e;color:#7cc4ff;"
+            title="Starts a fresh .flog recording session and deletes the learned IMU track flow map so Lap 1 records from 0">
+            🆕 New Log Session + Reset Track Flow
+          </button>
+          <div id="trackFlowStatusLine"
+            style="margin-top:4px;font-size:10px;color:var(--text-secondary);text-align:center;">
+            Track Flow: RECORDING (Lap 1)
+          </div>
         </div>
 
         <!-- 1. Motion & Actuator HUD -->
@@ -2931,6 +2940,18 @@
         lblModeEl.style.color = "var(--accent-green)";
       }
 
+      const tfLine = document.getElementById("trackFlowStatusLine");
+      if (tfLine && pkt.track_flow && typeof pkt.track_flow === "object") {
+        const tf = pkt.track_flow;
+        if (tf.locked) {
+          tfLine.innerText = `Track Flow: LOCKED · L=${Number(tf.lap_len_m || 0).toFixed(1)}m · Lap ${tf.laps || 1} · Conf ${(Number(tf.conf || 0) * 100).toFixed(0)}%`;
+          tfLine.style.color = "var(--accent-green)";
+        } else {
+          tfLine.innerText = "Track Flow: RECORDING (Lap 1 from 0)";
+          tfLine.style.color = "var(--text-secondary)";
+        }
+      }
+
       // Time / Frame labels
       const simT = pkt.sim_time || 0;
       const mins = Math.floor(simT / 60);
@@ -3297,6 +3318,38 @@
       if (data && typeof data.planner_running === "boolean") {
         plannerRunning = data.planner_running;
         syncPlannerRunButton(plannerRunning);
+      }
+    }
+
+    async function newSessionAndResetTrackFlow() {
+      const btn = document.getElementById("btnNewSessionResetFlow");
+      const tfLine = document.getElementById("trackFlowStatusLine");
+      if (btn) {
+        btn.disabled = true;
+        btn.innerText = "⏳ Starting New Log + Resetting Flow...";
+      }
+      try {
+        const res = await fetch("/api/mcu/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "new_session_reset_flow" })
+        });
+        await res.json();
+        if (tfLine) {
+          tfLine.innerText = "Track Flow: RESET TO 0 · New .flog session started";
+          tfLine.style.color = "var(--accent-cyan)";
+        }
+        appendMcuConsole(">>> Started new .flog session and cleared IMU Track Flow map (recording from 0)");
+        if (typeof loadSessions === "function") {
+          setTimeout(() => { try { loadSessions(); } catch (_) {} }, 500);
+        }
+      } catch (err) {
+        appendMcuConsole(`[ERROR] New Session + Reset Track Flow failed: ${err.message}`);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerText = "🆕 New Log Session + Reset Track Flow";
+        }
       }
     }
 

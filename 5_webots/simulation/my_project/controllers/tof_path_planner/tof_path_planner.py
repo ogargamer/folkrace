@@ -41,7 +41,7 @@ except ImportError:
 from vehicle_harness import FolkraceVehicle, read_tof_multi_ray
 from progress_tracker import WebotsTrackProgressTracker, load_track_walls
 from obstacle_engine import ReverseObstacleEngine, MovingObstacleManager
-from planner_config import (
+from brain.planner_config import (
     TIME_STEP_MS,
     DT,
     SIM_HZ,
@@ -761,7 +761,7 @@ def run_fast_champion_drive(robot: any, vehicle: FolkraceVehicle) -> None:
     print("=" * 80, flush=True)
 
     # 1. Load champion configuration directly from best_planner_genome.json
-    from planner_config import BEST_GENOME_SOURCE_PATH
+    from brain.planner_config import BEST_GENOME_SOURCE_PATH
     best_path = os.path.join(GA_OPTIMIZER_DIR, "best_planner_genome.json")
     ckpt_path = os.path.join(GA_OPTIMIZER_DIR, "ga_checkpoint.json")
     genes: Dict[str, Any] = {}
@@ -1484,12 +1484,12 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         use_track2: bool = USE_TRACK2,
         park_opponents: bool = False,
     ) -> Dict[str, Any]:
-        # Track 1: Primary track with moving obstacles at 1.00 m/s (or Solo / Figure-8)
+        # Track 1: Primary track with moving obstacles at 1.00 m/s (or Figure-8 with traffic)
         m1 = _run_single_trial(
             gene_dict,
             duration_s,
             obstacle_speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS,
-            park_opponents=(park_opponents or is_figure8),
+            park_opponents=park_opponents,
         )
         fit1 = float(m1.get("fitness", -5000.0))
 
@@ -1508,9 +1508,9 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         )
         fit2 = float(m2.get("fitness", -5000.0))
 
-        # Average both tracks so CMA-ES gets clean gradient from Track 1 AND Track 2
-        # (with a small 0.20 weight on min so catastrophic crashes on either track still hurt heavily)
-        composite_fitness = 0.80 * (0.5 * (fit1 + fit2)) + 0.20 * min(fit1, fit2)
+        # Smart asymmetric average: 65% realistic forward-traffic racing (Track 1) + 35% extreme
+        # all-wrong-way stress test (Track 2), plus 15% min-floor so wrong-way crashes still hurt heavily
+        composite_fitness = 0.85 * (0.65 * fit1 + 0.35 * fit2) + 0.15 * min(fit1, fit2)
 
         # Composite metrics reporting mean distance/speed across both tracks
         crashed = m1.get("crashed", False) or m2.get("crashed", False)

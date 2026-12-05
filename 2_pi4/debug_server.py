@@ -716,6 +716,8 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
             elif action == "planner":
                 enable = bool(data.get("enable", False))
                 cmd_str = "START\n" if enable else "STOP\n"
+            elif action == "new_session_reset_flow":
+                cmd_str = "NEW_SESSION_RESET_FLOW\n"
             elif action == "auto_servo_center":
                 enable = bool(data.get("enable", True))
                 if enable:
@@ -777,6 +779,28 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                     # Path planner handles 2.0s active braking before disabling motor drivers
                     ok_mcu = True
                 ok = ok_planner and ok_mcu
+            elif action == "new_session_reset_flow":
+                ok = send_planner_cmd(cmd_str.encode("utf-8"))
+                if STATE.recorder is not None:
+                    try:
+                        rec_dir = STATE.recorder.output_dir
+                        STATE.recorder.stop()
+                        STATE.recorder = TelemetryFlightRecorder(output_dir=rec_dir)
+                        STATE.recorder.start()
+                    except Exception as e:
+                        print(f"[DebugServer] Recorder rotate error: {e}")
+                with STATE.lock:
+                    STATE.flog_frames = 0
+                    STATE.flog_dropped = 0
+                    STATE.flog_bytes = 0
+                    STATE.latest_pkt["track_flow"] = {
+                        "locked": False,
+                        "conf": 0.0,
+                        "lap_len_m": 0.0,
+                        "s_m": 0.0,
+                        "laps": 0,
+                    }
+                    STATE.invalidate_caches()
             elif action == "save_trim_center":
                 ok = send_mcu_cmd(cmd_str.encode("utf-8")) and send_mcu_cmd(b"TRIM_SAVE\n") and send_mcu_cmd(b"TRIM_GET\n")
             else:
