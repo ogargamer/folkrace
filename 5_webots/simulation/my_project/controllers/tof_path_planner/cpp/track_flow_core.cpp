@@ -74,9 +74,8 @@ inline double sample_window_signed_curvature(
     return (den > 1e-12) ? (num / den) : 0.0;
 }
 
-}  // namespace
-
-TF_EXPORT int tf_bayes_step(
+template <int STEP_DIR>
+inline int tf_bayes_step_impl(
     int M,
     double* belief,
     const double* heading_map,
@@ -92,7 +91,8 @@ TF_EXPORT int tf_bayes_step(
     double* out_s_est,
     double* out_mass_near_peak,
     double* out_head_res,
-    double* out_raw_conf
+    double* out_raw_conf,
+    double* out_log_ev
 ) {
     if (M < 4 || M > TF_MAX_BINS || !belief || !heading_map) {
         return -1;
@@ -104,14 +104,18 @@ TF_EXPORT int tf_bayes_step(
     const double one_minus_floor = 1.0 - floor_w;
     const double floor_term = floor_w / static_cast<double>(M);
 
-    // 1. Circular shift +1 and 3-tap Gaussian diffusion [0.18, 0.64, 0.18]
-    //    b_shift[i] = belief[(i - 1 + M) % M]
-    //    b_pred[i]  = 0.64 * b_shift[i] + 0.18 * b_shift[(i - 1 + M) % M] + 0.18 * b_shift[(i + 1) % M]
-    //               = 0.64 * belief[i - 1] + 0.18 * belief[i - 2] + 0.18 * belief[i]
+    // 1. Circular shift by STEP_DIR (+1 forward, -1 reverse) and 3-tap diffusion [0.18, 0.64, 0.18]
     for (int i = 0; i < M; ++i) {
-        const int im1 = (i >= 1) ? (i - 1) : (i - 1 + M);
-        const int im2 = (i >= 2) ? (i - 2) : (i - 2 + M);
-        const double p = 0.64 * belief[im1] + 0.18 * belief[im2] + 0.18 * belief[i];
+        int i1 = 0;
+        int i2 = 0;
+        if constexpr (STEP_DIR > 0) {
+            i1 = (i >= 1) ? (i - 1) : (i - 1 + M);
+            i2 = (i >= 2) ? (i - 2) : (i - 2 + M);
+        } else {
+            i1 = (i + 1 < M) ? (i + 1) : (i + 1 - M);
+            i2 = (i + 2 < M) ? (i + 2) : (i + 2 - M);
+        }
+        const double p = 0.64 * belief[i1] + 0.18 * belief[i2] + 0.18 * belief[i];
         b_pred[i] = one_minus_floor * p + floor_term;
     }
 
@@ -154,13 +158,14 @@ TF_EXPORT int tf_bayes_step(
         }
     }
 
-    // 3. Posterior update and normalization
+    // 3. Posterior update, marginal log-evidence, and normalization
     double s_sum = 0.0;
     for (int i = 0; i < M; ++i) {
         const double post = b_pred[i] * std::exp(log_l[i] - max_ll);
         belief[i] = post;
         s_sum += post;
     }
+    const double log_ev = max_ll + std::log(std::max(s_sum, 1e-300));
 
     int peak_i = 0;
     if (s_sum > 1e-12) {
@@ -210,7 +215,60 @@ TF_EXPORT int tf_bayes_step(
     if (out_mass_near_peak) *out_mass_near_peak = mass_near;
     if (out_head_res) *out_head_res = head_res;
     if (out_raw_conf) *out_raw_conf = raw_conf;
+    if (out_log_ev) *out_log_ev = log_ev;
     return 0;
+}
+
+}  // namespace
+
+TF_EXPORT int tf_bayes_step(
+    int M,
+    double* belief,
+    const double* heading_map,
+    const double* pitch_map,
+    const double* map_dy_taps,
+    int n_taps,
+    const double* obs_dys,
+    int has_shape,
+    double yaw_adj,
+    double pitch_now,
+    double floor_w,
+    int* out_peak_i,
+    double* out_s_est,
+    double* out_mass_near_peak,
+    double* out_head_res,
+    double* out_raw_conf,
+    double* out_log_ev
+) {
+    return tf_bayes_step_impl<+1>(
+        M, belief, heading_map, pitch_map, map_dy_taps, n_taps, obs_dys, has_shape,
+        yaw_adj, pitch_now, floor_w, out_peak_i, out_s_est, out_mass_near_peak, out_head_res, out_raw_conf, out_log_ev
+    );
+}
+
+TF_EXPORT int tf_bayes_step_rev(
+    int M,
+    double* belief_rev,
+    const double* heading_map,
+    const double* pitch_map,
+    const double* map_dy_taps_rev,
+    int n_taps,
+    const double* obs_dys,
+    int has_shape,
+    double yaw_adj_rev,
+    double neg_pitch_now,
+    double floor_w,
+    int* out_peak_i,
+    double* out_s_est,
+    double* out_mass_near_peak,
+    double* out_head_res,
+    double* out_raw_conf,
+    double* out_log_ev
+) {
+    return tf_bayes_step_impl<-1>(
+        M, belief_rev, heading_map, pitch_map, map_dy_taps_rev, n_taps, obs_dys, has_shape,
+        yaw_adj_rev, neg_pitch_now, floor_w, out_peak_i, out_s_est, out_mass_near_peak, out_head_res, out_raw_conf, out_log_ev
+    );
 }
 
 TF_EXPORT int tf_rebuild_v_limit(

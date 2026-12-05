@@ -71,9 +71,13 @@ def _load_track_flow_cpp():
             lib.tf_bayes_step.argtypes = [
                 ctypes.c_int, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, ctypes.c_int,
                 c_dbl_p, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-                c_int_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p,
+                c_int_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p,
             ]
             lib.tf_bayes_step.restype = ctypes.c_int
+
+            if hasattr(lib, "tf_bayes_step_rev"):
+                lib.tf_bayes_step_rev.argtypes = lib.tf_bayes_step.argtypes
+                lib.tf_bayes_step_rev.restype = ctypes.c_int
 
             lib.tf_rebuild_v_limit.argtypes = [
                 ctypes.c_int, c_dbl_p, c_dbl_p, ctypes.c_double,
@@ -125,6 +129,13 @@ class TrackFlowQuery:
     exit_straightness: float = 0.0  # [0, 1]: 1.0 when exiting a corner into a straight
     v_flow_limit_mps: float = 10.0  # Predictive braking ceiling from upcoming curvature profile (m/s)
     dist_to_peak_turn_m: float = 3.0
+    # Tier-2 slow wrong-way backup (dual-hypothesis reverse shadow Bayes filter)
+    wrong_way_detected: bool = False
+    wrong_way_conf: float = 0.0
+    wrong_way_target_yaw: Optional[float] = None
+    rev_confidence: float = 0.0
+    rev_confirm_m: float = 0.0
+    rev_turn_rad: float = 0.0
 
 
 class ImuTrackFlowMapper:
@@ -147,6 +158,11 @@ class ImuTrackFlowMapper:
         lookahead_m: float = 3.0,
         flow_lead_s: float = 0.0,
         enabled: bool = True,
+        enable_slow_wrong_way: bool = True,
+        ww_min_confirm_m: float = 3.0,
+        ww_min_turn_rad: float = 1.05,
+        ww_min_verified_lap_frac: float = 0.85,
+        ww_cooldown_s: float = 5.0,
     ):
         self.bin_ds_m = max(0.02, float(bin_ds_m))
         self.min_lap_length_m = max(4.0, float(min_lap_length_m))
@@ -159,6 +175,11 @@ class ImuTrackFlowMapper:
         self.lookahead_m = max(1.0, float(lookahead_m))
         self.flow_lead_s = max(0.0, min(0.50, float(flow_lead_s)))
         self.enabled = bool(enabled)
+        self.enable_slow_wrong_way = bool(enable_slow_wrong_way)
+        self.ww_min_confirm_m = max(1.5, float(ww_min_confirm_m))
+        self.ww_min_turn_rad = max(0.50, float(ww_min_turn_rad))
+        self.ww_min_verified_lap_frac = max(0.30, min(1.5, float(ww_min_verified_lap_frac)))
+        self.ww_cooldown_s = max(1.0, float(ww_cooldown_s))
 
         # Precompute 1D Gaussian smoothing kernel (odd length)
         half_k = max(2, int(math.ceil(2.5 * self.smooth_sigma_bins)))
@@ -212,10 +233,12 @@ class ImuTrackFlowMapper:
         self.pitch_map: Optional[np.ndarray] = None
         self.map_visits: Optional[np.ndarray] = None
         self._map_dy_taps = None
+        self._map_dy_taps_rev = None
         self._map_update_counter = 0
 
         # 1D Circular Bayes Filter state (Laps 2+)
         self._belief: Optional[np.ndarray] = None
+        self._belief_rev: Optional[np.ndarray] = None
         self._yaw_hist: List[float] = []
         self._kappa_hist: List[float] = []
         self._yaw_offset: float = 0.0
@@ -226,6 +249,23 @@ class ImuTrackFlowMapper:
         self.confidence: float = 0.0
         self.laps_learned: int = 0
         self._lost_bins: int = 0
+
+        # Dual-hypothesis reverse shadow filter & Tier-2 slow wrong-way state
+        self._s_rev_est: float = 0.0
+        self._prev_s_rev_est: float = 0.0
+        self._peak_rev_i: int = 0
+        self.rev_confidence: float = 0.0
+        self._verified_clean_s_m: float = 0.0
+        self._armed_since_pause: bool = True
+        self._post_pause_fwd_confirm_m: float = 0.0
+        self._post_pause_fwd_turn_rad: float = 0.0
+        self._rev_confirm_m: float = 0.0
+        self._rev_turn_rad: float = 0.0
+        self._rev_llr: float = 0.0
+        self._ww_cooldown_until_s: float = 0.0
+        self._slow_ww_active: bool = False
+        self._slow_ww_target_yaw: Optional[float] = None
+
         self._last_query: TrackFlowQuery = TrackFlowQuery()
         self._cached_mu: float = 0.80
         self._v_limit_profile: Optional[np.ndarray] = None
@@ -239,10 +279,61 @@ class ImuTrackFlowMapper:
         self._c_mass_near = ctypes.c_double(0.0)
         self._c_head_res = ctypes.c_double(0.0)
         self._c_raw_conf = ctypes.c_double(0.0)
+        self._c_log_ev = ctypes.c_double(0.0)
 
         # Diagnostic metrics
         self.closure_time_s: Optional[float] = None
         self.closure_dist_m: Optional[float] = None
+
+    def mark_manual_pause(self) -> None:
+        """
+        Called when the robot is stopped/paused externally (e.g., Pi 4 STOP -> START).
+        Preserves the learned map for same-track restarts, but disarms Tier-2 slow
+        wrong-way until the forward filter confirms >= 2.0 m of clean forward lock
+        (so moving the robot to a different track without pressing Reset can never
+        cause a bogus 180).
+        """
+        self._was_paused = True
+        self._armed_since_pause = False
+        self._post_pause_fwd_confirm_m = 0.0
+        self._post_pause_fwd_turn_rad = 0.0
+        self._rev_confirm_m = 0.0
+        self._rev_turn_rad = 0.0
+        self._rev_llr = 0.0
+        self._slow_ww_active = False
+        self._slow_ww_target_yaw = None
+        if self.locked and self._belief_rev is not None and self.lap_bins > 0:
+            self._belief_rev = np.full(self.lap_bins, 1.0 / self.lap_bins, dtype=np.float64)
+            self.rev_confidence = 0.0
+
+    def notify_wrong_way_triggered(self, sim_time_s: float, from_track_flow: bool = False) -> None:
+        """
+        Resets reverse wrong-way accumulators and applies a cooldown after any
+        CORRECTIVE_180 is triggered. If triggered by Tier-2 Track Flow, seeds the
+        forward filter around the confirmed reverse peak so it re-locks immediately
+        once the 180 turnaround completes.
+        """
+        self._ww_cooldown_until_s = max(self._ww_cooldown_until_s, float(sim_time_s) + self.ww_cooldown_s)
+        self._rev_confirm_m = 0.0
+        self._rev_turn_rad = 0.0
+        self._rev_llr = 0.0
+        self._slow_ww_active = False
+        self._slow_ww_target_yaw = None
+        if self.locked and self.lap_bins >= 10:
+            M = self.lap_bins
+            if self._belief_rev is not None:
+                self._belief_rev = np.full(M, 1.0 / M, dtype=np.float64)
+                self.rev_confidence = 0.0
+            if from_track_flow and self._belief is not None:
+                b_new = np.full(M, 1e-4 / M, dtype=np.float64)
+                pk = int(self._peak_rev_i) % M
+                for off in range(-6, 7):
+                    b_new[(pk + off) % M] += math.exp(-0.5 * (off / 2.2) ** 2)
+                b_new /= float(np.sum(b_new))
+                self._belief = np.ascontiguousarray(b_new, dtype=np.float64)
+                self._s_bin_est = float(pk)
+                self._prev_s_bin_est = float(pk)
+                self._lost_bins = 0
 
     def _circular_smooth(self, arr: np.ndarray) -> np.ndarray:
         n = len(arr)
@@ -450,6 +541,12 @@ class ImuTrackFlowMapper:
             np.vstack([_wrap_pi_arr(self.heading_map - np.roll(self.heading_map, int(tap))) for tap in self._shape_taps]),
             dtype=np.float64,
         )
+        # Precompute reversed multi-tap heading deltas: driving backwards from (i + tap) -> i
+        # yields heading delta wrap(h[i] - h[i + tap]) (exact mirror sign of forward turns)
+        self._map_dy_taps_rev = np.ascontiguousarray(
+            np.vstack([_wrap_pi_arr(self.heading_map - np.roll(self.heading_map, -int(tap))) for tap in self._shape_taps]),
+            dtype=np.float64,
+        )
         self._map_update_counter = 0
 
         # Initialize 1D Circular Bayes Filter peaked at end of loop (index M - 1, wrapping to 0)
@@ -458,6 +555,22 @@ class ImuTrackFlowMapper:
         for off in range(-4, 5):
             self._belief[(peak_idx + off) % M] += math.exp(-0.5 * (off / 1.5) ** 2)
         self._belief /= np.sum(self._belief)
+        self._belief = np.ascontiguousarray(self._belief, dtype=np.float64)
+        # Uniform shadow belief for reverse-direction hypothesis
+        self._belief_rev = np.ascontiguousarray(np.full(M, 1.0 / M, dtype=np.float64), dtype=np.float64)
+        self._s_rev_est = float(peak_idx)
+        self._prev_s_rev_est = float(peak_idx)
+        self._peak_rev_i = peak_idx
+        self.rev_confidence = 0.0
+        self._verified_clean_s_m = 0.0
+        self._armed_since_pause = True
+        self._post_pause_fwd_confirm_m = 0.0
+        self._post_pause_fwd_turn_rad = 0.0
+        self._rev_confirm_m = 0.0
+        self._rev_turn_rad = 0.0
+        self._rev_llr = 0.0
+        self._slow_ww_active = False
+        self._slow_ww_target_yaw = None
 
         # Seed recent history ring for Bayes shape matching
         hist_len = self._max_tap + 4
@@ -482,6 +595,8 @@ class ImuTrackFlowMapper:
         kappa_now: float,
         pitch_now: float,
         is_clean: bool,
+        sim_time_s: float = 0.0,
+        front_clear_m: float = 2.5,
     ) -> None:
         """Advances the 1D circular Bayes filter by 1 spatial bin (ds = 0.05 m)."""
         M = self.lap_bins
@@ -537,6 +652,7 @@ class ImuTrackFlowMapper:
                 ctypes.byref(self._c_mass_near),
                 ctypes.byref(self._c_head_res),
                 ctypes.byref(self._c_raw_conf),
+                ctypes.byref(self._c_log_ev),
             )
             if rc == 0:
                 peak_i = int(self._c_peak_i.value)
@@ -544,6 +660,7 @@ class ImuTrackFlowMapper:
                 head_res = float(self._c_head_res.value)
                 abs_head_res = abs(head_res)
                 raw_conf = float(self._c_raw_conf.value)
+                log_ev_fwd = float(self._c_log_ev.value)
                 used_cpp = True
 
         if not used_cpp:
@@ -568,10 +685,12 @@ class ImuTrackFlowMapper:
                 p_err = np.minimum(np.abs(pitch_now - self.pitch_map), 0.35)
                 log_l += -0.5 * (p_err / 0.14) ** 2
 
-            log_l -= float(np.max(log_l))
+            max_ll_f = float(np.max(log_l))
+            log_l -= max_ll_f
             like = np.exp(log_l)
             b_post = b_pred * like
             s_sum = float(np.sum(b_post))
+            log_ev_fwd = max_ll_f + math.log(max(s_sum, 1e-300))
             if s_sum > 1e-12:
                 b_post /= s_sum
             else:
@@ -598,9 +717,107 @@ class ImuTrackFlowMapper:
             self._lost_bins = 0
         self.confidence = float(np.clip(raw_conf, 0.0, 1.0))
 
-        # Auto-relearn guard: if Lap-1 map was corrupted by a severe collision/pileup and
-        # localization stays lost (< 0.30 conf) for > 6.5 m of clean driving, re-learn cleanly!
-        if self._lost_bins >= 130 and self.laps_learned <= 2:
+        # 4b. Reverse Shadow Bayes Filter (Tier-2 slow wrong-way hypothesis: step -1, heading + pi, -pitch)
+        peak_rev = self._peak_rev_i
+        s_rev_est = self._s_rev_est
+        head_res_rev = math.pi
+        raw_conf_rev = 0.0
+        if self.enable_slow_wrong_way and self._belief_rev is not None and self._map_dy_taps_rev is not None:
+            b_rev = self._belief_rev
+            yaw_adj_rev = _wrap_pi((yaw_now - self._yaw_offset) - math.pi)
+            floor_rev = 0.012 if self.rev_confidence < 0.50 else 0.0025
+            used_cpp_rev = False
+            if _TF_CPP_AVAILABLE and _TF_CPP_LIB is not None and hasattr(_TF_CPP_LIB, "tf_bayes_step_rev") and M <= 4096:
+                c_dbl_p = ctypes.POINTER(ctypes.c_double)
+                if not b_rev.flags["C_CONTIGUOUS"]:
+                    b_rev = np.ascontiguousarray(b_rev, dtype=np.float64)
+                    self._belief_rev = b_rev
+                pitch_ptr = (
+                    self.pitch_map.ctypes.data_as(c_dbl_p)
+                    if self.pitch_map is not None
+                    else ctypes.cast(0, c_dbl_p)
+                )
+                taps_rev_ptr = (
+                    self._map_dy_taps_rev.ctypes.data_as(c_dbl_p)
+                    if has_shape
+                    else ctypes.cast(0, c_dbl_p)
+                )
+                rc_r = _TF_CPP_LIB.tf_bayes_step_rev(
+                    M,
+                    b_rev.ctypes.data_as(c_dbl_p),
+                    self.heading_map.ctypes.data_as(c_dbl_p),
+                    pitch_ptr,
+                    taps_rev_ptr,
+                    len(self._shape_taps) if has_shape else 0,
+                    self._obs_dys_buf.ctypes.data_as(c_dbl_p),
+                    1 if has_shape else 0,
+                    float(yaw_adj_rev),
+                    float(-pitch_now),
+                    float(floor_rev),
+                    ctypes.byref(self._c_peak_i),
+                    ctypes.byref(self._c_s_est),
+                    ctypes.byref(self._c_mass_near),
+                    ctypes.byref(self._c_head_res),
+                    ctypes.byref(self._c_raw_conf),
+                    ctypes.byref(self._c_log_ev),
+                )
+                if rc_r == 0:
+                    peak_rev = int(self._c_peak_i.value)
+                    s_rev_est = float(self._c_s_est.value)
+                    head_res_rev = float(self._c_head_res.value)
+                    raw_conf_rev = float(self._c_raw_conf.value)
+                    log_ev_rev = float(self._c_log_ev.value)
+                    used_cpp_rev = True
+
+            if not used_cpp_rev:
+                b_rs = np.roll(b_rev, -1)
+                b_rp = 0.64 * b_rs + 0.18 * np.roll(b_rs, -1) + 0.18 * np.roll(b_rs, 1)
+                b_rp = (1.0 - floor_rev) * b_rp + (floor_rev / M)
+                h_map = self.heading_map
+                err_r = np.minimum(np.abs(_wrap_pi_arr(yaw_adj_rev - h_map)), 1.20)
+                ll_r = -0.5 * (err_r / 0.36) ** 2
+                if has_shape:
+                    obs_dys = self._obs_dys_buf[:, None]
+                    diff_r = np.minimum(np.abs(_wrap_pi_arr(obs_dys - self._map_dy_taps_rev)), 1.00)
+                    ll_r += -0.5 * (np.mean(diff_r * diff_r, axis=0) / (0.28 * 0.28))
+                if self.pitch_map is not None:
+                    pe_r = np.minimum(np.abs((-pitch_now) - self.pitch_map), 0.35)
+                    ll_r += -0.5 * (pe_r / 0.14) ** 2
+                max_ll_r = float(np.max(ll_r))
+                ll_r -= max_ll_r
+                bp_r = b_rp * np.exp(ll_r)
+                ss_r = float(np.sum(bp_r))
+                log_ev_rev = max_ll_r + math.log(max(ss_r, 1e-300))
+                bp_r = (bp_r / ss_r) if ss_r > 1e-12 else np.full(M, 1.0 / M, dtype=np.float64)
+                self._belief_rev = bp_r
+                peak_rev = int(np.argmax(bp_r))
+                w_idx_r = (peak_rev + self._win_offs) % M
+                w_r = bp_r[w_idx_r]
+                mass_r = float(np.sum(w_r))
+                moff_r = float(np.sum(self._win_offs * w_r) / mass_r) if mass_r > 1e-6 else 0.0
+                s_rev_est = (peak_rev + moff_r) % M
+                head_res_rev = _wrap_pi(yaw_adj_rev - float(h_map[peak_rev]))
+                hconf_r = max(0.0, 1.0 - max(0.0, abs(head_res_rev) - 0.12) / 0.65)
+                raw_conf_rev = mass_r * hconf_r
+
+            self.rev_confidence = float(np.clip(raw_conf_rev, 0.0, 1.0))
+            ds_rev_bins = s_rev_est - self._prev_s_rev_est
+            if ds_rev_bins < -0.5 * M:
+                ds_rev_bins += M
+            elif ds_rev_bins > 0.5 * M:
+                ds_rev_bins -= M
+            self._prev_s_rev_est = s_rev_est
+            self._s_rev_est = s_rev_est
+            self._peak_rev_i = peak_rev
+        else:
+            ds_rev_bins = 0.0
+            self.rev_confidence = 0.0
+            log_ev_rev = -100.0
+
+        # Auto-relearn guard: if localization stays lost (< 0.30 fwd conf) for > 6.5 m of clean driving
+        # AND the reverse hypothesis is NOT locked (meaning the map is corrupt or car moved to a new track),
+        # reset and re-learn cleanly!
+        if self._lost_bins >= 130 and self.rev_confidence < 0.45 and (self.laps_learned <= 2 or not self._armed_since_pause):
             self.reset()
             return
 
@@ -616,6 +833,80 @@ class ImuTrackFlowMapper:
 
         self._prev_s_bin_est = s_est
         self._s_bin_est = s_est
+
+        # Update map-verification & post-pause forward re-arming counters
+        if is_clean and self.confidence >= 0.72 and abs_head_res < 0.35:
+            self._verified_clean_s_m += self.bin_ds_m
+            if not self._armed_since_pause:
+                self._post_pause_fwd_confirm_m += self.bin_ds_m
+                k_map_fwd = float(self.kappa_map[peak_i])
+                if abs(k_map_fwd) >= 0.25 and (kappa_now * k_map_fwd) > 0.04 and (log_ev_fwd >= log_ev_rev):
+                    self._post_pause_fwd_turn_rad += min(abs(kappa_now), abs(k_map_fwd) + 0.5) * self.bin_ds_m
+                if self._post_pause_fwd_confirm_m >= 2.5 and self._post_pause_fwd_turn_rad >= 0.85:
+                    self._armed_since_pause = True
+
+        # 4c. Guarded Tier-2 Slow Wrong-Way Accumulator (Wald SPRT Log-Bayes-Factor)
+        # Compares unnormalized marginal log-evidence: delta_ll = log P(obs | REV) - log P(obs | FWD).
+        # - On straights (even opposite parallel straights of an oval/hairpin): delta_ll ~ 0 (neutral).
+        # - On forward corners: FWD matches turn sign & REV contradicts -> delta_ll << 0 (clamps LLR to 0).
+        # - On reversed corners: REV matches mirrored turn sign & FWD breaks -> delta_ll >> 0 (LLR surges).
+        min_verified_m = max(8.0, self.ww_min_verified_lap_frac * self.lap_length_m)
+        ww_armed = (
+            self.enable_slow_wrong_way
+            and self._verified_clean_s_m >= min_verified_m
+            and self._armed_since_pause
+            and (sim_time_s >= self._ww_cooldown_until_s)
+        )
+        delta_ll = max(-8.0, min(8.0, log_ev_rev - log_ev_fwd))
+        is_clean_rev_bin = (
+            ww_armed
+            and is_clean
+            and (front_clear_m >= 0.70)
+            and (self.rev_confidence >= 0.78)
+            and (abs(head_res_rev) < 0.45)
+            and (-3.0 <= ds_rev_bins <= -0.2)
+        )
+        if not ww_armed:
+            self._rev_llr = 0.0
+            self._rev_confirm_m = 0.0
+            self._rev_turn_rad = 0.0
+            self._slow_ww_active = False
+            self._slow_ww_target_yaw = None
+        elif is_clean_rev_bin:
+            # Update SPRT log-likelihood ratio (floored at 0.0)
+            self._rev_llr = max(0.0, min(200.0, self._rev_llr + delta_ll))
+            if self._rev_llr > 2.0 or delta_ll >= -0.05:
+                self._rev_confirm_m += self.bin_ds_m
+                k_map_rev = -float(self.kappa_map[peak_rev])
+                if abs(k_map_rev) >= 0.25 and (kappa_now * k_map_rev) > 0.04:
+                    self._rev_turn_rad += min(abs(kappa_now), abs(k_map_rev) + 0.5) * self.bin_ds_m
+            else:
+                self._rev_confirm_m = max(0.0, self._rev_confirm_m - 2.0 * self.bin_ds_m)
+                self._rev_turn_rad = max(0.0, self._rev_turn_rad - 0.12)
+
+            # Trigger ONLY when ALL THREE hold:
+            #   1. Strong cumulative Bayes factor (LLR >= 22.0 -> >3.5 billion : 1 odds for REVERSE)
+            #   2. Sustained monotonic backward distance >= ww_min_confirm_m (3.0 m)
+            #   3. Confirmed reversed cornering >= ww_min_turn_rad (1.05 rad ~ 60 deg)
+            if (
+                self._rev_llr >= 22.0
+                and self._rev_confirm_m >= self.ww_min_confirm_m
+                and self._rev_turn_rad >= self.ww_min_turn_rad
+            ):
+                self._slow_ww_active = True
+                self._slow_ww_target_yaw = _wrap_pi(float(self.heading_map[peak_rev]) + self._yaw_offset)
+            else:
+                self._slow_ww_active = False
+        else:
+            # Forward evidence dominates or brief dodge/bump
+            if delta_ll < -0.25 or self.rev_confidence < 0.55:
+                self._rev_llr = max(0.0, self._rev_llr + min(-1.5, delta_ll))
+                self._rev_confirm_m = max(0.0, self._rev_confirm_m - 3.0 * self.bin_ds_m)
+                self._rev_turn_rad = max(0.0, self._rev_turn_rad - 0.15)
+            else:
+                self._rev_confirm_m = max(0.0, self._rev_confirm_m - 0.5 * self.bin_ds_m)
+            self._slow_ww_active = False
+            self._slow_ww_target_yaw = None
 
         # 5. Slow online yaw-offset drift compensation & curvature map refinement when highly confident
         if is_clean and self.confidence >= 0.68 and abs_head_res < 0.40:
@@ -647,6 +938,7 @@ class ImuTrackFlowMapper:
         is_recovering: bool = False,
         is_wrong_way: bool = False,
         mu_friction: float = 0.80,
+        front_clear_m: float = 2.5,
     ) -> TrackFlowQuery:
         """
         Ingests one 60 Hz sensor frame and returns current predictive TrackFlowQuery.
@@ -666,11 +958,18 @@ class ImuTrackFlowMapper:
 
         if paused:
             self._was_paused = True
+            self._slow_ww_active = False
+            if is_recovering or is_wrong_way:
+                self._rev_confirm_m = 0.0
+                self._rev_turn_rad = 0.0
             if self.locked and self._belief is not None:
                 # Diffuse belief slightly while recovering so it can re-lock smoothly afterward
                 M = self.lap_bins
-                self._belief = 0.92 * self._belief + (0.08 / M)
+                self._belief = np.ascontiguousarray(0.92 * self._belief + (0.08 / M), dtype=np.float64)
+                if self._belief_rev is not None:
+                    self._belief_rev = np.ascontiguousarray(0.92 * self._belief_rev + (0.08 / M), dtype=np.float64)
                 self.confidence = 0.0
+                self.rev_confidence = 0.0
             self._last_query = TrackFlowQuery(
                 locked=self.locked,
                 confidence=0.0,
@@ -742,7 +1041,9 @@ class ImuTrackFlowMapper:
                     yaw_now=yaw_rad,
                     kappa_now=kappa_bin,
                     pitch_now=pitch_rad,
-                    is_clean=(v_est > 0.55),
+                    is_clean=(v_est > 0.45),
+                    sim_time_s=sim_time_s,
+                    front_clear_m=front_clear_m,
                 )
 
         self._last_query = self.query_lookahead(mu_friction=mu_friction, v_est=v_est)
@@ -776,6 +1077,7 @@ class ImuTrackFlowMapper:
             or self.kappa_map is None
             or self.lap_bins < 10
             or self.confidence < 0.30
+            or self._slow_ww_active
         ):
             return TrackFlowQuery(
                 locked=self.locked,
@@ -783,6 +1085,12 @@ class ImuTrackFlowMapper:
                 lap_length_m=self.lap_length_m,
                 s_m=(self._s_bin_est * self.bin_ds_m) if self.locked else 0.0,
                 laps_learned=self.laps_learned,
+                wrong_way_detected=bool(self._slow_ww_active),
+                wrong_way_conf=float(self.rev_confidence if self._slow_ww_active else 0.0),
+                wrong_way_target_yaw=self._slow_ww_target_yaw if self._slow_ww_active else None,
+                rev_confidence=float(self.rev_confidence),
+                rev_confirm_m=float(self._rev_confirm_m),
+                rev_turn_rad=float(self._rev_turn_rad),
             )
 
         if self._v_limit_dirty or abs(float(mu_friction) - self._cached_mu) > 0.03:
@@ -828,6 +1136,9 @@ class ImuTrackFlowMapper:
                     exit_straightness=float(out[6]),
                     v_flow_limit_mps=float(out[7]),
                     dist_to_peak_turn_m=float(out[8]),
+                    rev_confidence=float(self.rev_confidence),
+                    rev_confirm_m=float(self._rev_confirm_m),
+                    rev_turn_rad=float(self._rev_turn_rad),
                 )
 
         # Speed-adaptive time-to-corner lookahead shift: starts turn-in & outside setup earlier at high speed
@@ -893,6 +1204,9 @@ class ImuTrackFlowMapper:
             exit_straightness=exit_straightness,
             v_flow_limit_mps=v_lim,
             dist_to_peak_turn_m=dist_peak,
+            rev_confidence=float(self.rev_confidence),
+            rev_confirm_m=float(self._rev_confirm_m),
+            rev_turn_rad=float(self._rev_turn_rad),
         )
 
     def get_telemetry_dict(self) -> Dict[str, Any]:
@@ -910,4 +1224,7 @@ class ImuTrackFlowMapper:
             "setup": round(float(q.approach_setup_signal), 3),
             "exit_str": round(float(q.exit_straightness), 3),
             "v_lim": round(float(q.v_flow_limit_mps), 2),
+            "rev_conf": round(float(q.rev_confidence), 3),
+            "rev_m": round(float(q.rev_confirm_m), 2),
+            "ww_slow": bool(q.wrong_way_detected),
         }

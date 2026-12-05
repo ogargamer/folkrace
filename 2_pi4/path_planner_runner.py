@@ -445,10 +445,10 @@ def run_path_planner():
                 brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
                 brain.pose_tracker.reset()
                 # Preserve learned track flow across brief stop/starts on the same track;
-                # mark paused so Bayes filter smoothly re-localizes on restart.
+                # mark manual pause so slow wrong-way stays disarmed until forward lock re-confirms.
                 # Use NEW_SESSION_RESET_FLOW button to explicitly clear track flow from 0.
                 if getattr(brain, "track_flow", None) is not None:
-                    brain.track_flow._was_paused = True
+                    brain.track_flow.mark_manual_pause()
                 mode_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "STANDBY")
                 status_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "OFFLINE")
                 brain_telem = {

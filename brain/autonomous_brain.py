@@ -481,6 +481,7 @@ class AutonomousBrain:
             is_recovering=is_reversing,
             is_wrong_way=prev_ww,
             mu_friction=self.mu_val,
+            front_clear_m=f_tof,
         )
         self.last_flow_query = flow_q
 
@@ -603,6 +604,9 @@ class AutonomousBrain:
                 unknown_mask=self.costmap.unknown_mask,
                 dt=dt,
                 record_breadcrumbs=False,
+                track_flow_wrong_way=flow_q.wrong_way_detected,
+                track_flow_ww_conf=flow_q.wrong_way_conf,
+                track_flow_target_yaw=flow_q.wrong_way_target_yaw,
             )
             self.last_aww_status = aww_status
 
@@ -610,6 +614,10 @@ class AutonomousBrain:
                 raw_target_speed = min(raw_target_speed, 0.0)
 
             if aww_status.is_wrong_way and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
+                self.track_flow.notify_wrong_way_triggered(
+                    sim_time_s=sim_time_s,
+                    from_track_flow=(aww_status.detected_by_option == "TIER_2_TRACK_FLOW"),
+                )
                 tgt_yaw = aww_status.target_recovery_yaw if aww_status.target_recovery_yaw is not None else wrap_to_pi(nav_pose[2] + math.pi)
                 yaw_diff = wrap_to_pi(tgt_yaw - nav_pose[2])
                 arc_cl = self.recovery_manager.evaluate_costmap_escape_arcs(hazard_mask, self.costmap)

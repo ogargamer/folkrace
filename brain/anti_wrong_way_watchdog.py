@@ -889,6 +889,9 @@ class AntiWrongWayWatchdog:
         unknown_mask: Optional[np.ndarray] = None,
         dt: Optional[float] = None,
         record_breadcrumbs: bool = True,
+        track_flow_wrong_way: bool = False,
+        track_flow_ww_conf: float = 0.0,
+        track_flow_target_yaw: Optional[float] = None,
         **kwargs,
     ) -> WrongWayStatus:
         """
@@ -965,6 +968,24 @@ class AntiWrongWayWatchdog:
             status.detected_by_option = "OPTION_1_BREADCRUMB"
             status.target_recovery_yaw = target_yaw
             status.corrective_action = "CORRECTIVE_180"
+        elif (
+            track_flow_wrong_way
+            and not is_rec_180
+            and not in_recovery
+            and self.post_recovery_cooldown_s <= 0.0
+        ):
+            # Tier-2 slow backup: IMU Track Flow reverse shadow filter confirmed
+            # sustained wrong-way driving (>= 3.0 m & >= 60 deg reversed cornering)
+            # when Tier-1 breadcrumbs expired or were occluded.
+            status.is_wrong_way = True
+            status.confidence = float(max(0.0, min(1.0, track_flow_ww_conf)))
+            status.detected_by_option = "TIER_2_TRACK_FLOW"
+            status.target_recovery_yaw = (
+                float(track_flow_target_yaw)
+                if track_flow_target_yaw is not None
+                else wrap_to_pi(yaw + math.pi)
+            )
+            status.corrective_action = "CORRECTIVE_180"
 
         # 3. Check Candidate Gaps for Long-Path Early Exits (Narrow-Cone Sentry)
         # Early exit is ONLY valid during U-turn recovery (CORRECTIVE_180) to terminate the turn early,
@@ -995,12 +1016,17 @@ class AntiWrongWayWatchdog:
             self.consecutive_ww_steps = 0
             self.ww_confirm_s = 0.0
         elif status.is_wrong_way:
-            self.consecutive_ww_steps = min(self.CONFIRM_STEPS_THRESHOLD, self.consecutive_ww_steps + 1)
-            self.ww_confirm_s = min(self.confirm_time_s, self.ww_confirm_s + dt_step)
-            if self.consecutive_ww_steps < self.CONFIRM_STEPS_THRESHOLD and self.ww_confirm_s < self.confirm_time_s:
-                status.pending_wrong_way = True
-                status.is_wrong_way = False
-                status.corrective_action = "NONE"
+            if status.detected_by_option == "TIER_2_TRACK_FLOW":
+                # Already confirmed over >= 3.0 m & >= 60 deg reversed cornering; fire immediately
+                self.consecutive_ww_steps = self.CONFIRM_STEPS_THRESHOLD
+                self.ww_confirm_s = self.confirm_time_s
+            else:
+                self.consecutive_ww_steps = min(self.CONFIRM_STEPS_THRESHOLD, self.consecutive_ww_steps + 1)
+                self.ww_confirm_s = min(self.confirm_time_s, self.ww_confirm_s + dt_step)
+                if self.consecutive_ww_steps < self.CONFIRM_STEPS_THRESHOLD and self.ww_confirm_s < self.confirm_time_s:
+                    status.pending_wrong_way = True
+                    status.is_wrong_way = False
+                    status.corrective_action = "NONE"
         else:
             self.consecutive_ww_steps = max(0, self.consecutive_ww_steps - 1)
             self.ww_confirm_s = max(0.0, self.ww_confirm_s - dt_step)

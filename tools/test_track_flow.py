@@ -322,10 +322,230 @@ def test_runtime_budget():
     print("  -> PASSED")
 
 
+def _build_symmetric_oval(straight_m: float = 3.0, radius_m: float = 0.65, ds: float = 0.08):
+    """Creates a symmetric oval with tight 180-deg hairpins (identical left turns at both ends)."""
+    pts = []
+    n_st = max(4, int(round(straight_m / ds)))
+    n_arc = max(12, int(round(math.pi * radius_m / ds)))
+    for i in range(n_st):
+        pts.append((radius_m, i * (straight_m / n_st)))
+    for i in range(n_arc):
+        a = i * (math.pi / n_arc)
+        pts.append((radius_m * math.cos(a), straight_m + radius_m * math.sin(a)))
+    for i in range(n_st):
+        pts.append((-radius_m, straight_m - i * (straight_m / n_st)))
+    for i in range(n_arc):
+        a = math.pi + i * (math.pi / n_arc)
+        pts.append((radius_m * math.cos(a), radius_m * math.sin(a)))
+    arr = np.array(pts, dtype=float)
+    closed = np.vstack([arr, arr[0:1]])
+    diffs = np.diff(closed, axis=0)
+    seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
+    s_nodes = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    yaws = np.arctan2(-diffs[:, 0], diffs[:, 1])
+    return closed, s_nodes, float(s_nodes[-1]), yaws
+
+
+def test_tier2_slow_wrong_way_circuit():
+    print("\n[Test 6] Tier-2 slow wrong-way detection on standard circuit + recovery re-lock...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(RACING_CSV)
+    mapper = ImuTrackFlowMapper()
+    dt = 1.0 / 60.0
+    v = 2.4
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+
+    # Phase 1: 2.3 clean forward laps (must lock, verify map, and have 0 false positives)
+    for _ in range(int(2.3 * L / (v * dt))):
+        t += dt
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        gyro_z = _wrap_pi(yaw_gt - prev_yaw) / dt
+        prev_yaw = yaw_gt
+        x_od += -v * math.sin(yaw_gt) * dt
+        y_od += v * math.cos(yaw_gt) * dt
+        q = mapper.update(v, yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=2.0)
+        assert not q.wrong_way_detected, f"False Tier-2 wrong-way during forward driving at s={s:.2f}m!"
+
+    assert mapper.locked, "Expected track flow lock before reversal!"
+
+    # Phase 2: Spin 180 deg and drive backwards along track (simulating expired breadcrumbs!)
+    rev_dist = 0.0
+    detected_dist = None
+    target_err_deg = None
+    prev_yaw = _wrap_pi(prev_yaw + math.pi)
+    for _ in range(int(0.85 * L / (v * dt))):
+        t += dt
+        s -= v * dt
+        rev_dist += v * dt
+        _, _, fwd_yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        rev_yaw_gt = _wrap_pi(fwd_yaw_gt + math.pi)
+        gyro_z = _wrap_pi(rev_yaw_gt - prev_yaw) / dt
+        prev_yaw = rev_yaw_gt
+        x_od += -v * math.sin(rev_yaw_gt) * dt
+        y_od += v * math.cos(rev_yaw_gt) * dt
+        q = mapper.update(v, rev_yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=2.0)
+        if q.wrong_way_detected:
+            detected_dist = rev_dist
+            target_err_deg = abs(math.degrees(_wrap_pi(q.wrong_way_target_yaw - fwd_yaw_gt)))
+            mapper.notify_wrong_way_triggered(sim_time_s=t, from_track_flow=True)
+            break
+
+    assert detected_dist is not None, "Tier-2 slow wrong-way FAILED to catch sustained backwards driving!"
+    assert target_err_deg < 22.0, f"Target recovery yaw inaccurate: {target_err_deg:.1f} deg"
+
+    # Phase 3: Spin back to forward and drive 1.2 laps -> must re-lock with 0 re-triggers
+    prev_yaw = _wrap_pi(prev_yaw + math.pi)
+    post_confs = []
+    for i in range(int(1.2 * L / (v * dt))):
+        t += dt
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        gyro_z = _wrap_pi(yaw_gt - prev_yaw) / dt
+        prev_yaw = yaw_gt
+        x_od += -v * math.sin(yaw_gt) * dt
+        y_od += v * math.cos(yaw_gt) * dt
+        q = mapper.update(v, yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=2.0)
+        assert not q.wrong_way_detected, "False re-trigger after Tier-2 180 turnaround!"
+        if i > 60:
+            post_confs.append(q.confidence)
+
+    mean_post_conf = float(np.mean(post_confs))
+    print(f"  -> Detected wrong-way at rev_dist={detected_dist:.2f}m (yaw_err={target_err_deg:.1f} deg), post-180 conf={mean_post_conf:.2f}")
+    assert mean_post_conf > 0.80, f"Failed to re-lock forward after Tier-2 turnaround: conf={mean_post_conf:.2f}"
+    print("  -> PASSED")
+
+
+def test_tier2_figure8_zero_fp_and_detection():
+    print("\n[Test 7] Tier-2 Figure-8: 0 false positives forward + clean detection reversed...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(FIG8_CSV)
+    mapper = ImuTrackFlowMapper()
+    dt = 1.0 / 60.0
+    v = 2.6
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+
+    # 2.5 full Figure-8 laps forward -> MUST have 0 false positives
+    for _ in range(int(2.5 * L / (v * dt))):
+        t += dt
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        gyro_z = _wrap_pi(yaw_gt - prev_yaw) / dt
+        prev_yaw = yaw_gt
+        x_od += -v * math.sin(yaw_gt) * dt
+        y_od += v * math.cos(yaw_gt) * dt
+        q = mapper.update(v, yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=2.0)
+        assert not q.wrong_way_detected, f"False Tier-2 wrong-way on Figure-8 forward at s={s:.2f}m!"
+
+    # Reverse on Figure-8 -> MUST detect cleanly
+    rev_dist = 0.0
+    detected_dist = None
+    target_err_deg = None
+    prev_yaw = _wrap_pi(prev_yaw + math.pi)
+    for _ in range(int(0.80 * L / (v * dt))):
+        t += dt
+        s -= v * dt
+        rev_dist += v * dt
+        _, _, fwd_yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        rev_yaw_gt = _wrap_pi(fwd_yaw_gt + math.pi)
+        gyro_z = _wrap_pi(rev_yaw_gt - prev_yaw) / dt
+        prev_yaw = rev_yaw_gt
+        x_od += -v * math.sin(rev_yaw_gt) * dt
+        y_od += v * math.cos(rev_yaw_gt) * dt
+        q = mapper.update(v, rev_yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=2.0)
+        if q.wrong_way_detected:
+            detected_dist = rev_dist
+            target_err_deg = abs(math.degrees(_wrap_pi(q.wrong_way_target_yaw - fwd_yaw_gt)))
+            break
+
+    assert detected_dist is not None, "Tier-2 failed to detect Figure-8 wrong-way!"
+    assert target_err_deg < 25.0, f"Figure-8 target recovery yaw off: {target_err_deg:.1f} deg"
+    print(f"  -> Figure-8: 0 FP forward; detected reversed at {detected_dist:.2f}m (yaw_err={target_err_deg:.1f} deg)")
+    print("  -> PASSED")
+
+
+def test_tier2_symmetric_oval_hairpins_and_swerves_zero_fp():
+    print("\n[Test 8] Edge Case: Symmetric oval + tight 180 hairpins + heavy opponent swerves (0 FP)...")
+    closed, s_nodes, L, yaws = _build_symmetric_oval(straight_m=3.0, radius_m=0.65)
+    mapper = ImuTrackFlowMapper()
+    dt = 1.0 / 60.0
+    v = 2.2
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+
+    for i in range(int(4.0 * L / (v * dt))):
+        t += dt
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        # Inject aggressive +/- 20 deg opponent dodge swerves on Lap 3+
+        swerve = math.radians(20.0) * math.sin(2.0 * math.pi * t * 0.9) if s > 2.2 * L else 0.0
+        yaw_meas = _wrap_pi(yaw_gt + swerve)
+        gyro_z = _wrap_pi(yaw_meas - prev_yaw) / dt
+        prev_yaw = yaw_meas
+        x_od += -v * math.sin(yaw_meas) * dt
+        y_od += v * math.cos(yaw_meas) * dt
+        q = mapper.update(v, yaw_meas, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=1.8)
+        assert not q.wrong_way_detected, f"False Tier-2 180 on symmetric oval hairpin/swerve at s={s:.2f}m!"
+
+    print(f"  -> 4.0 laps on symmetric hairpin oval + +/-20 deg swerves: locked={mapper.locked}, 0 false positives")
+    print("  -> PASSED")
+
+
+def test_tier2_manual_pause_moved_to_new_track_zero_fp():
+    print("\n[Test 9] Edge Case: Manual pause & moved to reversed/different track without Reset (0 bogus 180)...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(RACING_CSV)
+    mapper = ImuTrackFlowMapper()
+    dt = 1.0 / 60.0
+    v = 2.4
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+
+    # Learn & verify Track A
+    for _ in range(int(2.3 * L / (v * dt))):
+        t += dt
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        gyro_z = _wrap_pi(yaw_gt - prev_yaw) / dt
+        prev_yaw = yaw_gt
+        x_od += -v * math.sin(yaw_gt) * dt
+        y_od += v * math.cos(yaw_gt) * dt
+        mapper.update(v, yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=2.0)
+
+    # User hits STOP, carries robot to a reversed heat without pressing Reset, hits START!
+    mapper.mark_manual_pause()
+    prev_yaw = _wrap_pi(prev_yaw + math.pi)
+    for _ in range(int(1.2 * L / (v * dt))):
+        t += dt
+        s -= v * dt
+        _, _, fwd_yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        rev_yaw_gt = _wrap_pi(fwd_yaw_gt + math.pi)
+        gyro_z = _wrap_pi(rev_yaw_gt - prev_yaw) / dt
+        prev_yaw = rev_yaw_gt
+        x_od += -v * math.sin(rev_yaw_gt) * dt
+        y_od += v * math.cos(rev_yaw_gt) * dt
+        q = mapper.update(v, rev_yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=2.0)
+        assert not q.wrong_way_detected, "Bogus 180 fired after manual STOP->START without forward re-confirmation!"
+
+    print("  -> Post-pause reversed start: 0 bogus 180s (disarmed until forward re-lock)")
+    print("  -> PASSED")
+
+
 if __name__ == "__main__":
     test_standard_circuit()
     test_figure8_track()
     test_overpass_figure8_and_shorter_line_and_drift()
     test_collision_recovery_and_relocalization()
     test_runtime_budget()
+    test_tier2_slow_wrong_way_circuit()
+    test_tier2_figure8_zero_fp_and_detection()
+    test_tier2_symmetric_oval_hairpins_and_swerves_zero_fp()
+    test_tier2_manual_pause_moved_to_new_track_zero_fp()
     print("\nALL IMU TRACK FLOW TESTS PASSED!")
