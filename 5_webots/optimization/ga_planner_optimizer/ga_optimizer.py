@@ -86,6 +86,7 @@ from ga_planner_config import (
     load_best_planner_genome,
     BasePlannerGenome,
     USE_TRACK2,
+    USE_FIGURE8_TRACK,
 )
 from ga_evaluator import ParallelWorkerPool, run_rendered_preview, BASE_WORKER_PORT
 
@@ -94,17 +95,33 @@ HISTORY_CSV_FILE = os.path.join(CURR_DIR, "ga_history.csv")
 BEST_GENOME_FILE = os.path.join(CURR_DIR, "best_planner_genome.json")
 
 
+FLOW_FOCUSED_GENES: Tuple[str, ...] = (
+    "flow_outer_setup_bias",
+    "flow_apex_bias",
+    "flow_gap_bias",
+    "flow_alt_bias",
+    "flow_speed_blend",
+    "flow_v_corner_scale",
+    "flow_exit_boost",
+    "flow_known_grip_boost",
+    "flow_tangent_gain",
+    "flow_lead_s",
+    "v_corner_factor",
+    "blind_turn_kappa",
+    "corner_outer_bias",
+    "brake_decel_scale",
+    "center_bias",
+    "q_cte",
+)
+
+
 class CMAESOptimizerAdapter:
     """
     Adapter bridging Covariance Matrix Adaptation Evolution Strategy (CMA-ES)
     with bounded, mixed-type path planner genome parameter vectors.
-
-    - Maps bounded real/int genes into normalized hypercube [0, 1]^D
-    - Samples population of candidates via es.ask()
-    - Quantizes, rounds integers, and clamps back to physical gene ranges
-    - Translates maximized Webots scalar fitness into minimization loss for es.tell()
-    - Supports full serialization (covariance matrix, mean vector, step size) via pickle
-    - Handles automatic re-centering / restart if covariance matrix degenerates
+    Supports optional subspace optimization (`active_gene_names`) so CMA-ES can
+    rapidly optimize a focused subset (e.g. IMU track-flow + cornering genes)
+    while keeping all other genes anchored to `initial_genome`.
     """
 
     def __init__(
@@ -113,6 +130,7 @@ class CMAESOptimizerAdapter:
         pop_size: int,
         sigma0: float = CMA_SIGMA0,
         initial_genome: Optional[BasePlannerGenome] = None,
+        active_gene_names: Optional[List[str]] = None,
     ):
         if cma is None:
             raise ImportError("The 'cma' package is required for CMA-ES optimization. Install via: pip install cma")
@@ -124,21 +142,36 @@ class CMAESOptimizerAdapter:
         sample = genome_cls()
         self.lower, self.upper = sample.get_bounds()
         self.span = self.upper - self.lower
-        # Guard against zero span
-        self.span[self.span <= 1e-9] = 1.0
-        self.D = len(sample.specs)
+        self.spec_names = [s[0] for s in sample.specs]
 
+        # Determine active indices (exclude fixed physical constants where span <= 1e-9)
+        if active_gene_names:
+            wanted = set(active_gene_names)
+            self.active_indices = [
+                i for i, name in enumerate(self.spec_names)
+                if name in wanted and self.span[i] > 1e-9
+            ]
+        else:
+            self.active_indices = [
+                i for i in range(len(self.spec_names))
+                if self.span[i] > 1e-9
+            ]
+        self.active_idx_arr = np.array(self.active_indices, dtype=np.int32)
+        self.D = len(self.active_indices)
+
+        # Guard against zero span
+        self.span_safe = np.where(self.span <= 1e-9, 1.0, self.span)
         self.initial_genome = initial_genome
 
-        # Baseline mean: start from provided genome or expert baseline archetype
+        # Baseline anchor vector
         if initial_genome is not None:
-            x0 = initial_genome.to_array()
+            self.anchor_x = initial_genome.to_array()
         else:
             seeds = generate_logical_initial_population(genome_cls, 1)
-            x0 = seeds[0].to_array() if seeds else sample.to_array()
+            self.anchor_x = seeds[0].to_array() if seeds else sample.to_array()
 
-        u0 = np.clip((x0 - self.lower) / self.span, 0.0, 1.0)
-        u0[self.span <= 1e-9] = 0.0
+        u0_full = np.clip((self.anchor_x - self.lower) / self.span_safe, 0.0, 1.0)
+        u0 = u0_full[self.active_idx_arr]
 
         self.opts = {
             "bounds": [[0.0] * self.D, [1.0] * self.D],
@@ -148,31 +181,32 @@ class CMAESOptimizerAdapter:
         self.es = cma.CMAEvolutionStrategy(u0.tolist(), self.sigma0, self.opts)
         self.last_candidates_u: Optional[List[List[float]]] = None
 
+    def _u_to_genome(self, u: List[float]) -> BasePlannerGenome:
+        base_x = self.initial_genome.to_array() if self.initial_genome is not None else self.anchor_x.copy()
+        x = base_x.copy()
+        u_arr = np.asarray(u, dtype=np.float64)
+        x[self.active_idx_arr] = self.lower[self.active_idx_arr] + u_arr * self.span_safe[self.active_idx_arr]
+        g = self.genome_cls()
+        g.from_array(x)
+        return g
+
+    def _genome_to_u(self, g: BasePlannerGenome) -> List[float]:
+        x = g.to_array()
+        u_full = np.clip((x - self.lower) / self.span_safe, 0.0, 1.0)
+        return u_full[self.active_idx_arr].tolist()
+
     def ask(self, inject_baseline: bool = False) -> List[BasePlannerGenome]:
         """Samples next population of candidate genomes from CMA-ES distribution."""
         self.last_candidates_u = self.es.ask()
         if inject_baseline and len(self.last_candidates_u) > 0:
-            # Candidate 0 is GUARANTEED to be the active all-time champion (Elitism guarantee)
             if self.initial_genome is not None:
-                x0 = self.initial_genome.to_array()
-                u0 = np.clip((x0 - self.lower) / self.span, 0.0, 1.0)
-                u0[self.span <= 1e-9] = 0.0
-                self.last_candidates_u[0] = u0.tolist()
+                self.last_candidates_u[0] = self._genome_to_u(self.initial_genome)
             else:
                 seeds = generate_logical_initial_population(self.genome_cls, 1)
                 if seeds:
-                    x0 = seeds[0].to_array()
-                    u0 = np.clip((x0 - self.lower) / self.span, 0.0, 1.0)
-                    u0[self.span <= 1e-9] = 0.0
-                    self.last_candidates_u[0] = u0.tolist()
+                    self.last_candidates_u[0] = self._genome_to_u(seeds[0])
 
-        pop: List[BasePlannerGenome] = []
-        for u in self.last_candidates_u:
-            x = self.lower + np.array(u) * self.span
-            g = self.genome_cls()
-            g.from_array(x)
-            pop.append(g)
-        return pop
+        return [self._u_to_genome(u) for u in self.last_candidates_u]
 
     def tell(self, fitnesses: List[float]):
         """Feeds scalar fitness scores back to CMA-ES (minimizing negative fitness)."""
@@ -196,36 +230,28 @@ class CMAESOptimizerAdapter:
                 f"Auto-restarting search distribution around top solution with sigma0={self.sigma0:.2f}...",
                 flush=True,
             )
-            # Re-center around champion genome if available, otherwise xbest or xmean
             if self.initial_genome is not None:
-                x_anchor = self.initial_genome.to_array()
-                anchor_u = np.clip((x_anchor - self.lower) / self.span, 0.0, 1.0)
-                anchor_u[self.span <= 1e-9] = 0.0
-                anchor_u = anchor_u.tolist()
+                anchor_u = self._genome_to_u(self.initial_genome)
             elif self.es.result.xbest is not None:
-                anchor_u = self.es.result.xbest
+                anchor_u = list(self.es.result.xbest)
             else:
-                anchor_u = self.es.mean
+                anchor_u = list(self.es.mean)
             self.es = cma.CMAEvolutionStrategy(anchor_u, self.sigma0, self.opts)
             self.last_candidates_u = None
 
     def restart_around_champion(self, champion_genome: BasePlannerGenome, sigma_scale: float = 0.2):
         """Forces immediate re-centering of CMA-ES around the known best champion with a tight neighborhood."""
         self.initial_genome = champion_genome
-        x0 = champion_genome.to_array()
-        u0 = np.clip((x0 - self.lower) / self.span, 0.0, 1.0)
-        u0[self.span <= 1e-9] = 0.0
+        self.anchor_x = champion_genome.to_array()
+        u0 = self._genome_to_u(champion_genome)
         new_sigma = max(0.02, float(self.sigma0 * sigma_scale))
         print(f"[CMA-ES] Forcing distribution re-seed around champion with tight sigma={new_sigma:.3f}...", flush=True)
-        self.es = cma.CMAEvolutionStrategy(u0.tolist(), new_sigma, self.opts)
+        self.es = cma.CMAEvolutionStrategy(u0, new_sigma, self.opts)
         self.last_candidates_u = None
 
     def set_current_population(self, pop: List[BasePlannerGenome]):
         """Projects an existing population into normalized space for resume operations."""
-        self.last_candidates_u = [
-            np.clip((g.to_array() - self.lower) / self.span, 0.0, 1.0).tolist()
-            for g in pop
-        ]
+        self.last_candidates_u = [self._genome_to_u(g) for g in pop]
 
     def save_state(self, filepath: str):
         """Pickles the full covariance matrix adaptation state."""
@@ -234,6 +260,7 @@ class CMAESOptimizerAdapter:
                 pickle.dump({
                     "es": self.es,
                     "last_candidates_u": self.last_candidates_u,
+                    "active_indices": self.active_indices,
                 }, f)
         except Exception as e:
             print(f"[CMA-ES] Failed to save state to {filepath}: {e}", flush=True)
@@ -248,7 +275,7 @@ class CMAESOptimizerAdapter:
                 loaded_es = data["es"]
                 if hasattr(loaded_es, "N") and loaded_es.N != self.D:
                     print(
-                        f"[CMA-ES] Pickled state dimension ({loaded_es.N}) does not match current genome specs ({self.D}). "
+                        f"[CMA-ES] Pickled state dimension ({loaded_es.N}) does not match current active specs ({self.D}). "
                         f"Re-initializing fresh CMA-ES search from champion...",
                         flush=True,
                     )
@@ -389,6 +416,11 @@ def run_genetic_algorithm(
     use_best_genome: bool = SEED_FROM_BEST_GENOME_DEFAULT,
     seed_genome_file: Optional[str] = None,
     use_track2: bool = USE_TRACK2,
+    use_figure8: bool = USE_FIGURE8_TRACK,
+    sigma0: float = CMA_SIGMA0,
+    active_genes: Optional[List[str]] = None,
+    save_dir: Optional[str] = None,
+    fixed_duration: bool = False,
 ):
     """
     Executes the optimization pipeline (Single Planner or All Planners Interleaved).
@@ -397,8 +429,18 @@ def run_genetic_algorithm(
     planners_to_run = ["OPTION_2_SL_MPC"]
     is_cma = str(algorithm).upper().startswith("CMA")
     is_multi = False
-    track_mode_str = "Track 1 (1.00 m/s Forward) + Track 2 (1.00 m/s Reverse)" if use_track2 else "Track 1 (1.00 m/s Forward only)"
+    out_dir = os.path.abspath(save_dir) if save_dir else CURR_DIR
+    os.makedirs(out_dir, exist_ok=True)
+    ckpt_file_default = os.path.join(out_dir, "ga_checkpoint.json")
+    hist_csv_file = os.path.join(out_dir, "ga_history.csv")
+    best_genome_out = os.path.join(out_dir, "best_planner_genome.json")
+    cma_state_default = os.path.join(out_dir, "cma_state.pkl")
+
+    track_mode_str = "Track 1 (Fwd) + Track 2 (Rev)" if use_track2 else "Track 1 (Fwd only)"
+    if use_figure8:
+        track_mode_str += " + Figure-8 (Multi-World Avg)"
     print(f"  Track Evaluation Mode: {track_mode_str}", flush=True)
+    print(f"  Save Directory: {out_dir}", flush=True)
 
     # --------------------------------------------------------------------------
     # Optional 20-Second Rendered Visual Preview (Real-Time Webots Window)
@@ -459,7 +501,7 @@ def run_genetic_algorithm(
     if controller and controller.on_status_change:
         controller.on_status_change("RUNNING")
 
-    pool = ParallelWorkerPool(num_workers=num_cores, controller=controller)
+    pool = ParallelWorkerPool(num_workers=num_cores, controller=controller, use_figure8=use_figure8)
 
     # Wire pool into controller
     if controller is not None:
@@ -503,10 +545,8 @@ def run_genetic_algorithm(
         consecutive_crashes[p] = 0
 
         # Checkpoint file specific to planner
-        planner_ckpt = os.path.join(CURR_DIR, f"ga_checkpoint_{p.lower()}.json")
-        ckpt_path = planner_ckpt if (is_multi or os.path.exists(planner_ckpt)) else CHECKPOINT_FILE
-        planner_cma = os.path.join(CURR_DIR, f"cma_state_{p.lower()}.pkl")
-        cma_path = planner_cma if (is_multi or os.path.exists(planner_cma)) else os.path.join(CURR_DIR, "cma_state.pkl")
+        ckpt_path = ckpt_file_default
+        cma_path = cma_state_default
 
         if resume and os.path.exists(ckpt_path):
             try:
@@ -530,13 +570,14 @@ def run_genetic_algorithm(
                 populations[p] = []
 
         if not populations[p] and (use_best_genome or seed_genome_file):
-            target_seed_path = seed_genome_file or (os.path.join(CURR_DIR, f"best_genome_{p.lower()}.json") if is_multi else BEST_GENOME_FILE)
+            target_seed_path = seed_genome_file or BEST_GENOME_FILE
             loaded_g, loaded_fit, loaded_met = load_best_planner_genome(target_seed_path, genome_cls)
             if loaded_g is not None:
                 best_genomes[p] = loaded_g
-                best_fitnesses[p] = loaded_fit
+                # Fresh run: evaluate seed on current multi-track scoring scale as Candidate 0 instead of assuming stale JSON fitness
+                best_fitnesses[p] = -1e9
                 best_metrics_map[p] = loaded_met
-                print(f"[Optimizer] Seeding {p} from best genome in {os.path.basename(target_seed_path)} (Fitness: {loaded_fit:.1f}) instead of defaults.", flush=True)
+                print(f"[Optimizer] Seeding {p} from {os.path.basename(target_seed_path)} (prior fit={loaded_fit:.1f}; re-scoring on active multi-track metric).", flush=True)
 
         if is_cma:
             init_g = best_genomes[p]
@@ -547,8 +588,9 @@ def run_genetic_algorithm(
             adapter = CMAESOptimizerAdapter(
                 genome_cls=genome_cls,
                 pop_size=pop_size,
-                sigma0=CMA_SIGMA0,
+                sigma0=float(sigma0),
                 initial_genome=init_g,
+                active_gene_names=active_genes,
             )
             cma_loaded = False
             if resume and os.path.exists(cma_path):
@@ -569,8 +611,8 @@ def run_genetic_algorithm(
                 populations[p] = initialize_population(genome_cls, pop_size, seed_genome=best_genomes[p])
 
     # Initialize CSV Log
-    if not resume or not os.path.exists(HISTORY_CSV_FILE):
-        with open(HISTORY_CSV_FILE, "w", newline="", encoding="utf-8") as f:
+    if not resume or not os.path.exists(hist_csv_file):
+        with open(hist_csv_file, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow([
                 "Generation",
@@ -593,7 +635,8 @@ def run_genetic_algorithm(
     seed_str = f"Best Genome ({os.path.basename(seed_genome_file or BEST_GENOME_FILE)})" if (use_best_genome or seed_genome_file) else "Planner Config Defaults"
     print(f"  - Seed Baseline: {seed_str}")
     if is_cma:
-        print(f"  - CMA-ES Sigma0: {CMA_SIGMA0:.2f} | Restart on Convergence: {CMA_RESTART_ON_CONVERGENCE}")
+        d_active = cma_adapters[planners_to_run[0]].D if cma_adapters.get(planners_to_run[0]) else 0
+        print(f"  - CMA-ES Sigma0: {float(sigma0):.2f} | Active Dims: {d_active} | Restart on Convergence: {CMA_RESTART_ON_CONVERGENCE}")
     else:
         print(f"  - Elitism: {ELITISM_COUNT} | Crossover: {CROSSOVER_RATE} | Mutation: {MUTATION_RATE}")
     print("=" * 80, flush=True)
@@ -634,7 +677,7 @@ def run_genetic_algorithm(
                 # Dynamic Wall-Clock Linear Duration Auto-Scaling (+2.5s/h = +5s every 2h smoothly)
                 total_elapsed_s = prior_elapsed_wall_s + (time.time() - opt_start_wall_time)
                 total_elapsed_h = total_elapsed_s / 3600.0
-                if AUTO_SCALE_EVAL_DURATION:
+                if AUTO_SCALE_EVAL_DURATION and not fixed_duration:
                     current_eval_duration_s = min(
                         EVAL_DURATION_MAX_S,
                         round(eval_duration_s + (total_elapsed_h * EVAL_DURATION_HOURLY_GROWTH_S), 2),
@@ -672,12 +715,21 @@ def run_genetic_algorithm(
                 gen_crashes = sum(1 for m in metrics_list if m.get("crashed", False))
                 t_p_elapsed = time.time() - t_p_start
 
+                t1_m = gen_best_metrics.get("track1_metrics") or {}
+                t2_m = gen_best_metrics.get("track2_metrics") or {}
+                f8_m = gen_best_metrics.get("figure8_metrics") or {}
+                extra_s = ""
+                if t1_m and t2_m:
+                    extra_s += f" | T1:{t1_m.get('fitness',0):.0f} T2:{t2_m.get('fitness',0):.0f}"
+                if f8_m:
+                    extra_s += f" F8:{f8_m.get('fitness',0):.0f}({f8_m.get('distance_m',0):.1f}m)"
+
                 print(
                     f"[{p} Gen {gen + 1:02d}] Best Fit: {gen_best_fit:7.1f} | Mean Fit: {gen_mean_fit:7.1f} | "
                     f"Dist: {gen_best_metrics.get('distance_m', 0.0):5.2f}m | "
                     f"Speed: {gen_best_metrics.get('mean_speed_mps', 0.0):4.2f}m/s | "
                     f"Laps: {gen_best_metrics.get('laps_completed', 0)} | "
-                    f"Crashes: {gen_crashes:2d}/{pop_size} | Time: {t_p_elapsed:4.1f}s",
+                    f"Crashes: {gen_crashes:2d}/{pop_size} | Time: {t_p_elapsed:4.1f}s{extra_s}",
                     flush=True,
                 )
 
@@ -692,8 +744,7 @@ def run_genetic_algorithm(
                     print(f"  *** NEW CHAMPION FOR {p}! Dist: {best_metrics_map[p].get('distance_m', 0.0):.2f}m, Fit: {gen_best_fit:.1f} ***", flush=True)
 
                     # Save Planner Champion JSON
-                    champion_file = os.path.join(CURR_DIR, f"best_genome_{p.lower()}.json") if is_multi else BEST_GENOME_FILE
-                    with open(champion_file, "w", encoding="utf-8") as f:
+                    with open(best_genome_out, "w", encoding="utf-8") as f:
                         json.dump({
                             "planner": p,
                             "fitness": round(best_fitnesses[p], 2),
@@ -703,7 +754,7 @@ def run_genetic_algorithm(
                         }, f, indent=2)
 
                 # Append to History CSV
-                with open(HISTORY_CSV_FILE, "a", newline="", encoding="utf-8") as f:
+                with open(hist_csv_file, "a", newline="", encoding="utf-8") as f:
                     writer = csv.writer(f)
                     writer.writerow([
                         gen + 1,
@@ -773,8 +824,7 @@ def run_genetic_algorithm(
                     if gen < num_generations - 1:
                         populations[p] = adapter.ask(inject_baseline=False)
                     # Save CMA-ES state (after ask so that iteration counter and candidates are aligned)
-                    cma_file = os.path.join(CURR_DIR, f"cma_state_{p.lower()}.pkl") if is_multi else os.path.join(CURR_DIR, "cma_state.pkl")
-                    adapter.save_state(cma_file)
+                    adapter.save_state(cma_state_default)
                 else:
                     if gen < num_generations - 1:
                         sorted_indices = np.argsort(fitnesses)[::-1]
@@ -806,8 +856,7 @@ def run_genetic_algorithm(
                         populations[p] = next_population
 
                 # 4. Save Planner Checkpoint for Next Generation
-                ckpt_file = os.path.join(CURR_DIR, f"ga_checkpoint_{p.lower()}.json") if is_multi else CHECKPOINT_FILE
-                with open(ckpt_file, "w", encoding="utf-8") as f:
+                with open(ckpt_file_default, "w", encoding="utf-8") as f:
                     json.dump({
                         "generation": gen,
                         "planner": p,
@@ -851,8 +900,21 @@ if __name__ == "__main__":
     parser.add_argument("--seed-file", "--genome-file", dest="seed_file", type=str, default=None, help="Custom path to best genome JSON file to seed from")
     parser.add_argument("--no-track2", dest="use_track2", action="store_false", default=USE_TRACK2, help="Disable 2nd track (opposite 1.0 m/s obstacles) evaluations, evaluating only Track 1 (1.0 m/s)")
     parser.add_argument("--use-track2", dest="use_track2", action="store_true", help="Enable 2nd track (opposite 1.0 m/s obstacles) evaluations alongside Track 1 (1.0 m/s)")
+    parser.add_argument("--no-figure8", dest="use_figure8", action="store_false", default=USE_FIGURE8_TRACK, help="Disable multi-world Figure-8 track evaluations")
+    parser.add_argument("--use-figure8", dest="use_figure8", action="store_true", help="Enable multi-world Figure-8 track evaluations alongside Track 1 & 2")
+    parser.add_argument("--sigma0", type=float, default=CMA_SIGMA0, help="Initial CMA-ES step size in normalized [0, 1] space")
+    parser.add_argument("--active-genes", type=str, default="all", help="Gene subset to evolve: 'all', 'flow' (16 track-flow + cornering genes), or comma-separated list")
+    parser.add_argument("--save-dir", type=str, default=None, help="Directory to store checkpoint, history CSV, and best_planner_genome.json")
+    parser.add_argument("--fixed-duration", action="store_true", help="Disable hourly eval-duration auto-scaling so fitness stays stationary across generations")
 
     args = parser.parse_args()
+
+    active_gene_list = None
+    if args.active_genes and args.active_genes.lower() != "all":
+        if args.active_genes.lower() == "flow":
+            active_gene_list = list(FLOW_FOCUSED_GENES)
+        else:
+            active_gene_list = [g.strip() for g in args.active_genes.split(",") if g.strip()]
 
     run_genetic_algorithm(
         planner_name=args.planner,
@@ -866,4 +928,9 @@ if __name__ == "__main__":
         use_best_genome=args.use_best_genome,
         seed_genome_file=args.seed_file,
         use_track2=args.use_track2,
+        use_figure8=args.use_figure8,
+        sigma0=args.sigma0,
+        active_genes=active_gene_list,
+        save_dir=args.save_dir,
+        fixed_duration=args.fixed_duration,
     )

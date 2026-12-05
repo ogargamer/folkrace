@@ -37,6 +37,7 @@ def _find_world_path(start_dir: str) -> str:
     return os.path.join(start_dir, "track_racing.wbt")
 
 DEFAULT_WORLD_PATH = _find_world_path(CURR_DIR)
+FIGURE8_WORLD_PATH = os.path.join(os.path.dirname(DEFAULT_WORLD_PATH), "track_figure8.wbt")
 OPTIMIZER_PROJECT_DIR = os.path.dirname(os.path.dirname(DEFAULT_WORLD_PATH)) if os.path.exists(DEFAULT_WORLD_PATH) else CURR_DIR
 MY_PROJECT_DIR = OPTIMIZER_PROJECT_DIR
 WEBOTS_DIR = os.path.dirname(os.path.dirname(MY_PROJECT_DIR))
@@ -59,6 +60,8 @@ from ga_planner_config import (
     get_genome_class,
     BasePlannerGenome,
     USE_TRACK2,
+    USE_FIGURE8_TRACK,
+    FIGURE8_EVAL_DURATION_S,
 )
 
 
@@ -158,6 +161,7 @@ class HeadlessWebotsWorker:
         ])
         env["GA_WORKER_PORT"] = str(self.port)
         env["GA_WORKER_ID"] = str(self.worker_id)
+        env["GA_WORLD_PATH"] = os.path.abspath(self.world_path)
         env["WEBOTS_CONTROLLER_MODE"] = "ga_eval"
         env["PYTHONUNBUFFERED"] = "1"
 
@@ -252,6 +256,7 @@ class HeadlessWebotsWorker:
         gene_dict: Dict[str, Any],
         duration_s: float = EVALUATION_DURATION_S,
         use_track2: bool = USE_TRACK2,
+        park_opponents: bool = False,
     ) -> Tuple[float, Dict[str, Any]]:
         """Sends candidate genome to Webots supervisor and receives 20s run metrics."""
         fallback_metrics = {
@@ -282,6 +287,7 @@ class HeadlessWebotsWorker:
                     "genes": gene_dict,
                     "duration_s": duration_s,
                     "use_track2": use_track2,
+                    "park_opponents": bool(park_opponents),
                 }) + "\n"
 
                 s.sendall(req.encode("utf-8"))
@@ -343,10 +349,14 @@ class ParallelWorkerPool:
         webots_bin: str = WEBOTS_BINARY,
         world_path: str = DEFAULT_WORLD_PATH,
         controller: Optional[any] = None,
+        use_figure8: bool = False,
+        figure8_world_path: str = FIGURE8_WORLD_PATH,
     ):
         self.num_workers = num_workers
         self.controller = controller
+        self.use_figure8 = bool(use_figure8) and os.path.isfile(figure8_world_path)
         self.workers: List[HeadlessWebotsWorker] = []
+        self.fig8_workers: List[HeadlessWebotsWorker] = []
         self._shutdown_called = False
 
         # Wire pool into controller immediately so abort() can shut down workers even during init
@@ -357,18 +367,34 @@ class ParallelWorkerPool:
             self._shutdown_called = True
             return
 
+        if self.use_figure8 and num_workers >= 3:
+            # Figure-8 has 1 robot (no opponents) so it runs ~3.5x faster than track_racing (4 robots);
+            # dedicating ~20% of workers (min 2 when cores >= 6) matches throughput with zero bottleneck!
+            n_fig8 = max(2, num_workers // 5) if num_workers >= 6 else 1
+            n_main = num_workers - n_fig8
+        else:
+            n_fig8 = 0
+            n_main = num_workers
+            self.use_figure8 = False
+
         print("=" * 80, flush=True)
-        print(f"  INITIALIZING PARALLEL GA WORKER POOL ({num_workers} Webots Instances in Parallel)", flush=True)
+        if self.use_figure8:
+            print(
+                f"  INITIALIZING MULTI-WORLD GA WORKER POOL ({n_main} Track-Racing + {n_fig8} Figure-8 Workers)",
+                flush=True,
+            )
+        else:
+            print(f"  INITIALIZING PARALLEL GA WORKER POOL ({num_workers} Webots Instances in Parallel)", flush=True)
         print("=" * 80, flush=True)
 
-        def _init_worker(w_idx: int) -> Optional[HeadlessWebotsWorker]:
+        def _init_worker(w_idx: int, w_path: str) -> Optional[HeadlessWebotsWorker]:
             if self._shutdown_called or (self.controller and getattr(self.controller, "abort_requested", False)):
                 return None
             w = HeadlessWebotsWorker(
                 worker_id=w_idx,
                 base_port=base_port,
                 webots_bin=webots_bin,
-                world_path=world_path,
+                world_path=w_path,
                 controller=self.controller,
             )
             if self._shutdown_called or (self.controller and getattr(self.controller, "abort_requested", False)):
@@ -377,8 +403,9 @@ class ParallelWorkerPool:
             return w
 
         with ThreadPoolExecutor(max_workers=num_workers) as executor:
-            futures = [executor.submit(_init_worker, i) for i in range(num_workers)]
-            for f in futures:
+            main_futs = [executor.submit(_init_worker, i, world_path) for i in range(n_main)]
+            fig8_futs = [executor.submit(_init_worker, n_main + j, figure8_world_path) for j in range(n_fig8)]
+            for f in main_futs:
                 if self._shutdown_called or (self.controller and getattr(self.controller, "abort_requested", False)):
                     break
                 try:
@@ -387,6 +414,15 @@ class ParallelWorkerPool:
                         self.workers.append(w)
                 except Exception as e:
                     print(f"[WorkerPool Init Error] {e}", flush=True)
+            for f in fig8_futs:
+                if self._shutdown_called or (self.controller and getattr(self.controller, "abort_requested", False)):
+                    break
+                try:
+                    w = f.result()
+                    if w is not None:
+                        self.fig8_workers.append(w)
+                except Exception as e:
+                    print(f"[WorkerPool Fig8 Init Error] {e}", flush=True)
 
         if self._shutdown_called or (self.controller and getattr(self.controller, "abort_requested", False)):
             self.shutdown()
@@ -398,38 +434,64 @@ class ParallelWorkerPool:
         duration_s: float = EVALUATION_DURATION_S,
         controller: Optional[any] = None,
         use_track2: bool = USE_TRACK2,
+        fig8_duration_s: float = FIGURE8_EVAL_DURATION_S,
     ) -> List[Tuple[float, Dict[str, Any]]]:
-        """Evaluates an entire generation of candidate genomes in parallel."""
+        """Evaluates an entire generation of candidate genomes in parallel across all active worlds."""
         ctrl = controller or self.controller
         if ctrl and getattr(ctrl, "abort_requested", False):
             return []
         if self._shutdown_called or not self.workers:
             return []
 
-        results: List[Optional[Tuple[float, Dict[str, Any]]]] = [None] * len(population_genomes)
+        n_cands = len(population_genomes)
+        main_results: List[Optional[Tuple[float, Dict[str, Any]]]] = [None] * n_cands
+        fig8_results: List[Optional[Tuple[float, Dict[str, Any]]]] = [None] * n_cands
 
         worker_q = queue.Queue()
         for w in self.workers:
             worker_q.put(w)
 
-        def eval_task(cand_idx: int, genome: BasePlannerGenome):
+        run_fig8 = bool(self.use_figure8 and self.fig8_workers)
+        fig8_q = queue.Queue()
+        if run_fig8:
+            for w in self.fig8_workers:
+                fig8_q.put(w)
+
+        def eval_main_task(cand_idx: int, genome: BasePlannerGenome):
             if ctrl and getattr(ctrl, "abort_requested", False):
-                return cand_idx, -5000.0, {"crashed": True, "aborted": True}
+                return ("main", cand_idx, -5000.0, {"crashed": True, "aborted": True})
             if self._shutdown_called or not self.workers:
-                return cand_idx, -5000.0, {"crashed": True, "aborted": True}
+                return ("main", cand_idx, -5000.0, {"crashed": True, "aborted": True})
             worker = worker_q.get()
             try:
                 fitness, metrics = worker.evaluate(planner_name, genome.to_dict(), duration_s, use_track2=use_track2)
-                return cand_idx, fitness, metrics
+                return ("main", cand_idx, fitness, metrics)
             finally:
                 worker_q.put(worker)
 
-        with ThreadPoolExecutor(max_workers=len(self.workers)) as executor:
+        def eval_fig8_task(cand_idx: int, genome: BasePlannerGenome):
+            if ctrl and getattr(ctrl, "abort_requested", False):
+                return ("fig8", cand_idx, -5000.0, {"crashed": True, "aborted": True})
+            if self._shutdown_called or not self.fig8_workers:
+                return ("fig8", cand_idx, -5000.0, {"crashed": True, "aborted": True})
+            worker = fig8_q.get()
+            try:
+                fitness, metrics = worker.evaluate(
+                    planner_name, genome.to_dict(), max(float(fig8_duration_s), float(duration_s) + 5.0), use_track2=False, park_opponents=True
+                )
+                return ("fig8", cand_idx, fitness, metrics)
+            finally:
+                fig8_q.put(worker)
+
+        total_threads = len(self.workers) + (len(self.fig8_workers) if run_fig8 else 0)
+        with ThreadPoolExecutor(max_workers=total_threads) as executor:
             futures = []
             for idx, genome in enumerate(population_genomes):
                 if ctrl and getattr(ctrl, "abort_requested", False):
                     break
-                futures.append(executor.submit(eval_task, idx, genome))
+                futures.append(executor.submit(eval_main_task, idx, genome))
+                if run_fig8:
+                    futures.append(executor.submit(eval_fig8_task, idx, genome))
 
             for future in as_completed(futures):
                 if ctrl and getattr(ctrl, "abort_requested", False):
@@ -437,19 +499,50 @@ class ParallelWorkerPool:
                         f.cancel()
                     break
                 try:
-                    cand_idx, fitness, metrics = future.result()
-                    results[cand_idx] = (fitness, metrics)
+                    kind, cand_idx, fitness, metrics = future.result()
+                    if kind == "main":
+                        main_results[cand_idx] = (fitness, metrics)
+                    else:
+                        fig8_results[cand_idx] = (fitness, metrics)
                 except Exception:
                     pass
 
-        return [r for r in results if r is not None]
+        combined: List[Tuple[float, Dict[str, Any]]] = []
+        for idx in range(n_cands):
+            mr = main_results[idx]
+            if mr is None:
+                continue
+            fit_main, m_main = mr
+            if run_fig8 and fig8_results[idx] is not None:
+                fit_f8, m_f8 = fig8_results[idx]
+                m_t1 = m_main.get("track1_metrics") or m_main
+                m_t2 = m_main.get("track2_metrics")
+                f1 = float(m_t1.get("fitness", fit_main))
+                if m_t2 is not None:
+                    f2 = float(m_t2.get("fitness", fit_main))
+                    # Weighted average across Track 1 (35%), Track 2 (35%), and Figure-8 (30%)
+                    # plus small 0.15 min-guard against crashing on any track
+                    avg_all = 0.35 * f1 + 0.35 * f2 + 0.30 * float(fit_f8)
+                    comp_fit = round(0.85 * avg_all + 0.15 * min(f1, f2, float(fit_f8)), 2)
+                else:
+                    avg_all = 0.55 * f1 + 0.45 * float(fit_f8)
+                    comp_fit = round(0.85 * avg_all + 0.15 * min(f1, float(fit_f8)), 2)
+                m_out = dict(m_main)
+                m_out["figure8_metrics"] = m_f8
+                m_out["fitness"] = comp_fit
+                m_out["crashed"] = bool(m_main.get("crashed", False) or m_f8.get("crashed", False))
+                combined.append((comp_fit, m_out))
+            else:
+                combined.append((fit_main, m_main))
+        return combined
 
     def health_check(self) -> int:
         """Pings all workers in the pool; restarts any unresponsive workers. Returns healthy worker count."""
-        if self._shutdown_called or not self.workers:
+        all_w = list(self.workers) + list(self.fig8_workers)
+        if self._shutdown_called or not all_w:
             return 0
         healthy = 0
-        for w in self.workers:
+        for w in all_w:
             if w and w.ping():
                 healthy += 1
             elif w and not self._shutdown_called:
@@ -466,13 +559,14 @@ class ParallelWorkerPool:
         """Stops all Webots worker processes."""
         self._shutdown_called = True
         print("[ParallelWorkerPool] Shutting down all Webots instances...", flush=True)
-        for w in list(self.workers):
+        for w in list(self.workers) + list(self.fig8_workers):
             if w is not None:
                 try:
                     w.stop_process()
                 except Exception:
                     pass
         self.workers.clear()
+        self.fig8_workers.clear()
 
 
 def run_rendered_preview(

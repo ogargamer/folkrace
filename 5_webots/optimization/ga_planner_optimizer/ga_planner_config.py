@@ -28,13 +28,17 @@ POPULATION_SIZE: int = 40
 # Maximum number of generations to run
 NUM_GENERATIONS: int = 9999
 
-# Base evaluation duration per candidate in simulation seconds (starting at 25.0s)
-EVALUATION_DURATION_S: float = 25.0
+# Base evaluation duration per candidate in simulation seconds (30s gives 4-5 full laps for IMU track flow)
+EVALUATION_DURATION_S: float = 30.0
 
 # Automatic Linear Evaluation Duration Scaling (+2.5s per wall-clock hour = +5.0s per 2 hours continuously)
 AUTO_SCALE_EVAL_DURATION: bool = True
 EVAL_DURATION_HOURLY_GROWTH_S: float = 2.50  # Linear seconds added per wall-clock hour (+5s every 2h)
 EVAL_DURATION_MAX_S: float = 60.0            # Maximum simulation duration ceiling
+
+# Multi-World Figure-8 Validation in GA (averages Track 1 + Track 2 + Figure-8)
+USE_FIGURE8_TRACK: bool = True
+FIGURE8_EVAL_DURATION_S: float = 35.0
 
 # Number of evaluation runs per candidate to average (1 for deterministic, >1 if noisy)
 RUNS_PER_EVALUATION: int = 1
@@ -160,6 +164,17 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     ("brake_decel_scale",        0.60,   1.25,  float,  1.00,   "Backward braking deceleration multiplier"),
     ("narrow_corridor_v_gain",   0.00,   1.00,  float,  0.00,   "Speed moderation in genuinely narrow (<0.48m) corridors"),
     ("w_gap_center",             0.00,   3.00,  float,  0.832,  "True-aperture corridor edge-clearance centering weight"),
+    # IMU Track-Flow Multi-Lap Predictive Optimization (Zero-Cheating; Neutral Defaults = Baseline)
+    ("flow_outer_setup_bias",    0.00,   0.85,  float,  0.00,   "Outside-in corner approach corridor setup bias"),
+    ("flow_apex_bias",           0.00,   0.85,  float,  0.00,   "Turn-in inside-apex corridor clipping bias"),
+    ("flow_gap_bias",            0.00,   5.00,  float,  0.00,   "Traffic-gated Gap Scout turn-direction angular bias"),
+    ("flow_alt_bias",            0.00,  18.00,  float,  0.00,   "Dual-path challenger flow arbitration credit"),
+    ("flow_speed_blend",         0.00,   0.90,  float,  0.00,   "Predictive curvature braking ceiling blend"),
+    ("flow_v_corner_scale",      0.65,   1.35,  float,  0.90,   "Learned curvature speed profile cornering grip scale"),
+    ("flow_exit_boost",          0.00,   0.45,  float,  0.00,   "Straight-exit cornering grip & blind-turn relaxation boost"),
+    ("flow_known_grip_boost",    0.00,   0.35,  float,  0.00,   "Open-corridor known-track cornering grip multiplier"),
+    ("flow_tangent_gain",        0.00,   0.65,  float,  0.00,   "Hermite guide-spline turn-in tangent rotation gain"),
+    ("flow_lead_s",              0.00,   0.45,  float,  0.00,   "Speed-adaptive time-to-corner lookahead lead (s)"),
 ]
 
 

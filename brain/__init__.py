@@ -20,6 +20,8 @@ _EXPORTS = {
     "StuckRecoveryState": (".stuck_recovery_manager", "StuckRecoveryState"),
     "AntiWrongWayWatchdog": (".anti_wrong_way_watchdog", "AntiWrongWayWatchdog"),
     "RampDetector": (".ramp_detector", "RampDetector"),
+    "ImuTrackFlowMapper": (".track_flow_mapper", "ImuTrackFlowMapper"),
+    "TrackFlowQuery": (".track_flow_mapper", "TrackFlowQuery"),
 }
 
 __all__ = list(_EXPORTS.keys())

@@ -148,6 +148,14 @@ if hasattr(_lib, "costmap_probe_path_custom"):
     ]
     _lib.costmap_probe_path_custom.restype = ctypes.c_int
 
+if hasattr(_lib, "costmap_set_track_flow"):
+    _lib.costmap_set_track_flow.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_float,  # flow_gap_bias
+        ctypes.c_float,  # flow_signal_dir
+    ]
+    _lib.costmap_set_track_flow.restype = None
+
 # Standard sensor names order matching C++ array and only_front_tofs.proto
 SENSOR_NAMES = [
     # Front-Left (0..7)
@@ -250,6 +258,15 @@ class CppSmartHybridCostmap:
                 int(bool(fix_yaw_sign)),
                 int(bool(use_true_aperture)),
                 float(w_gap_center),
+            )
+
+    def set_track_flow(self, flow_gap_bias: float = 0.0, flow_signal_dir: float = 0.0) -> None:
+        """Pushes IMU track-flow gap-scoring bias into the native C++ gap scout."""
+        if hasattr(self, "_handle") and self._handle and hasattr(_lib, "costmap_set_track_flow"):
+            _lib.costmap_set_track_flow(
+                self._handle,
+                ctypes.c_float(float(flow_gap_bias)),
+                ctypes.c_float(float(flow_signal_dir)),
             )
 
     def update(self, readings: any, current_steer_rad: float = 0.0) -> Tuple[np.ndarray, np.ndarray, float]:

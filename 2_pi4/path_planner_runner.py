@@ -435,6 +435,8 @@ def run_path_planner():
                 brain.recovery_manager.reset()
                 brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
                 brain.pose_tracker.reset()
+                if getattr(brain, "track_flow", None) is not None:
+                    brain.track_flow.reset()
                 mode_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "STANDBY")
                 status_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "OFFLINE")
                 brain_telem = {

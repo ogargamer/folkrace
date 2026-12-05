@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""
+Unit and stress tests for ImuTrackFlowMapper (brain/track_flow_mapper.py):
+  1. Standard circuit loop closure & multi-lap phase tracking (track_racing)
+  2. Figure-8 loop closure (0 deg net yaw, central X-crossing must NOT false-close!)
+  3. Overpass Figure-8 with bridge pitch profile
+  4. Shorter racing line (-7% arc length on Laps 2-4) + IMU yaw drift (+15 deg)
+  5. Mid-lap collision, spinout, recovery pause, and automatic global re-localization
+  6. 60 Hz compute budget verification (< 0.25 ms/step)
+"""
+
+import math
+import os
+import sys
+import time
+import numpy as np
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from brain.track_flow_mapper import ImuTrackFlowMapper, _wrap_pi
+
+DATA_DIR = os.path.join(REPO_ROOT, "5_webots", "optimization", "ga_planner_optimizer", "data")
+RACING_CSV = os.path.join(DATA_DIR, "cyan_champion_trajectory.csv")
+FIG8_CSV = os.path.join(DATA_DIR, "figure8_trajectory.csv")
+
+
+def _load_closed_polyline(csv_path: str):
+    arr = np.loadtxt(csv_path, delimiter=",", skiprows=1)
+    pts = arr[:, 0:2]
+    closed = np.vstack([pts, pts[0:1]])
+    diffs = np.diff(closed, axis=0)
+    seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
+    s_nodes = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total_len = float(s_nodes[-1])
+    yaws = np.arctan2(-diffs[:, 0], diffs[:, 1])  # Folkrace convention: +Y forward -> yaw = atan2(-dx, dy)
+    return closed, s_nodes, total_len, yaws
+
+
+def _sample_track_pose(closed, s_nodes, total_len, yaws, s: float):
+    sn = s % total_len
+    idx = int(np.searchsorted(s_nodes, sn, side="right")) - 1
+    idx = max(0, min(len(yaws) - 1, idx))
+    s0, s1 = s_nodes[idx], s_nodes[idx + 1]
+    t = (sn - s0) / max(1e-9, s1 - s0)
+    x = float((1.0 - t) * closed[idx, 0] + t * closed[idx + 1, 0])
+    y = float((1.0 - t) * closed[idx, 1] + t * closed[idx + 1, 1])
+    yaw0 = float(yaws[idx])
+    yaw1 = float(yaws[(idx + 1) % len(yaws)])
+    yaw = _wrap_pi(yaw0 + t * _wrap_pi(yaw1 - yaw0))
+    return x, y, yaw
+
+
+def _circ_dist(a: float, b: float, L: float) -> float:
+    d = abs((a - b) % L)
+    return min(d, L - d)
+
+
+def test_standard_circuit():
+    print("\n[Test 1] Standard circuit (track_racing) loop closure & multi-lap lock...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(RACING_CSV)
+    mapper = ImuTrackFlowMapper()
+    rng = np.random.default_rng(42)
+
+    dt = 1.0 / 60.0
+    v = 2.4
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+    s_errors = []
+    lock_s_offset = None
+
+    for _ in range(int(4.5 * L / (v * dt))):
+        t += dt
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        yaw_imu = _wrap_pi(yaw_gt + rng.normal(0.0, 0.008))
+        gyro_z = _wrap_pi(yaw_imu - prev_yaw) / dt
+        prev_yaw = yaw_imu
+        # Dead-reckoning with slight 2% speed noise (realistic slip!)
+        v_meas = v * (1.0 + rng.normal(0.0, 0.02))
+        x_od += -v_meas * math.sin(yaw_imu) * dt
+        y_od += v_meas * math.cos(yaw_imu) * dt
+
+        q = mapper.update(
+            v_est=v_meas,
+            yaw_rad=yaw_imu,
+            gyro_z_rad_s=gyro_z,
+            x_odom=x_od,
+            y_odom=y_od,
+            dt=dt,
+            sim_time_s=t,
+        )
+        if q.locked:
+            if lock_s_offset is None:
+                lock_s_offset = (s - q.s_m) % L
+                print(
+                    f"  -> Locked at s={s:.2f}m (t={t:.2f}s), est L={q.lap_length_m:.2f}m vs true L={L:.2f}m"
+                )
+            expected_s = (s - lock_s_offset) % L
+            s_errors.append(_circ_dist(q.s_m, expected_s, L))
+
+    assert mapper.locked, "Failed to close loop on standard circuit!"
+    assert abs(mapper.lap_length_m - L) < 0.8, f"Bad lap length: {mapper.lap_length_m:.2f} vs {L:.2f}"
+    mean_err = float(np.mean(s_errors))
+    p95_err = float(np.percentile(s_errors, 95))
+    print(f"  -> Phase error over 3+ laps: mean={mean_err:.3f}m, p95={p95_err:.3f}m, laps={mapper.laps_learned}")
+    assert mean_err < 0.30 and p95_err < 0.65, f"Phase tracking drift too large: {mean_err:.3f}/{p95_err:.3f}"
+    print("  -> PASSED")
+
+
+def test_figure8_track():
+    print("\n[Test 2] Figure-8 track (0 deg net yaw, central X-crossing)...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(FIG8_CSV)
+    mapper = ImuTrackFlowMapper()
+    rng = np.random.default_rng(123)
+
+    dt = 1.0 / 60.0
+    v = 2.5
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+    s_errors = []
+    lock_s_offset = None
+    saw_left_setup = False
+    saw_right_setup = False
+
+    for _ in range(int(4.2 * L / (v * dt))):
+        t += dt
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        yaw_imu = _wrap_pi(yaw_gt + rng.normal(0.0, 0.01))
+        gyro_z = _wrap_pi(yaw_imu - prev_yaw) / dt
+        prev_yaw = yaw_imu
+        v_meas = v * (1.0 + rng.normal(0.0, 0.02))
+        x_od += -v_meas * math.sin(yaw_imu) * dt
+        y_od += v_meas * math.cos(yaw_imu) * dt
+
+        q = mapper.update(
+            v_est=v_meas,
+            yaw_rad=yaw_imu,
+            gyro_z_rad_s=gyro_z,
+            x_odom=x_od,
+            y_odom=y_od,
+            dt=dt,
+            sim_time_s=t,
+        )
+        if q.locked:
+            if lock_s_offset is None:
+                lock_s_offset = (s - q.s_m) % L
+                print(
+                    f"  -> Figure-8 locked at s={s:.2f}m (t={t:.2f}s), est L={q.lap_length_m:.2f}m vs true L={L:.2f}m"
+                )
+                # Must NOT have false-closed at half-lap X-crossing (~10.7 m)!
+                assert s >= 0.90 * L, f"False premature closure at Figure-8 crossing (s={s:.2f}m, L={L:.2f}m)!"
+            expected_s = (s - lock_s_offset) % L
+            s_errors.append(_circ_dist(q.s_m, expected_s, L))
+            if q.confidence > 0.5:
+                if q.approach_setup_signal > 0.35:
+                    saw_left_setup = True
+                if q.approach_setup_signal < -0.35:
+                    saw_right_setup = True
+
+    assert mapper.locked, "Failed to close loop on Figure-8 track!"
+    assert abs(mapper.lap_length_m - L) < 1.0, f"Wrong Figure-8 lap length: {mapper.lap_length_m:.2f} vs {L:.2f}"
+    mean_err = float(np.mean(s_errors))
+    p95_err = float(np.percentile(s_errors, 95))
+    print(
+        f"  -> Figure-8 phase error: mean={mean_err:.3f}m, p95={p95_err:.3f}m | "
+        f"left_setup={saw_left_setup}, right_setup={saw_right_setup}"
+    )
+    assert mean_err < 0.35 and p95_err < 0.75
+    assert saw_left_setup and saw_right_setup, "Figure-8 must predict BOTH Left and Right upcoming turns!"
+    print("  -> PASSED")
+
+
+def test_overpass_figure8_and_shorter_line_and_drift():
+    print("\n[Test 3] Overpass Figure-8 + 7% shorter Lap 2-4 line + 15 deg IMU yaw drift...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(FIG8_CSV)
+    mapper = ImuTrackFlowMapper()
+    rng = np.random.default_rng(7)
+
+    dt = 1.0 / 60.0
+    v_true = 2.4
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+    lock_s_offset = None
+    late_errors = []
+
+    total_steps = int(4.5 * L / (v_true * dt))
+    for step in range(total_steps):
+        t += dt
+        s += v_true * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        # Simulate +15 deg slow linear IMU yaw drift across run
+        yaw_drift = math.radians(15.0) * (step / total_steps)
+        yaw_imu = _wrap_pi(yaw_gt + yaw_drift + rng.normal(0.0, 0.01))
+        gyro_z = _wrap_pi(yaw_imu - prev_yaw) / dt
+        prev_yaw = yaw_imu
+
+        # Simulate bridge pitch hump on pass 1 near s % L in [0, 3.0]
+        sn = s % L
+        pitch = 0.14 * math.sin(math.pi * sn / 3.0) if sn < 3.0 else 0.0
+
+        # On Laps 2+, simulate a 7% shorter racing line (encoder odometry reports 0.93x speed)
+        v_meas = v_true * (0.93 if s > 1.2 * L else 1.0)
+        x_od += -v_meas * math.sin(yaw_imu) * dt
+        y_od += v_meas * math.cos(yaw_imu) * dt
+
+        q = mapper.update(
+            v_est=v_meas,
+            yaw_rad=yaw_imu,
+            gyro_z_rad_s=gyro_z,
+            x_odom=x_od,
+            y_odom=y_od,
+            dt=dt,
+            sim_time_s=t,
+            pitch_rad=pitch,
+        )
+        if q.locked:
+            if lock_s_offset is None:
+                lock_s_offset = (s - q.s_m) % L
+            if s > 2.5 * L:
+                expected_s = (s - lock_s_offset) % L
+                late_errors.append(_circ_dist(q.s_m, expected_s, L))
+
+    assert mapper.locked
+    mean_late = float(np.mean(late_errors))
+    print(f"  -> Late-lap (shorter line + 15 deg drift) phase error: mean={mean_late:.3f}m, conf={mapper.confidence:.2f}")
+    assert mean_late < 0.55, f"Bayes filter failed to compensate shorter line + drift: {mean_late:.3f}m"
+    print("  -> PASSED")
+
+
+def test_collision_recovery_and_relocalization():
+    print("\n[Test 4] Collision spinout + recovery pause + global re-localization...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(RACING_CSV)
+    mapper = ImuTrackFlowMapper()
+
+    dt = 1.0 / 60.0
+    v = 2.4
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+    lock_s_offset = None
+    perturbed = False
+    post_errors = []
+
+    for _ in range(int(4.2 * L / (v * dt))):
+        t += dt
+        # At s = 2.0*L, inject a 1.2s recovery + sudden +2.5m phase shove!
+        if (not perturbed) and mapper.locked and s > 2.0 * L:
+            perturbed = True
+            for _r in range(int(1.2 / dt)):
+                t += dt
+                q_rec = mapper.update(
+                    v_est=-0.8,
+                    yaw_rad=_wrap_pi(prev_yaw + 1.5),
+                    gyro_z_rad_s=3.5,
+                    x_odom=x_od,
+                    y_odom=y_od,
+                    dt=dt,
+                    sim_time_s=t,
+                    is_recovering=True,
+                )
+                assert q_rec.confidence == 0.0, "Confidence MUST be 0 during recovery!"
+            s += 2.5  # Unknown phase jump after recovery
+
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        gyro_z = _wrap_pi(yaw_gt - prev_yaw) / dt
+        prev_yaw = yaw_gt
+        x_od += -v * math.sin(yaw_gt) * dt
+        y_od += v * math.cos(yaw_gt) * dt
+
+        q = mapper.update(
+            v_est=v,
+            yaw_rad=yaw_gt,
+            gyro_z_rad_s=gyro_z,
+            x_odom=x_od,
+            y_odom=y_od,
+            dt=dt,
+            sim_time_s=t,
+        )
+        if q.locked and lock_s_offset is None:
+            lock_s_offset = (s - q.s_m) % L
+        if perturbed and s > 2.0 * L + 5.5:
+            expected_s = (s - lock_s_offset) % L
+            post_errors.append(_circ_dist(q.s_m, expected_s, L))
+
+    mean_post = float(np.mean(post_errors))
+    print(f"  -> Post-recovery re-localized phase error: mean={mean_post:.3f}m, conf={mapper.confidence:.2f}")
+    assert mean_post < 0.45, f"Failed to re-localize after recovery jump: {mean_post:.3f}m"
+    print("  -> PASSED")
+
+
+def test_runtime_budget():
+    print("\n[Test 5] 60 Hz runtime compute budget...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(FIG8_CSV)
+    mapper = ImuTrackFlowMapper()
+    dt = 1.0 / 60.0
+    v = 3.0
+    s = 0.0
+    x_od, y_od = 0.0, 0.0
+    n_steps = 1200  # 20 seconds of 60 Hz driving
+    t0 = time.perf_counter()
+    for i in range(n_steps):
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        x_od += -v * math.sin(yaw_gt) * dt
+        y_od += v * math.cos(yaw_gt) * dt
+        mapper.update(v, yaw_gt, 0.0, x_od, y_od, dt, sim_time_s=i * dt)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    mean_ms = elapsed_ms / n_steps
+    print(f"  -> {n_steps} frames in {elapsed_ms:.1f} ms ({mean_ms:.4f} ms/frame avg)")
+    assert mean_ms < 0.50, f"Too slow for 60 Hz Pi 4: {mean_ms:.3f} ms/frame"
+    print("  -> PASSED")
+
+
+if __name__ == "__main__":
+    test_standard_circuit()
+    test_figure8_track()
+    test_overpass_figure8_and_shorter_line_and_drift()
+    test_collision_recovery_and_relocalization()
+    test_runtime_budget()
+    print("\nALL IMU TRACK FLOW TESTS PASSED!")

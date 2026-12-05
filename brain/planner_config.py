@@ -212,6 +212,18 @@ MPC_BLIND_TURN_KAPPA: float = 0.0                             # Blind 90-deg cor
 MPC_BRAKE_DECEL_SCALE: float = 1.0                            # Backward braking deceleration multiplier
 MPC_NARROW_CORRIDOR_V_GAIN: float = 0.0                       # Speed moderation in narrow (<0.48m) corridors
 
+# 5.6 IMU Track-Flow Multi-Lap Predictive Optimization Parameters (Neutral Defaults = Baseline)
+FLOW_OUTER_SETUP_BIAS: float = 0.0                            # Outside-in corner approach corridor bias [0, 0.85]
+FLOW_APEX_BIAS: float = 0.0                                   # Turn-in inside-apex corridor bias [0, 0.85]
+FLOW_GAP_BIAS: float = 0.0                                    # Gap scout angular turn-direction bias [0, 6.0]
+FLOW_ALT_BIAS: float = 0.0                                    # Dual-path challenger flow arbitration credit [0, 20.0]
+FLOW_SPEED_BLEND: float = 0.0                                 # Predictive curvature braking blend [0, 1.0]
+FLOW_V_CORNER_SCALE: float = 0.90                             # Learned curvature cornering grip multiplier [0.65, 1.35]
+FLOW_EXIT_BOOST: float = 0.0                                  # Early straight-exit throttle/grip boost [0, 0.45]
+FLOW_KNOWN_GRIP_BOOST: float = 0.0                            # Open-corridor known-track cornering grip boost [0, 0.35]
+FLOW_TANGENT_GAIN: float = 0.0                                # Hermite guide-spline turn-in tangent rotation [0, 0.65]
+FLOW_LEAD_S: float = 0.0                                      # Speed-adaptive lookahead lead time [0, 0.35 s]
+
 
 # ==============================================================================
 # 6. NON-BLOCKING STUCK & REVERSE RECOVERY MANAGER
@@ -372,6 +384,16 @@ def _apply_best_genome_overrides() -> None:
         "blind_turn_kappa": ("MPC_BLIND_TURN_KAPPA", float),
         "brake_decel_scale": ("MPC_BRAKE_DECEL_SCALE", float),
         "narrow_corridor_v_gain": ("MPC_NARROW_CORRIDOR_V_GAIN", float),
+        "flow_outer_setup_bias": ("FLOW_OUTER_SETUP_BIAS", float),
+        "flow_apex_bias": ("FLOW_APEX_BIAS", float),
+        "flow_gap_bias": ("FLOW_GAP_BIAS", float),
+        "flow_alt_bias": ("FLOW_ALT_BIAS", float),
+        "flow_speed_blend": ("FLOW_SPEED_BLEND", float),
+        "flow_v_corner_scale": ("FLOW_V_CORNER_SCALE", float),
+        "flow_exit_boost": ("FLOW_EXIT_BOOST", float),
+        "flow_known_grip_boost": ("FLOW_KNOWN_GRIP_BOOST", float),
+        "flow_tangent_gain": ("FLOW_TANGENT_GAIN", float),
+        "flow_lead_s": ("FLOW_LEAD_S", float),
         "recovery_steer_angle_rad": ("RECOVERY_STEER_ANGLE_RAD", float),
         "recovery_clearance_exit_m": ("RECOVERY_CLEARANCE_EXIT_M", float),
         "recovery_arc_lookahead_m": ("RECOVERY_ARC_LOOKAHEAD_M", float),

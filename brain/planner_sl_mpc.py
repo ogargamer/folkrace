@@ -161,6 +161,30 @@ if CPP_AVAILABLE and _lib is not None:
         ]
         _lib.sl_mpc_set_advanced_params.restype = None
 
+    if hasattr(_lib, "sl_mpc_set_track_flow"):
+        _lib.sl_mpc_set_track_flow.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+        ]
+        _lib.sl_mpc_set_track_flow.restype = None
+
+    if hasattr(_lib, "sl_mpc_set_track_flow_params"):
+        _lib.sl_mpc_set_track_flow_params.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+        ]
+        _lib.sl_mpc_set_track_flow_params.restype = None
+
     if hasattr(_lib, "sl_mpc_get_shield_active"):
         _lib.sl_mpc_get_shield_active.argtypes = [ctypes.c_void_p]
         _lib.sl_mpc_get_shield_active.restype = ctypes.c_int
@@ -275,6 +299,13 @@ class CppCurvilinearSLMPC:
         fix_yaw_sign: int = 1,
         mpc_v_nom_min: float = 1.20,
         mpc_max_iter: int = MPC_MAX_ITER,
+        flow_outer_setup_bias: float = 0.0,
+        flow_apex_bias: float = 0.0,
+        flow_speed_blend: float = 0.0,
+        flow_exit_boost: float = 0.0,
+        flow_tangent_gain: float = 0.0,
+        flow_known_grip_boost: float = 0.0,
+        flow_alt_bias: float = 0.0,
         **kwargs,
     ):
         self._costmap = costmap_engine
@@ -305,6 +336,15 @@ class CppCurvilinearSLMPC:
         self.fix_yaw_sign = int(bool(fix_yaw_sign))
         self.mpc_v_nom_min = max(0.80, min(3.50, float(mpc_v_nom_min)))
         self.mpc_max_iter = max(6, min(35, int(mpc_max_iter)))
+        self.flow_outer_setup_bias = max(0.0, min(1.0, float(flow_outer_setup_bias)))
+        self.flow_apex_bias = max(0.0, min(1.0, float(flow_apex_bias)))
+        self.flow_speed_blend = max(0.0, min(1.0, float(flow_speed_blend)))
+        self.flow_exit_boost = max(0.0, min(0.60, float(flow_exit_boost)))
+        self.flow_tangent_gain = max(0.0, min(0.80, float(flow_tangent_gain)))
+        self.flow_known_grip_boost = max(0.0, min(0.50, float(flow_known_grip_boost)))
+        self.flow_alt_bias = max(0.0, min(30.0, float(flow_alt_bias)))
+        self._flow_conf = 0.0
+        self._flow_signal_dir = 0.0
         self.dt_actuator = DT_PLANNER
         self.nx = 7
         self.nu = 2
@@ -416,6 +456,15 @@ class CppCurvilinearSLMPC:
                     _lib.sl_mpc_set_advanced_params(
                         h, ctypes.c_int(self.fix_yaw_sign), ctypes.c_double(self.mpc_v_nom_min)
                     )
+        self.set_track_flow_params(
+            outer_setup_bias=self.flow_outer_setup_bias,
+            apex_bias=self.flow_apex_bias,
+            speed_blend=self.flow_speed_blend,
+            exit_boost=self.flow_exit_boost,
+            tangent_gain=self.flow_tangent_gain,
+            known_grip_boost=self.flow_known_grip_boost,
+            alt_bias=self.flow_alt_bias,
+        )
 
     def reset_active_target(self) -> None:
         """Resets the currently tracked active corridor/target line and OSQP solver warm-start."""
@@ -481,6 +530,63 @@ class CppCurvilinearSLMPC:
                         ctypes.c_int(self.use_corridor_flow),
                     )
 
+    def set_track_flow_params(
+        self,
+        outer_setup_bias: float = 0.0,
+        apex_bias: float = 0.0,
+        speed_blend: float = 0.0,
+        exit_boost: float = 0.0,
+        tangent_gain: float = 0.0,
+        known_grip_boost: float = 0.0,
+        alt_bias: float = 0.0,
+    ) -> None:
+        """Configures IMU track-flow predictive racing weights on both primary and challenger solvers."""
+        self.flow_outer_setup_bias = max(0.0, min(1.0, float(outer_setup_bias)))
+        self.flow_apex_bias = max(0.0, min(1.0, float(apex_bias)))
+        self.flow_speed_blend = max(0.0, min(1.0, float(speed_blend)))
+        self.flow_exit_boost = max(0.0, min(0.60, float(exit_boost)))
+        self.flow_tangent_gain = max(0.0, min(0.80, float(tangent_gain)))
+        self.flow_known_grip_boost = max(0.0, min(0.50, float(known_grip_boost)))
+        self.flow_alt_bias = max(0.0, min(30.0, float(alt_bias)))
+        if _lib is not None and hasattr(_lib, "sl_mpc_set_track_flow_params"):
+            for h in (getattr(self, "_handle", None), getattr(self, "_handle_alt", None)):
+                if h:
+                    _lib.sl_mpc_set_track_flow_params(
+                        h,
+                        ctypes.c_double(self.flow_outer_setup_bias),
+                        ctypes.c_double(self.flow_apex_bias),
+                        ctypes.c_double(self.flow_speed_blend),
+                        ctypes.c_double(self.flow_exit_boost),
+                        ctypes.c_double(self.flow_tangent_gain),
+                        ctypes.c_double(self.flow_known_grip_boost),
+                    )
+
+    def set_track_flow_state(
+        self,
+        confidence: float = 0.0,
+        kappa_near: float = 0.0,
+        kappa_mid: float = 0.0,
+        approach_setup: float = 0.0,
+        exit_straightness: float = 0.0,
+        v_limit_mps: float = 10.0,
+        flow_signal_dir: float = 0.0,
+    ) -> None:
+        """Updates instantaneous IMU track-flow lookahead cues on both C++ solvers."""
+        self._flow_conf = max(0.0, min(1.0, float(confidence)))
+        self._flow_signal_dir = max(-1.0, min(1.0, float(flow_signal_dir)))
+        if _lib is not None and hasattr(_lib, "sl_mpc_set_track_flow"):
+            for h in (getattr(self, "_handle", None), getattr(self, "_handle_alt", None)):
+                if h:
+                    _lib.sl_mpc_set_track_flow(
+                        h,
+                        ctypes.c_double(self._flow_conf),
+                        ctypes.c_double(float(kappa_near)),
+                        ctypes.c_double(float(kappa_mid)),
+                        ctypes.c_double(float(approach_setup)),
+                        ctypes.c_double(float(exit_straightness)),
+                        ctypes.c_double(float(v_limit_mps)),
+                    )
+
     @property
     def alt_lookahead_depth_weight(self) -> float:
         return self.w_gap_clear
@@ -509,7 +615,10 @@ class CppCurvilinearSLMPC:
 
         if hasattr(self._costmap, "_handle") and self._costmap._handle:
             try:
-                import cpp_smart_hybrid_costmap
+                try:
+                    from . import cpp_smart_hybrid_costmap
+                except ImportError:
+                    import cpp_smart_hybrid_costmap
                 lib_cm = cpp_smart_hybrid_costmap._lib
                 probe_addr = ctypes.cast(lib_cm.costmap_probe_path, ctypes.c_void_p).value
                 return ctypes.c_void_p(self._costmap._handle), ctypes.c_void_p(probe_addr)
@@ -798,6 +907,13 @@ class CppCurvilinearSLMPC:
 
                 # Base depth credit proportional to lookahead advantage
                 depth_credit = self.w_gap_clear * depth_diff
+
+                # Method 2B: Soft dual-path track-flow tie-breaker (favors passing side aligned with upcoming turn)
+                if self.flow_alt_bias > 1e-4 and self._flow_conf > 0.15 and abs(self._flow_signal_dir) > 0.05:
+                    # theta < 0 is LEFT -> -sin(theta) > 0 for LEFT; +flow_signal_dir favors LEFT
+                    align_prim = -math.sin(theta_prim)
+                    align_alt = -math.sin(theta_alt)
+                    depth_credit += self.flow_alt_bias * self._flow_conf * self._flow_signal_dir * (align_alt - align_prim)
 
                 # Challenger must beat Incumbent by hysteresis cost margin minus lookahead depth credit
                 if (cost_alt - depth_credit + self.alt_switch_hysteresis) < cost_prim:

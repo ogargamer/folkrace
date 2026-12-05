@@ -99,6 +99,8 @@ public:
   int fix_yaw_sign = 1;
   int use_true_aperture = 1;
   float w_gap_center = 0.832f;
+  float flow_gap_bias = 0.0f;
+  float flow_signal_dir = 0.0f;
 
   // Flat preallocated buffers (zero runtime heap allocations)
   std::vector<float> log_odds;
@@ -883,9 +885,13 @@ public:
       float center_bonus = (w_gap_center > 0.0f)
                                ? (w_gap_center * (cand_edge_margin[i] / 0.50f))
                                : 0.0f;
+      // IMU Track Flow angular bias (+flow_signal_dir favors Left: rel_angle < 0 -> -sin > 0)
+      float flow_bonus = (flow_gap_bias > 0.0f && flow_signal_dir != 0.0f)
+                             ? (flow_gap_bias * flow_signal_dir * (-std::sin(c.rel_angle)))
+                             : 0.0f;
       float sc = w_gap_distance * dist_factor + w_gap_width * width_norm +
-                 neighbor_bonus + side_bonus + clear_bonus + center_bonus -
-                 center_penalty - w_steer * steer_diff -
+                 neighbor_bonus + side_bonus + clear_bonus + center_bonus +
+                 flow_bonus - center_penalty - w_steer * steer_diff -
                  w_straight * straight_diff;
 
       scored[n_scored++] = {sc, i};
@@ -956,11 +962,16 @@ public:
                 (w_gap_center > 0.0f)
                     ? (w_gap_center * (cand_edge_margin[c_idx] / 0.50f))
                     : 0.0f;
+            float flow_bonus_alt =
+                (flow_gap_bias > 0.0f && flow_signal_dir != 0.0f)
+                    ? (0.50f * flow_gap_bias * flow_signal_dir * (-std::sin(c.rel_angle)))
+                    : 0.0f;
             float score_alt = w_gap_distance * dist_factor +
                               (w_gap_width * alt_aperture_bias) * width_norm +
                               side_bonus_alt + clear_bonus_alt +
-                              center_bonus_alt - center_penalty -
-                              w_steer * steer_diff - w_straight * straight_diff;
+                              center_bonus_alt + flow_bonus_alt -
+                              center_penalty - w_steer * steer_diff -
+                              w_straight * straight_diff;
 
             if (score_alt > best_alt_score) {
               best_alt_score = score_alt;
@@ -1140,5 +1151,14 @@ COSTMAP_API void costmap_set_advanced_params(void *handle,
   cm->fix_yaw_sign = (fix_yaw_sign != 0) ? 1 : 0;
   cm->use_true_aperture = (use_true_aperture != 0) ? 1 : 0;
   cm->w_gap_center = std::max(0.0f, std::min(20.0f, w_gap_center));
+}
+
+COSTMAP_API void costmap_set_track_flow(void *handle, float flow_gap_bias,
+                                        float flow_signal_dir) {
+  if (!handle)
+    return;
+  auto *cm = static_cast<SmartHybridCostmapFront *>(handle);
+  cm->flow_gap_bias = std::max(0.0f, std::min(15.0f, flow_gap_bias));
+  cm->flow_signal_dir = std::max(-1.0f, std::min(1.0f, flow_signal_dir));
 }
 }

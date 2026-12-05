@@ -95,6 +95,21 @@ public:
   bool fix_yaw_sign;
   double v_nom_min;
 
+  // IMU Track-Flow Predictive Lookahead State & Tuning Parameters (0.0 = exact baseline)
+  double flow_confidence;
+  double flow_kappa_near;
+  double flow_kappa_mid;
+  double flow_approach_setup;
+  double flow_exit_straightness;
+  double flow_v_limit_mps;
+
+  double flow_outer_setup_bias;
+  double flow_apex_bias;
+  double flow_speed_blend;
+  double flow_exit_boost;
+  double flow_tangent_gain;
+  double flow_known_grip_boost;
+
   int nx;
   int nu;
   int max_iterations;
@@ -189,6 +204,11 @@ public:
         brake_decel_scale(1.0), narrow_corridor_v_gain(0.0),
         use_corridor_flow(false), pitch_rad(0.0), has_opposite_gap(false),
         fix_yaw_sign(true), v_nom_min(1.20),
+        flow_confidence(0.0), flow_kappa_near(0.0), flow_kappa_mid(0.0),
+        flow_approach_setup(0.0), flow_exit_straightness(0.0),
+        flow_v_limit_mps(10.0), flow_outer_setup_bias(0.0),
+        flow_apex_bias(0.0), flow_speed_blend(0.0), flow_exit_boost(0.0),
+        flow_tangent_gain(0.0), flow_known_grip_boost(0.0),
         nx(7),
         nu(2), max_iterations(35), best_line_count(0), guide_line_count(0),
         corridor_count(0), shield_active(false), shield_chosen_id(-1),
@@ -901,6 +921,26 @@ public:
     double T1_x = xg - x0;
     double T1_y = std::max(0.35, yg - y0);
 
+    // Method 4: Predictive Guide-Spline Turn-In Shaping from IMU Track Flow
+    // When confident and approaching an imminent turn, rotate T1 gently into the known
+    // corner direction (+rot_ang = CCW / Left toward -X) so spline anticipates blind turns.
+    // Attenuated when has_opposite_gap (passing an obstacle/opponent splitting the corridor).
+    if (flow_confidence > 0.15 && flow_tangent_gain > 1e-4 &&
+        std::abs(flow_kappa_near) > 0.20) {
+      double opp_scale = has_opposite_gap ? 0.25 : 1.0;
+      double rot_ang = std::max(
+          -0.55,
+          std::min(0.55, flow_tangent_gain * opp_scale * flow_confidence * flow_kappa_near * 0.45));
+      double cr = std::cos(rot_ang);
+      double sr = std::sin(rot_ang);
+      double rx = T1_x * cr - T1_y * sr;
+      double ry = T1_x * sr + T1_y * cr;
+      if (ry > 0.20) {
+        T1_x = rx;
+        T1_y = ry;
+      }
+    }
+
     // Frame-invariant turn angle (> 0 = LEFT turn, < 0 = RIGHT turn)
     double turn_angle_left =
         std::atan2(T0_x * T1_y - T0_y * T1_x, T0_x * T1_x + T0_y * T1_y);
@@ -935,7 +975,9 @@ public:
       double corner_conf =
           wall_conf * ang_conf * (has_opposite_gap ? 0.15 : 1.0);
       if (corner_conf > 1e-4) {
-        kappa_turn = std::max(kappa_turn, blind_turn_kappa * corner_conf);
+        // Method 3B: If IMU Track Flow confirms a straight exit ahead, relax conservative blind-turn floor
+        double exit_relax = 1.0 - std::min(0.85, flow_exit_boost * 1.5 * flow_exit_straightness * flow_confidence);
+        kappa_turn = std::max(kappa_turn, blind_turn_kappa * corner_conf * exit_relax);
       }
     }
 
@@ -963,6 +1005,7 @@ public:
     double rel_gap_err = fix_yaw_sign ? (angle_to_gap + psi0) : (angle_to_gap - psi0);
     double yaw_clearance_margin = LF_CONST * std::abs(std::sin(rel_gap_err));
 
+    double min_near_corridor_w = 1.30;
     for (int k = 0; k <= N; ++k) {
       double sk = std::min(L_guide, k * v_nom * dt_val);
       double uk = sk / std::max(L_guide, 0.01);
@@ -995,6 +1038,9 @@ public:
 
       raw_corridor_width[k] = std::max(0.0, d_max_k - d_min_k);
       corridor_any_free[k] = any_f;
+      if (k >= 2 && k <= 12 && raw_corridor_width[k] < min_near_corridor_w) {
+        min_near_corridor_w = raw_corridor_width[k];
+      }
 
       // Optional one-sided 1.0m track-width clamp (with oblique angle compensation)
       if (track_width_cap_m > 0.0) {
@@ -1033,6 +1079,19 @@ public:
       }
     }
 
+    // Traffic-aware open-corridor speed gate: full IMU speed/exit boosts on open track
+    // (>= 0.64 m free corridor), smoothly fades to 0 when pinched by an opponent (< 0.44 m)!
+    double speed_open_gate =
+        std::max(0.0, std::min(1.0, (min_near_corridor_w - 0.44) / 0.20));
+    double eff_exit_mult =
+        1.0 + flow_exit_boost * flow_exit_straightness * flow_confidence * speed_open_gate;
+    double eff_known_mult =
+        (flow_confidence > 0.45 && !has_opposite_gap)
+            ? (1.0 + flow_known_grip_boost * flow_confidence * speed_open_gate)
+            : 1.0;
+    double lat_limit_eff = mu_friction * GRAVITY_G_CONST * v_corner_factor *
+                           std::min(1.55, eff_exit_mult * eff_known_mult);
+
     // Compute local speed ceiling at each stage k:
     double v_ref_k[N + 1];
     bool blocked_ahead = false;
@@ -1062,7 +1121,7 @@ public:
       double kappa_k =
           std::max(kappa_turn, eval_hermite_curvature(uk, x0, y0, T0_x, T0_y,
                                                       xg, yg, T1_x, T1_y));
-      double v_corner_k = std::sqrt(lat_limit / std::max(kappa_k, 0.08));
+      double v_corner_k = std::sqrt(lat_limit_eff / std::max(kappa_k, 0.08));
 
       // Smooth speed moderation in genuinely narrow overtaking corridors (< 0.48m)
       if (use_corridor_flow && narrow_corridor_v_gain > 0.0 &&
@@ -1088,6 +1147,18 @@ public:
       v_ref_k[k] = std::min(v_ref_k[k], v_brake_limit);
       v_ref_k[k] = std::max(
           v_ref_k[k], v_cruise_min); // Never go below minimum cruise speed
+    }
+
+    // Method 3A: Predictive Curvature Braking Ceiling from IMU Track Flow
+    if (flow_confidence > 0.15 && flow_speed_blend > 1e-4 && flow_v_limit_mps < v_cruise_max) {
+      double w_spd = std::max(0.0, std::min(1.0, flow_speed_blend * flow_confidence));
+      double v_flow_cap = std::max(v_cruise_min, flow_v_limit_mps);
+      for (int k = 0; k <= N; ++k) {
+        if (v_flow_cap < v_ref_k[k]) {
+          v_ref_k[k] = (1.0 - w_spd) * v_ref_k[k] + w_spd * v_flow_cap;
+          v_ref_k[k] = std::max(v_cruise_min, v_ref_k[k]);
+        }
+      }
     }
     double v_ref = v_ref_k[0];
 
@@ -1149,6 +1220,11 @@ public:
         2,  6,  10, 14, 18, 22, 26, 30, 34, 38,  42,  46,  50,  54,  58, 62,
         66, 70, 74, 78, 82, 86, 90, 94, 98, 102, 106, 110, 114, 118, 122};
 
+    bool has_flow_lat =
+        (flow_confidence > 0.15) &&
+        ((flow_outer_setup_bias > 1e-4 && std::abs(flow_approach_setup) > 0.05) ||
+         (flow_apex_bias > 1e-4 && std::abs(flow_kappa_near) > 0.25));
+
     double center_const_offset = 0.0;
     for (int k = 0; k <= N; ++k) {
       int ix = k * nx;
@@ -1156,7 +1232,7 @@ public:
       double w_v_k = (vk_target < 2.2) ? (r_acc * 3.0) : r_acc;
       q_vec[ix + 3] += -w_v_k * vk_target;
       P_data[VX_P_INDICES[k]] = w_v_k;
-      if (k >= 1 && (center_bias > 0.0 ||
+      if (k >= 1 && (center_bias > 0.0 || has_flow_lat ||
                      (corner_outer_bias > 0.0 && turn_sev > 1e-4 && k <= 12))) {
         double d_center_k = 0.5 * (d_min_bounds[k] + d_max_bounds[k]);
         double d_target_k = center_bias * d_center_k;
@@ -1169,6 +1245,34 @@ public:
           d_out_k =
               std::max(d_min_bounds[k], std::min(d_max_bounds[k], d_out_k));
           d_target_k = (1.0 - w_outer) * d_target_k + w_outer * d_out_k;
+        }
+        // Method 1A & 1B: Traffic-Aware IMU Track Flow Outside-In-Outside Corridor Shaping
+        // Smoothly fades to 0 when free corridor is pinched (<0.44m, e.g., passing an opponent/pillar)
+        // so reactive obstacle avoidance always has 100% priority in traffic!
+        if (has_flow_lat) {
+          double open_gate = std::max(0.0, std::min(1.0, (raw_corridor_width[k] - 0.44) / 0.22));
+          double safe_lo = d_min_bounds[k] + 0.07;
+          double safe_hi = d_max_bounds[k] - 0.07;
+          if (open_gate > 0.01 && safe_hi > safe_lo + 0.04) {
+            // 1A. Corner Approach Outside Setup:
+            // flow_approach_setup > 0 => upcoming LEFT turn => shift RIGHT (safe_lo)
+            // flow_approach_setup < 0 => upcoming RIGHT turn => shift LEFT (safe_hi)
+            if (flow_outer_setup_bias > 1e-4 && std::abs(flow_approach_setup) > 0.05 && k <= 18) {
+              double w_setup = std::min(
+                  0.85, open_gate * flow_outer_setup_bias * flow_confidence * std::abs(flow_approach_setup));
+              double d_outside = (flow_approach_setup > 0.0) ? safe_lo : safe_hi;
+              d_target_k = (1.0 - w_setup) * d_target_k + w_setup * d_outside;
+            }
+            // 1B. Turn-In & Apex Clipping:
+            // flow_kappa_near > 0 => imminent LEFT turn => clip INSIDE LEFT (safe_hi)
+            // flow_kappa_near < 0 => imminent RIGHT turn => clip INSIDE RIGHT (safe_lo)
+            if (flow_apex_bias > 1e-4 && std::abs(flow_kappa_near) > 0.25 && k >= 3) {
+              double k_mag = std::min(1.0, (std::abs(flow_kappa_near) - 0.25) / 0.95);
+              double w_apex = std::min(0.85, open_gate * flow_apex_bias * flow_confidence * k_mag);
+              double d_inside = (flow_kappa_near > 0.0) ? safe_hi : safe_lo;
+              d_target_k = (1.0 - w_apex) * d_target_k + w_apex * d_inside;
+            }
+          }
         }
         double p_d_k = P_data[4 * k + 0];
         q_vec[ix + 1] += -p_d_k * d_target_k;
@@ -1671,6 +1775,43 @@ SL_MPC_API void sl_mpc_set_advanced_params(void *handle, int fix_yaw_sign,
   auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
   planner->fix_yaw_sign = (fix_yaw_sign != 0);
   planner->v_nom_min = std::max(0.80, std::min(3.50, v_nom_min));
+}
+
+SL_MPC_API void sl_mpc_set_track_flow(void *handle, double confidence,
+                                      double kappa_near, double kappa_mid,
+                                      double approach_setup,
+                                      double exit_straightness,
+                                      double v_limit_mps) {
+  if (!handle)
+    return;
+  auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
+  planner->flow_confidence = std::max(0.0, std::min(1.0, confidence));
+  planner->flow_kappa_near = std::max(-4.0, std::min(4.0, kappa_near));
+  planner->flow_kappa_mid = std::max(-4.0, std::min(4.0, kappa_mid));
+  planner->flow_approach_setup = std::max(-1.0, std::min(1.0, approach_setup));
+  planner->flow_exit_straightness =
+      std::max(0.0, std::min(1.0, exit_straightness));
+  planner->flow_v_limit_mps = std::max(0.5, std::min(10.0, v_limit_mps));
+}
+
+SL_MPC_API void sl_mpc_set_track_flow_params(void *handle,
+                                             double outer_setup_bias,
+                                             double apex_bias,
+                                             double speed_blend,
+                                             double exit_boost,
+                                             double tangent_gain,
+                                             double known_grip_boost) {
+  if (!handle)
+    return;
+  auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
+  planner->flow_outer_setup_bias =
+      std::max(0.0, std::min(1.0, outer_setup_bias));
+  planner->flow_apex_bias = std::max(0.0, std::min(1.0, apex_bias));
+  planner->flow_speed_blend = std::max(0.0, std::min(1.0, speed_blend));
+  planner->flow_exit_boost = std::max(0.0, std::min(0.60, exit_boost));
+  planner->flow_tangent_gain = std::max(0.0, std::min(0.80, tangent_gain));
+  planner->flow_known_grip_boost =
+      std::max(0.0, std::min(0.50, known_grip_boost));
 }
 
 SL_MPC_API int sl_mpc_get_shield_active(void *handle) {

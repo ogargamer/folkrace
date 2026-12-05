@@ -1266,9 +1266,17 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
     )
 
     worker_port = int(os.environ.get("GA_WORKER_PORT", BASE_WORKER_PORT))
-    print(f"[GA Worker] Initializing on TCP port {worker_port}...", flush=True)
+    world_path_env = os.environ.get("GA_WORLD_PATH", "").strip()
+    is_figure8 = ("figure8" in os.path.basename(world_path_env).lower())
+    print(f"[GA Worker] Initializing on TCP port {worker_port} (world={os.path.basename(world_path_env) or 'track_racing.wbt'})...", flush=True)
 
-    traj_csv = find_trajectory_csv()
+    if is_figure8:
+        traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv")
+        world_for_walls = world_path_env if os.path.isfile(world_path_env) else os.path.join(MY_PROJECT_DIR, "worlds", "track_figure8.wbt")
+    else:
+        traj_csv = find_trajectory_csv()
+        world_for_walls = world_path_env if os.path.isfile(world_path_env) else None
+
     obs_engine = ReverseObstacleEngine(traj_csv, speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS)
     obs_manager = MovingObstacleManager(
         robot=robot,
@@ -1277,10 +1285,15 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         elevation_z=MOVING_OBSTACLE_Z_ELEVATION,
         speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS,
     )
-    track_left_wall, track_right_wall = load_track_walls()
+    track_left_wall, track_right_wall = load_track_walls(world_for_walls)
 
-    start_pos = list(ROBOT_START_POS)
-    start_rot = list(ROBOT_START_ROT)
+    # Auto-read world spawn pose from robot node when on alternate tracks (e.g. Figure-8)
+    if is_figure8 and vehicle._trans_field is not None and vehicle._rot_field is not None:
+        start_pos = [float(v) for v in vehicle._trans_field.getSFVec3f()]
+        start_rot = [float(v) for v in vehicle._rot_field.getSFRotation()]
+    else:
+        start_pos = list(ROBOT_START_POS)
+        start_rot = list(ROBOT_START_ROT)
 
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1290,13 +1303,27 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
 
     print(f"[GA Worker {worker_port}] Ready for evaluation requests.", flush=True)
 
-    def _run_single_trial(gene_dict: Dict[str, Any], duration_s: float, obstacle_speed_mps: float) -> Dict[str, Any]:
+    def _run_single_trial(
+        gene_dict: Dict[str, Any],
+        duration_s: float,
+        obstacle_speed_mps: float,
+        park_opponents: bool = False,
+    ) -> Dict[str, Any]:
         # Reset vehicle and obstacles with specific speed
         obs_engine.speed_mps = float(obstacle_speed_mps)
         obs_manager.speed_mps = float(obstacle_speed_mps)
 
         vehicle.reset(start_pos=start_pos, start_rot=start_rot)
         obs_manager.reset()
+        if park_opponents and obs_manager.is_physical_robots:
+            obs_manager.set_paused(True)
+            for idx_o, opp in enumerate(obs_manager.opponent_robots):
+                try:
+                    opp["trans"].setSFVec3f([-20.0 - idx_o * 1.0, -20.0, 0.0275])
+                    opp["node"].setVelocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                    opp["node"].resetPhysics()
+                except Exception:
+                    pass
         if hasattr(robot, "simulationResetPhysics"):
             robot.simulationResetPhysics()
         vehicle.configure(gene_dict)
@@ -1324,6 +1351,12 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         stall_duration_s = 0.0
         opponent_contacts = 0
         true_speeds = []
+        lap_times_s: List[float] = []
+        last_lap_num = 0
+        last_lap_time_s = 0.50  # account for 0.50s physics warmup
+        flow_confs: List[float] = []
+        shield_steps = 0
+        recovery_steps = 0
 
         total_steps = int(math.ceil(duration_s / DT))
 
@@ -1334,14 +1367,27 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 break
 
             sim_time += DT
-            obs_positions = obs_manager.update(sim_time)
-            telemetry, _ = vehicle.step(dt=DT, full_telemetry=False)
+            obs_positions = [] if park_opponents else obs_manager.update(sim_time)
+            telemetry, planner_ran = vehicle.step(dt=DT, full_telemetry=False)
+
+            if planner_ran:
+                if telemetry.get("track_flow_locked"):
+                    flow_confs.append(float(telemetry.get("track_flow_conf", 0.0)))
+                mode_s = str(telemetry.get("mode", ""))
+                if "SHIELD" in mode_s:
+                    shield_steps += 1
+                if any(k in mode_s for k in ("PIVOT", "ESCAPE", "DECEL_CENTER")):
+                    recovery_steps += 1
 
             gx, gy, _ = vehicle.get_ground_truth_pose()
             v_cur = telemetry.get("v_fused", 0.0)
             true_speeds.append(v_cur)
 
             track_tracker.update([gx, gy])
+            if track_tracker.current_lap > last_lap_num:
+                lap_times_s.append(round(sim_time - last_lap_time_s, 3))
+                last_lap_time_s = sim_time
+                last_lap_num = track_tracker.current_lap
 
             # 1. Check Wall Collisions
             if len(track_left_wall) > 0 and len(track_right_wall) > 0:
@@ -1401,48 +1447,79 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 crashed = True
                 crash_reason = "negligible_distance"
 
+        tf = getattr(vehicle.brain, "track_flow", None)
+        flow_locked = bool(tf.locked) if tf is not None else False
+        flow_lap_len = round(float(tf.lap_length_m), 2) if (tf is not None and tf.locked) else 0.0
+        flow_lock_t = round(float(tf.closure_time_s), 2) if (tf is not None and tf.closure_time_s is not None) else None
+        flow_mean_conf = round(float(np.mean(flow_confs)), 3) if flow_confs else 0.0
+
         trial_metrics = {
             "distance_m": round(total_dist, 3),
             "mean_speed_mps": round(mean_speed, 3),
             "laps_completed": int(track_tracker.current_lap),
+            "lap_times_s": lap_times_s,
+            "lap1_time_s": lap_times_s[0] if len(lap_times_s) >= 1 else None,
+            "mean_lap2plus_s": round(float(np.mean(lap_times_s[1:])), 3) if len(lap_times_s) >= 2 else None,
             "duration_s": round(sim_time, 2),
             "eval_duration_s": round(duration_s, 2),
             "crashed": bool(crashed),
             "crash_reason": crash_reason,
             "stalled": bool(stalled),
             "opponent_contacts": int(opponent_contacts),
+            "shield_steps": int(shield_steps),
+            "recovery_steps": int(recovery_steps),
+            "flow_locked": flow_locked,
+            "flow_lock_time_s": flow_lock_t,
+            "flow_lap_len_m": flow_lap_len,
+            "flow_mean_conf": flow_mean_conf,
             "obstacle_speed_mps": float(obstacle_speed_mps),
         }
         trial_metrics["compute_multiplier"] = round(compute_efficiency_multiplier(gene_dict), 4)
         trial_metrics["fitness"] = round(compute_scalar_fitness(trial_metrics, gene_dict=gene_dict, eval_duration_s=duration_s), 2)
         return trial_metrics
 
-    def evaluate_candidate(gene_dict: Dict[str, Any], duration_s: float, use_track2: bool = USE_TRACK2) -> Dict[str, Any]:
-        # Track 1: Primary track with moving obstacles at 1.00 m/s
-        m1 = _run_single_trial(gene_dict, duration_s, obstacle_speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS)
+    def evaluate_candidate(
+        gene_dict: Dict[str, Any],
+        duration_s: float,
+        use_track2: bool = USE_TRACK2,
+        park_opponents: bool = False,
+    ) -> Dict[str, Any]:
+        # Track 1: Primary track with moving obstacles at 1.00 m/s (or Solo / Figure-8)
+        m1 = _run_single_trial(
+            gene_dict,
+            duration_s,
+            obstacle_speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS,
+            park_opponents=(park_opponents or is_figure8),
+        )
         fit1 = float(m1.get("fitness", -5000.0))
 
-        if not use_track2:
+        if (not use_track2) or park_opponents or is_figure8:
             m1_out = dict(m1)
             m1_out["track1_metrics"] = dict(m1)
             m1_out["track2_metrics"] = None
             return m1_out
 
         # Track 2: Secondary track with moving obstacles the other way at 1.00 m/s (reverse)
-        m2 = _run_single_trial(gene_dict, duration_s, obstacle_speed_mps=TRACK2_MOVING_OBSTACLE_SPEED_MPS)
+        m2 = _run_single_trial(
+            gene_dict,
+            duration_s,
+            obstacle_speed_mps=TRACK2_MOVING_OBSTACLE_SPEED_MPS,
+            park_opponents=False,
+        )
         fit2 = float(m2.get("fitness", -5000.0))
 
-        # Fitness is lowest of those 2 so candidate must do well on both
-        composite_fitness = min(fit1, fit2)
+        # Average both tracks so CMA-ES gets clean gradient from Track 1 AND Track 2
+        # (with a small 0.20 weight on min so catastrophic crashes on either track still hurt heavily)
+        composite_fitness = 0.80 * (0.5 * (fit1 + fit2)) + 0.20 * min(fit1, fit2)
 
-        # Composite metrics reporting conservative performance across both tracks
+        # Composite metrics reporting mean distance/speed across both tracks
         crashed = m1.get("crashed", False) or m2.get("crashed", False)
         stalled = m1.get("stalled", False) or m2.get("stalled", False)
         crash_reason = m1.get("crash_reason") if m1.get("crashed", False) else (m2.get("crash_reason") if m2.get("crashed", False) else "none")
 
         composite_metrics = {
-            "distance_m": round(min(float(m1.get("distance_m", 0.0)), float(m2.get("distance_m", 0.0))), 3),
-            "mean_speed_mps": round(min(float(m1.get("mean_speed_mps", 0.0)), float(m2.get("mean_speed_mps", 0.0))), 3),
+            "distance_m": round(0.5 * (float(m1.get("distance_m", 0.0)) + float(m2.get("distance_m", 0.0))), 3),
+            "mean_speed_mps": round(0.5 * (float(m1.get("mean_speed_mps", 0.0)) + float(m2.get("mean_speed_mps", 0.0))), 3),
             "laps_completed": int(min(int(m1.get("laps_completed", 0)), int(m2.get("laps_completed", 0)))),
             "duration_s": round(float(m1.get("duration_s", 0.0)) + float(m2.get("duration_s", 0.0)), 2),
             "eval_duration_s": round(duration_s, 2),
@@ -1501,7 +1578,8 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 genes = req_data.get("genes", {})
                 duration_s = float(req_data.get("duration_s", 20.0))
                 use_track2 = bool(req_data.get("use_track2", USE_TRACK2))
-                metrics = evaluate_candidate(genes, duration_s, use_track2=use_track2)
+                park_opponents = bool(req_data.get("park_opponents", False))
+                metrics = evaluate_candidate(genes, duration_s, use_track2=use_track2, park_opponents=park_opponents)
                 resp = json.dumps({"status": "OK", "metrics": metrics}) + "\n"
                 conn.sendall(resp.encode("utf-8"))
             else:

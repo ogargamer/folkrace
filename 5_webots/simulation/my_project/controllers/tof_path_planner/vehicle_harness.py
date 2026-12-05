@@ -1048,6 +1048,8 @@ class FolkraceVehicle:
                 "step_ms": round((time.perf_counter() - t_step_start) * 1000.0, 2),
                 "step_cpu_ms": round((time.process_time() - t_step_cpu_start) * 1000.0, 2),
                 "gc_ms": round(float(_gc_stats["step_gc_ms"]), 2),
+                "track_flow_locked": bool(getattr(self.brain.last_flow_query, "locked", False)),
+                "track_flow_conf": round(float(getattr(self.brain.last_flow_query, "confidence", 0.0)), 3),
                 "escape_state": str(getattr(self.recovery_manager.state, "name", self.recovery_manager.state)),
                 "recovery_state": str(self.recovery_manager.state),
                 "is_wrong_way": bool(self.last_aww_status.is_wrong_way) if self.last_aww_status else False,

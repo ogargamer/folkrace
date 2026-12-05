@@ -38,6 +38,7 @@ try:
     from .stuck_recovery_manager import StuckRecoveryManager, StuckRecoveryState
     from .anti_wrong_way_watchdog import AntiWrongWayWatchdog
     from .ramp_detector import RampDetector
+    from .track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
 except ImportError:
     from pose_tracker import PoseTracker, wrap_to_pi
     from cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
@@ -46,6 +47,7 @@ except ImportError:
     from stuck_recovery_manager import StuckRecoveryManager, StuckRecoveryState
     from anti_wrong_way_watchdog import AntiWrongWayWatchdog
     from ramp_detector import RampDetector
+    from track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
 
 try:
     from .planner_config import (
@@ -81,6 +83,16 @@ try:
         SCOUT_STRAIGHT_EXP_K,
         TOF_MAX_RANGE_M,
         WHEELBASE,
+        FLOW_OUTER_SETUP_BIAS,
+        FLOW_APEX_BIAS,
+        FLOW_GAP_BIAS,
+        FLOW_ALT_BIAS,
+        FLOW_SPEED_BLEND,
+        FLOW_V_CORNER_SCALE,
+        FLOW_EXIT_BOOST,
+        FLOW_KNOWN_GRIP_BOOST,
+        FLOW_TANGENT_GAIN,
+        FLOW_LEAD_S,
     )
 except ImportError:
     from planner_config import (
@@ -116,6 +128,16 @@ except ImportError:
         SCOUT_STRAIGHT_EXP_K,
         TOF_MAX_RANGE_M,
         WHEELBASE,
+        FLOW_OUTER_SETUP_BIAS,
+        FLOW_APEX_BIAS,
+        FLOW_GAP_BIAS,
+        FLOW_ALT_BIAS,
+        FLOW_SPEED_BLEND,
+        FLOW_V_CORNER_SCALE,
+        FLOW_EXIT_BOOST,
+        FLOW_KNOWN_GRIP_BOOST,
+        FLOW_TANGENT_GAIN,
+        FLOW_LEAD_S,
     )
 
 MIN_TOF_PHYSICAL_M = 0.030  # 30 mm minimum floor matching physical VL53L8CX blind zone
@@ -158,6 +180,22 @@ class AutonomousBrain:
         self.watchdog = AntiWrongWayWatchdog()
         self.watchdog.seed_initial_breadcrumbs(0.0, 0.0, 0.0)
         self.ramp_detector = RampDetector()
+        self.flow_outer_setup_bias = float(FLOW_OUTER_SETUP_BIAS)
+        self.flow_apex_bias = float(FLOW_APEX_BIAS)
+        self.flow_gap_bias = float(FLOW_GAP_BIAS)
+        self.flow_alt_bias = float(FLOW_ALT_BIAS)
+        self.flow_speed_blend = float(FLOW_SPEED_BLEND)
+        self.flow_v_corner_scale = float(FLOW_V_CORNER_SCALE)
+        self.flow_exit_boost = float(FLOW_EXIT_BOOST)
+        self.flow_known_grip_boost = float(FLOW_KNOWN_GRIP_BOOST)
+        self.flow_tangent_gain = float(FLOW_TANGENT_GAIN)
+        self.flow_lead_s = float(FLOW_LEAD_S)
+        self.track_flow = ImuTrackFlowMapper(
+            v_corner_scale=self.flow_v_corner_scale,
+            flow_lead_s=self.flow_lead_s,
+            enabled=(not self.disable_alt_solver),
+        )
+        self.last_flow_query = TrackFlowQuery()
 
         # 3. Dynamic Tuning Parameters
         self.base_mu = MPC_MU_FRICTION
@@ -212,6 +250,25 @@ class AutonomousBrain:
         self.steer_deadband = float(genes.get("steer_deadband_rad", 0.002))
         self.v_cruise_min = float(genes.get("v_cruise_min", V_MIN_CRUISE))
         self.v_cruise_max = float(genes.get("v_cruise_max", V_MAX_CRUISE))
+
+        self.flow_outer_setup_bias = float(genes.get("flow_outer_setup_bias", FLOW_OUTER_SETUP_BIAS))
+        self.flow_apex_bias = float(genes.get("flow_apex_bias", FLOW_APEX_BIAS))
+        self.flow_gap_bias = float(genes.get("flow_gap_bias", FLOW_GAP_BIAS))
+        self.flow_alt_bias = float(genes.get("flow_alt_bias", FLOW_ALT_BIAS))
+        self.flow_speed_blend = float(genes.get("flow_speed_blend", FLOW_SPEED_BLEND))
+        self.flow_v_corner_scale = float(genes.get("flow_v_corner_scale", FLOW_V_CORNER_SCALE))
+        self.flow_exit_boost = float(genes.get("flow_exit_boost", FLOW_EXIT_BOOST))
+        self.flow_known_grip_boost = float(genes.get("flow_known_grip_boost", FLOW_KNOWN_GRIP_BOOST))
+        self.flow_tangent_gain = float(genes.get("flow_tangent_gain", FLOW_TANGENT_GAIN))
+        self.flow_lead_s = float(genes.get("flow_lead_s", FLOW_LEAD_S))
+        _flow_enabled = (not self.disable_alt_solver) and bool(int(genes.get("use_track_flow", 1)))
+        self.track_flow = ImuTrackFlowMapper(
+            v_corner_scale=self.flow_v_corner_scale,
+            brake_decel_scale=float(genes.get("brake_decel_scale", 1.0)),
+            flow_lead_s=self.flow_lead_s,
+            enabled=_flow_enabled,
+        )
+        self.last_flow_query = TrackFlowQuery()
 
         self.costmap = CppSmartHybridCostmap(
             grid_bounds=(GRID_X_MIN, GRID_X_MAX, GRID_Y_MIN, GRID_Y_MAX),
@@ -272,6 +329,13 @@ class AutonomousBrain:
             fix_yaw_sign=int(genes.get("fix_yaw_sign", 1)),
             mpc_v_nom_min=float(genes.get("mpc_v_nom_min", 1.20)),
             mpc_max_iter=int(genes.get("mpc_max_iter", MPC_MAX_ITER)),
+            flow_outer_setup_bias=self.flow_outer_setup_bias,
+            flow_apex_bias=self.flow_apex_bias,
+            flow_speed_blend=self.flow_speed_blend,
+            flow_exit_boost=self.flow_exit_boost,
+            flow_tangent_gain=self.flow_tangent_gain,
+            flow_known_grip_boost=self.flow_known_grip_boost,
+            flow_alt_bias=self.flow_alt_bias,
         )
         self.planner.costmap = self.costmap
 
@@ -314,6 +378,12 @@ class AutonomousBrain:
         self.recovery_manager.reset()
         self.watchdog.reset(seed_pose=start_pose)
         self.ramp_detector.reset()
+        self.track_flow.reset()
+        self.last_flow_query = TrackFlowQuery()
+        if hasattr(self.costmap, "set_track_flow"):
+            self.costmap.set_track_flow(0.0, 0.0)
+        if hasattr(self.planner, "set_track_flow_state"):
+            self.planner.set_track_flow_state(0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0)
         self.last_aww_status = None
         if hasattr(self.planner, "reset_active_target"):
             self.planner.reset_active_target()
@@ -396,6 +466,51 @@ class AutonomousBrain:
         )
         nav_pose = ground_truth_pose if ground_truth_pose is not None else (self.pose_tracker.x, self.pose_tracker.y, self.pose_tracker.yaw)
 
+        # 2b. IMU Track-Flow Recording, Loop Closure & Multi-Lap Lookahead (100% onboard IMU + encoders)
+        is_reversing = (self.recovery_manager.state != StuckRecoveryState.NORMAL_DRIVE)
+        prev_ww = bool(self.last_aww_status and self.last_aww_status.is_wrong_way)
+        flow_q = self.track_flow.update(
+            v_est=v_est,
+            yaw_rad=self.pose_tracker.yaw,
+            gyro_z_rad_s=gyro_z_rad_s,
+            x_odom=self.pose_tracker.x,
+            y_odom=self.pose_tracker.y,
+            dt=dt,
+            sim_time_s=sim_time_s,
+            pitch_rad=pitch_rad,
+            is_recovering=is_reversing,
+            is_wrong_way=prev_ww,
+            mu_friction=self.mu_val,
+        )
+        self.last_flow_query = flow_q
+
+        # Phase-aware & traffic-gated gap bias direction:
+        # - Attenuate smoothly when an obstacle/opponent is very close ahead (f_tof < 0.75 m)
+        #   so reactive evasion ALWAYS wins over track-flow bias in head-on traffic!
+        # - Approaching blind corner (f_tof < 1.65 m) or imminent turn (|k_near| > 0.30): favor known turn direction
+        # - Long open straight: gently favor outside setup (-0.30 * approach_setup) or stay neutral at X-crossings
+        flow_signal_dir = 0.0
+        if flow_q.confidence > 0.15:
+            traffic_gate = max(0.0, min(1.0, (f_tof - 0.45) / 0.35))
+            if f_tof < 1.65 or abs(flow_q.kappa_near) > 0.30:
+                flow_signal_dir = flow_q.turn_sign_ahead * flow_q.confidence * traffic_gate
+            elif abs(flow_q.approach_setup_signal) > 0.10:
+                flow_signal_dir = -0.30 * flow_q.approach_setup_signal * flow_q.confidence * traffic_gate
+            flow_signal_dir = max(-1.0, min(1.0, flow_signal_dir))
+
+        if hasattr(self.costmap, "set_track_flow"):
+            self.costmap.set_track_flow(self.flow_gap_bias, flow_signal_dir)
+        if hasattr(self.planner, "set_track_flow_state"):
+            self.planner.set_track_flow_state(
+                confidence=flow_q.confidence,
+                kappa_near=flow_q.kappa_near,
+                kappa_mid=flow_q.kappa_mid,
+                approach_setup=flow_q.approach_setup_signal,
+                exit_straightness=flow_q.exit_straightness,
+                v_limit_mps=flow_q.v_flow_limit_mps,
+                flow_signal_dir=flow_signal_dir,
+            )
+
         # 3. C++ Smart Hybrid Costmap Processing
         t_map_0 = time.perf_counter()
         need_unknown = (getattr(self.watchdog, "mode", "DISABLED") != "DISABLED")
@@ -405,7 +520,6 @@ class AutonomousBrain:
         t_map_ms = (time.perf_counter() - t_map_0) * 1000.0
 
         # 4. 3-Step Composite SE(2) Forward Lookahead Anchor Projection
-        is_reversing = (self.recovery_manager.state != StuckRecoveryState.NORMAL_DRIVE)
         (dx_3, dy_3, delta_yaw_3), v_3, steer_3 = self.pose_tracker.compute_projected_anchor(
             v_current=v_est,
             steer_current=steer_actual_rad,
@@ -821,6 +935,7 @@ class AutonomousBrain:
                 "ramp_speed_limit": float(ramp_res["speed_limit"]),
                 "pitch_deg": float(ramp_res["pitch_deg"]),
                 "roll_deg": float(ramp_res["roll_deg"]),
+                "track_flow": self.track_flow.get_telemetry_dict(),
             }
         else:
             telemetry = {
@@ -859,6 +974,8 @@ class AutonomousBrain:
                 "ramp_speed_limit": float(ramp_res["speed_limit"]),
                 "pitch_deg": float(ramp_res["pitch_deg"]),
                 "roll_deg": float(ramp_res["roll_deg"]),
+                "track_flow_locked": bool(flow_q.locked),
+                "track_flow_conf": round(float(flow_q.confidence), 3),
             }
 
         return (target_speed, self.active_steer, telemetry)
