@@ -76,45 +76,45 @@ except ImportError:
 # 16-Channel Physical ToF Sensor Mounting Poses
 # Format: (sensor_name, mount_x, mount_y, heading_rad, max_range_m)
 FRONT_TOF_SENSOR_RIG = [
-    # Front-Left Array (cross-pointing Right, rotated 3 deg outwards)
-    # Leftmost ToF (pointing straight and right, zones 1.1 deg to 34.9 deg)
-    ("tof_front_left_4.1deg",  -0.058, 0.092, 1.5512, TOF_MAX_RANGE_M),
-    ("tof_front_left_15.4deg", -0.058, 0.092, 1.3548, TOF_MAX_RANGE_M),
-    ("tof_front_left_26.6deg", -0.058, 0.092, 1.1585, TOF_MAX_RANGE_M),
-    ("tof_front_left_37.9deg", -0.058, 0.092, 0.9621, TOF_MAX_RANGE_M),
-    # Left ToF (pointing right, zones 46.1 deg to 79.9 deg)
-    ("tof_front_left_49.1deg", -0.057, 0.090, 0.7658, TOF_MAX_RANGE_M),
-    ("tof_front_left_60.4deg", -0.057, 0.090, 0.5694, TOF_MAX_RANGE_M),
-    ("tof_front_left_71.6deg", -0.057, 0.090, 0.3731, TOF_MAX_RANGE_M),
-    ("tof_front_left_82.9deg", -0.057, 0.090, 0.1767, TOF_MAX_RANGE_M),
-    # Front-Right Array (cross-pointing Left, mirrored along Y axis, rotated 3 deg outwards)
-    # Rightmost ToF (pointing straight and left, zones 1.1 deg to 34.9 deg)
-    ("tof_front_right_4.1deg",   0.058, 0.092, 1.5904, TOF_MAX_RANGE_M),
-    ("tof_front_right_15.4deg",  0.058, 0.092, 1.7868, TOF_MAX_RANGE_M),
-    ("tof_front_right_26.6deg",  0.058, 0.092, 1.9831, TOF_MAX_RANGE_M),
-    ("tof_front_right_37.9deg",  0.058, 0.092, 2.1795, TOF_MAX_RANGE_M),
-    # Right ToF (pointing left, zones 46.1 deg to 79.9 deg)
-    ("tof_front_right_49.1deg",  0.057, 0.090, 2.3758, TOF_MAX_RANGE_M),
-    ("tof_front_right_60.4deg",  0.057, 0.090, 2.5722, TOF_MAX_RANGE_M),
-    ("tof_front_right_71.6deg",  0.057, 0.090, 2.7685, TOF_MAX_RANGE_M),
-    ("tof_front_right_82.9deg",  0.057, 0.090, 2.9649, TOF_MAX_RANGE_M),
+    # Front-Left Array (cross-pointing Right, rotated 12.0 deg outwards, 156 deg total FOV)
+    # Leftmost ToF (zones -6.4 deg to +27.4 deg rel to +Y, outer edge -12.0 deg)
+    ("tof_front_left_4.1deg",  -0.058, 0.092, 1.6821, TOF_MAX_RANGE_M),
+    ("tof_front_left_15.4deg", -0.058, 0.092, 1.4857, TOF_MAX_RANGE_M),
+    ("tof_front_left_26.6deg", -0.058, 0.092, 1.2894, TOF_MAX_RANGE_M),
+    ("tof_front_left_37.9deg", -0.058, 0.092, 1.0930, TOF_MAX_RANGE_M),
+    # Left ToF (pointing right, zones +38.6 deg to +72.4 deg, outer edge +78.0 deg)
+    ("tof_front_left_49.1deg", -0.057, 0.090, 0.8967, TOF_MAX_RANGE_M),
+    ("tof_front_left_60.4deg", -0.057, 0.090, 0.7003, TOF_MAX_RANGE_M),
+    ("tof_front_left_71.6deg", -0.057, 0.090, 0.5040, TOF_MAX_RANGE_M),
+    ("tof_front_left_82.9deg", -0.057, 0.090, 0.3076, TOF_MAX_RANGE_M),
+    # Front-Right Array (cross-pointing Left, mirrored along Y axis, rotated 12.0 deg outwards)
+    # Rightmost ToF (zones +6.4 deg to -27.4 deg rel to +Y, outer edge +12.0 deg)
+    ("tof_front_right_4.1deg",   0.058, 0.092, 1.4595, TOF_MAX_RANGE_M),
+    ("tof_front_right_15.4deg",  0.058, 0.092, 1.6559, TOF_MAX_RANGE_M),
+    ("tof_front_right_26.6deg",  0.058, 0.092, 1.8522, TOF_MAX_RANGE_M),
+    ("tof_front_right_37.9deg",  0.058, 0.092, 2.0486, TOF_MAX_RANGE_M),
+    # Right ToF (pointing left, zones -38.6 deg to -72.4 deg, outer edge -78.0 deg)
+    ("tof_front_right_49.1deg",  0.057, 0.090, 2.2449, TOF_MAX_RANGE_M),
+    ("tof_front_right_60.4deg",  0.057, 0.090, 2.4413, TOF_MAX_RANGE_M),
+    ("tof_front_right_71.6deg",  0.057, 0.090, 2.6376, TOF_MAX_RANGE_M),
+    ("tof_front_right_82.9deg",  0.057, 0.090, 2.8340, TOF_MAX_RANGE_M),
 ]
 
 
 # 16-Channel ToF Pod Geometry:
 # 8 zones per corner, each zone has 11.25 deg FOV (8 * 11.25 deg = 90.0 deg total FOV per pod).
-# Zone midpoints: 1.125 deg, 12.375 deg, ..., 79.875 deg.
-# Zone outer bounds: from -4.5 deg (-0.0785 rad) to +85.5 deg (+1.4923 rad). Outer edges meet at 171 deg.
+# Zone midpoints: -6.375 deg, +4.875 deg, ..., +72.375 deg.
+# Zone outer bounds: from -12.0 deg (-0.2094 rad) to +78.0 deg (+1.3614 rad). Outer edges meet at 156 deg.
 _NUM_CORNER_RAYS = 90
 
-# Left Pod (-0.0575m, 0.091m, cross-pointing Right): -4.5 deg to +85.5 deg rel to +Y
-_LEFT_REL_ANGLES = np.linspace(math.radians(-4.5), math.radians(85.5), _NUM_CORNER_RAYS)
+# Left Pod (-0.0575m, 0.091m, cross-pointing Right): -12.0 deg to +78.0 deg rel to +Y
+_LEFT_REL_ANGLES = np.linspace(math.radians(-12.0), math.radians(78.0), _NUM_CORNER_RAYS)
 _LEFT_AZIMUTHS = (math.pi / 2.0) - _LEFT_REL_ANGLES
 _LEFT_COS = np.cos(_LEFT_AZIMUTHS)
 _LEFT_SIN = np.sin(_LEFT_AZIMUTHS)
 
-# Right Pod (+0.0575m, 0.091m, cross-pointing Left): +4.5 deg to -85.5 deg rel to +Y (i.e. -4.5 deg to +85.5 deg leftwards)
-_RIGHT_REL_ANGLES = np.linspace(math.radians(4.5), -math.radians(85.5), _NUM_CORNER_RAYS)
+# Right Pod (+0.0575m, 0.091m, cross-pointing Left): +12.0 deg to -78.0 deg rel to +Y (i.e. -12.0 deg to +78.0 deg leftwards)
+_RIGHT_REL_ANGLES = np.linspace(math.radians(12.0), -math.radians(78.0), _NUM_CORNER_RAYS)
 _RIGHT_AZIMUTHS = (math.pi / 2.0) - _RIGHT_REL_ANGLES
 _RIGHT_COS = np.cos(_RIGHT_AZIMUTHS)
 _RIGHT_SIN = np.sin(_RIGHT_AZIMUTHS)
@@ -465,9 +465,9 @@ class ToFGapScout:
                 rel_deg = math.degrees(c["rel_angle"])
                 active_rig = FRONT_TOF_SENSOR_RIG
                 if rel_deg >= 0.0:
-                    z_idx = min(7, max(0, int(round((rel_deg - 1.125) / 11.25))))
+                    z_idx = min(7, max(0, int(round((rel_deg + 6.375) / 11.25))))
                 else:
-                    z_idx = min(15, max(8, 8 + int(round((-rel_deg - 1.125) / 11.25))))
+                    z_idx = min(15, max(8, 8 + int(round((-rel_deg + 6.375) / 11.25))))
                 
                 left_neighbor_dist = tof_readings.get(active_rig[z_idx - 1][0], 0.0) if (z_idx > 0 and z_idx != 8) else 0.0
                 right_neighbor_dist = tof_readings.get(active_rig[z_idx + 1][0], 0.0) if (z_idx < 15 and z_idx != 7) else 0.0

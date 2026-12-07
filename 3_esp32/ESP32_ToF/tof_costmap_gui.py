@@ -216,7 +216,7 @@ WEBOTS_CRISS_CROSS_RIG = [
         "name": "ToF 1 (Front-Left Center)",
         "x": -0.058,
         "y": 0.092,
-        "beam_angles_rad": [1.5512, 1.3548, 1.1585, 0.9621],  # 88.88° to 55.12° (pointing right)
+        "beam_angles_rad": [1.6821, 1.4857, 1.2894, 1.0930],  # 96.38° to 62.62° (12.0° outwards)
         "color": "#00ffcc"
     },
     {
@@ -224,7 +224,7 @@ WEBOTS_CRISS_CROSS_RIG = [
         "name": "ToF 2 (Front-Left Flank)",
         "x": -0.057,
         "y": 0.090,
-        "beam_angles_rad": [0.7658, 0.5694, 0.3731, 0.1767],  # 43.88° to 10.12° (pointing far right)
+        "beam_angles_rad": [0.8967, 0.7003, 0.5040, 0.3076],  # 51.38° to 17.62° (pointing far right)
         "color": "#3399ff"
     },
     {
@@ -232,7 +232,7 @@ WEBOTS_CRISS_CROSS_RIG = [
         "name": "ToF 3 (Front-Right Center)",
         "x": 0.058,
         "y": 0.092,
-        "beam_angles_rad": [1.5904, 1.7868, 1.9831, 2.1795],  # 91.12° to 124.88° (pointing left)
+        "beam_angles_rad": [1.4595, 1.6559, 1.8522, 2.0486],  # 83.62° to 117.38° (12.0° outwards)
         "color": "#ffaa00"
     },
     {
@@ -240,7 +240,7 @@ WEBOTS_CRISS_CROSS_RIG = [
         "name": "ToF 4 (Front-Right Flank)",
         "x": 0.057,
         "y": 0.090,
-        "beam_angles_rad": [2.3758, 2.5722, 2.7685, 2.9649],  # 136.12° to 169.88° (pointing far left)
+        "beam_angles_rad": [2.2449, 2.4413, 2.6376, 2.8340],  # 128.62° to 162.38° (pointing far left)
         "color": "#ff007f"
     },
 ]

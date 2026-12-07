@@ -789,7 +789,7 @@ class FolkraceVehicle:
                 "grid_data": "",
                 "hazard_data": "",
                 "escape_state": "NORMAL",
-                "f_tof": round(float(min(tof_readings.get("tof_front_left_4.1deg", TOF_MAX_RANGE_M), tof_readings.get("tof_front_right_4.1deg", TOF_MAX_RANGE_M))), 2),
+                "f_tof": round(float(min(tof_readings.get("tof_front_left_15.4deg", TOF_MAX_RANGE_M), tof_readings.get("tof_front_right_15.4deg", TOF_MAX_RANGE_M))), 2),
                 "plan": {},
             }
             return telemetry, False
@@ -827,8 +827,8 @@ class FolkraceVehicle:
             self.last_tofs = tof_readings
 
         f_tof = min(
-            tof_readings.get("tof_front_left_4.1deg", tof_readings.get("tof_fl_3", TOF_MAX_RANGE_M)),
-            tof_readings.get("tof_front_right_4.1deg", tof_readings.get("tof_fr_3", TOF_MAX_RANGE_M)),
+            tof_readings.get("tof_front_left_15.4deg", tof_readings.get("tof_fl_3", TOF_MAX_RANGE_M)),
+            tof_readings.get("tof_front_right_15.4deg", tof_readings.get("tof_fr_3", TOF_MAX_RANGE_M)),
         )
         self.cached_f_tof = f_tof
 

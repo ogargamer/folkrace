@@ -27,43 +27,43 @@ struct ToFSensor {
 };
 
 static const ToFSensor SENSOR_RIG[16] = {
-    // Front-Left Array (cross-pointing Right, rotated 3 deg outwards)
-    // Leftmost ToF (pointing straight and right, zones 1.1 deg to 34.9 deg)
-    {"tof_front_left_4.1deg", -0.058f, 0.092f, 1.5512f, 0.1963f, 0.001f, 2.40f},
-    {"tof_front_left_15.4deg", -0.058f, 0.092f, 1.3548f, 0.1963f, 0.001f,
+    // Front-Left Array (cross-pointing Right, rotated 12.0 deg outwards, 156 deg total FOV)
+    // Leftmost ToF (zones -6.4 deg to +27.4 deg rel to +Y, outer edge -12.0 deg)
+    {"tof_front_left_4.1deg", -0.058f, 0.092f, 1.6821f, 0.1963f, 0.001f, 2.40f},
+    {"tof_front_left_15.4deg", -0.058f, 0.092f, 1.4857f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_left_26.6deg", -0.058f, 0.092f, 1.1585f, 0.1963f, 0.001f,
+    {"tof_front_left_26.6deg", -0.058f, 0.092f, 1.2894f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_left_37.9deg", -0.058f, 0.092f, 0.9621f, 0.1963f, 0.001f,
+    {"tof_front_left_37.9deg", -0.058f, 0.092f, 1.0930f, 0.1963f, 0.001f,
      2.40f},
-    // Left ToF (pointing right, zones 46.1 deg to 79.9 deg)
-    {"tof_front_left_49.1deg", -0.057f, 0.090f, 0.7658f, 0.1963f, 0.001f,
+    // Left ToF (pointing right, zones +38.6 deg to +72.4 deg, outer edge +78.0 deg)
+    {"tof_front_left_49.1deg", -0.057f, 0.090f, 0.8967f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_left_60.4deg", -0.057f, 0.090f, 0.5694f, 0.1963f, 0.001f,
+    {"tof_front_left_60.4deg", -0.057f, 0.090f, 0.7003f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_left_71.6deg", -0.057f, 0.090f, 0.3731f, 0.1963f, 0.001f,
+    {"tof_front_left_71.6deg", -0.057f, 0.090f, 0.5040f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_left_82.9deg", -0.057f, 0.090f, 0.1767f, 0.1963f, 0.001f,
+    {"tof_front_left_82.9deg", -0.057f, 0.090f, 0.3076f, 0.1963f, 0.001f,
      2.40f},
 
-    // Front-Right Array (cross-pointing Left, mirrored along Y axis, rotated 3
+    // Front-Right Array (cross-pointing Left, mirrored along Y axis, rotated 12.0
     // deg outwards)
-    // Rightmost ToF (pointing straight and left, zones 1.1 deg to 34.9 deg)
-    {"tof_front_right_4.1deg", 0.058f, 0.092f, 1.5904f, 0.1963f, 0.001f, 2.40f},
-    {"tof_front_right_15.4deg", 0.058f, 0.092f, 1.7868f, 0.1963f, 0.001f,
+    // Rightmost ToF (zones +6.4 deg to -27.4 deg rel to +Y, outer edge +12.0 deg)
+    {"tof_front_right_4.1deg", 0.058f, 0.092f, 1.4595f, 0.1963f, 0.001f, 2.40f},
+    {"tof_front_right_15.4deg", 0.058f, 0.092f, 1.6559f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_right_26.6deg", 0.058f, 0.092f, 1.9831f, 0.1963f, 0.001f,
+    {"tof_front_right_26.6deg", 0.058f, 0.092f, 1.8522f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_right_37.9deg", 0.058f, 0.092f, 2.1795f, 0.1963f, 0.001f,
+    {"tof_front_right_37.9deg", 0.058f, 0.092f, 2.0486f, 0.1963f, 0.001f,
      2.40f},
-    // Right ToF (pointing left, zones 46.1 deg to 79.9 deg)
-    {"tof_front_right_49.1deg", 0.057f, 0.090f, 2.3758f, 0.1963f, 0.001f,
+    // Right ToF (pointing left, zones -38.6 deg to -72.4 deg, outer edge -78.0 deg)
+    {"tof_front_right_49.1deg", 0.057f, 0.090f, 2.2449f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_right_60.4deg", 0.057f, 0.090f, 2.5722f, 0.1963f, 0.001f,
+    {"tof_front_right_60.4deg", 0.057f, 0.090f, 2.4413f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_right_71.6deg", 0.057f, 0.090f, 2.7685f, 0.1963f, 0.001f,
+    {"tof_front_right_71.6deg", 0.057f, 0.090f, 2.6376f, 0.1963f, 0.001f,
      2.40f},
-    {"tof_front_right_82.9deg", 0.057f, 0.090f, 2.9649f, 0.1963f, 0.001f,
+    {"tof_front_right_82.9deg", 0.057f, 0.090f, 2.8340f, 0.1963f, 0.001f,
      2.40f},
 };
 
@@ -206,8 +206,8 @@ public:
     struct PodCfg {
       float ox, oy, start_deg, end_deg;
     };
-    const PodCfg pods[2] = {{-0.0575f, 0.091f, -4.5f, 85.5f},
-                            {0.0575f, 0.091f, 4.5f, -85.5f}};
+    const PodCfg pods[2] = {{-0.0575f, 0.091f, -12.0f, 78.0f},
+                            {0.0575f, 0.091f, 12.0f, -78.0f}};
     int ray_idx = 0;
     for (int p = 0; p < 2; ++p) {
       float start_rel = pods[p].start_deg * DEG2RAD_F;
@@ -858,18 +858,18 @@ public:
       float neighbor_bonus = 0.0f;
       if (ranges_16) {
         // Find matching physical zone index for candidate angle
-        // Zones 0..7 (Left, 4.1 deg to 82.9 deg) and 8..15 (Right, -4.1 deg to
-        // -82.9 deg)
+        // Zones 0..7 (Left pod, -6.375 deg to +72.375 deg) and 8..15 (Right pod, +6.375 deg to
+        // -72.375 deg)
         int z_idx = 0;
         if (c.rel_angle >= 0.0f) {
           z_idx = std::min(
               7, std::max(0, static_cast<int>(std::round(
-                                 (c.rel_angle / DEG2RAD - 4.1f) / 11.25f))));
+                                 (c.rel_angle / DEG2RAD + 6.375f) / 11.25f))));
         } else {
           z_idx = std::min(
               15,
               std::max(8, 8 + static_cast<int>(std::round(
-                                  (-c.rel_angle / DEG2RAD - 4.1f) / 11.25f))));
+                                  (-c.rel_angle / DEG2RAD + 6.375f) / 11.25f))));
         }
         float left_neighbor_dist =
             (z_idx > 0 && z_idx != 8) ? ranges_16[z_idx - 1] : 0.0f;

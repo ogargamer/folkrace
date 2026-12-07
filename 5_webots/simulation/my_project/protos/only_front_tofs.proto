@@ -291,10 +291,10 @@ PROTO only_front_tofs [
           }
         ]
       }
-      # Front Left ToF Inner Bank (4x 11.25deg zones: 4.1deg, 15.4deg, 26.6deg, 37.9deg)
+      # Front Left ToF Inner Bank (4x 11.25deg zones, 12.0deg outwards: -6.4deg, +4.9deg, +16.1deg, +27.4deg)
       Lidar {
         translation -0.058 0.092 0.0275
-        rotation 0 0 1 1.25665
+        rotation 0 0 1 1.38755
         name "tof_front_left_inner"
         horizontalResolution 20
         fieldOfView 0.7854
@@ -303,10 +303,10 @@ PROTO only_front_tofs [
         minRange 0.001
         maxRange 2.4
       }
-      # Front Left ToF Outer Bank (4x 11.25deg zones: 49.1deg, 60.4deg, 71.6deg, 82.9deg)
+      # Front Left ToF Outer Bank (4x 11.25deg zones, 12.0deg outwards: +38.6deg, +49.9deg, +61.1deg, +72.4deg)
       Lidar {
         translation -0.057 0.09 0.0275
-        rotation 0 0 1 0.47125
+        rotation 0 0 1 0.60215
         name "tof_front_left_outer"
         horizontalResolution 20
         fieldOfView 0.7854
@@ -315,10 +315,10 @@ PROTO only_front_tofs [
         minRange 0.001
         maxRange 2.4
       }
-      # Front Right ToF Inner Bank (4x 11.25deg zones: 37.9deg, 26.6deg, 15.4deg, 4.1deg)
+      # Front Right ToF Inner Bank (4x 11.25deg zones, 12.0deg outwards: -27.4deg, -16.1deg, -4.9deg, +6.4deg)
       Lidar {
         translation 0.058 0.092 0.0275
-        rotation 0 0 1 1.88495
+        rotation 0 0 1 1.75405
         name "tof_front_right_inner"
         horizontalResolution 20
         fieldOfView 0.7854
@@ -327,10 +327,10 @@ PROTO only_front_tofs [
         minRange 0.001
         maxRange 2.4
       }
-      # Front Right ToF Outer Bank (4x 11.25deg zones: 82.9deg, 71.6deg, 60.4deg, 49.1deg)
+      # Front Right ToF Outer Bank (4x 11.25deg zones, 12.0deg outwards: -72.4deg, -61.1deg, -49.9deg, -38.6deg)
       Lidar {
         translation 0.057 0.09 0.0275
-        rotation 0 0 1 2.67035
+        rotation 0 0 1 2.53945
         name "tof_front_right_outer"
         horizontalResolution 20
         fieldOfView 0.7854

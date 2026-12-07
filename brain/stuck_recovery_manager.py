@@ -353,11 +353,19 @@ class StuckRecoveryManager:
                 return False
 
         if isinstance(cached_tofs, dict):
+            # At 12.0 deg outwards, ch 1 (left_15.4deg) and ch 9 (right_15.4deg) cover dead-center straight ahead.
+            # Fall back to 4.1deg only for partial/legacy unit-test dicts lacking 15.4deg keys.
             f_vals = [
                 float(cached_tofs[k])
-                for k in ("tof_front_left_4.1deg", "tof_front_right_4.1deg")
+                for k in ("tof_front_left_15.4deg", "tof_front_right_15.4deg")
                 if k in cached_tofs and _is_valid(cached_tofs[k])
             ]
+            if not f_vals and not any(k in cached_tofs for k in ("tof_front_left_15.4deg", "tof_front_right_15.4deg")):
+                f_vals = [
+                    float(cached_tofs[k])
+                    for k in ("tof_front_left_4.1deg", "tof_front_right_4.1deg")
+                    if k in cached_tofs and _is_valid(cached_tofs[k])
+                ]
             d_str = min(f_vals) if f_vals else TOF_MAX_RANGE_M
             l_v = [float(v) for k, v in cached_tofs.items() if cls._is_sensor_left(k) and _is_valid(v)]
             r_v = [float(v) for k, v in cached_tofs.items() if cls._is_sensor_right(k) and _is_valid(v)]

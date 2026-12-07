@@ -452,9 +452,11 @@ class AutonomousBrain:
                 else:
                     clean_tofs[name] = max(MIN_TOF_PHYSICAL_M, min(TOF_MAX_RANGE_M, val))
 
+        # At 12.0 deg outwards, ch 1 (left_15.4deg: -0.75..+10.5 deg) and ch 9 (right_15.4deg: -10.5..+0.75 deg)
+        # are the center-crossing straight-ahead zones (ch 0/8 point outwards at +/-6.4 deg).
         _f_vals = [
-            clean_tofs.get("tof_front_left_4.1deg", TOF_MAX_RANGE_M),
-            clean_tofs.get("tof_front_right_4.1deg", TOF_MAX_RANGE_M),
+            clean_tofs.get("tof_front_left_15.4deg", TOF_MAX_RANGE_M),
+            clean_tofs.get("tof_front_right_15.4deg", TOF_MAX_RANGE_M),
         ]
         _valid_f = [v for v in _f_vals if v > 0.0]
         f_tof = min(_valid_f) if _valid_f else TOF_MAX_RANGE_M

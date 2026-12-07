@@ -1566,24 +1566,24 @@
 
     // 16-Channel Physical ToF Sensor Mounting Poses (only_front_tofs.proto / planner_gui.py)
     const FRONT_TOF_SENSOR_RIG = [
-      // Front-Left Array (cross-pointing Right)
-      { name: "tof_front_left_4.1deg", sx: -0.058, sy: 0.092, heading: 1.5512, label: "FL 1.1°" },
-      { name: "tof_front_left_15.4deg", sx: -0.058, sy: 0.092, heading: 1.3548, label: "FL 12.4°" },
-      { name: "tof_front_left_26.6deg", sx: -0.058, sy: 0.092, heading: 1.1585, label: "FL 23.6°" },
-      { name: "tof_front_left_37.9deg", sx: -0.058, sy: 0.092, heading: 0.9621, label: "FL 34.9°" },
-      { name: "tof_front_left_49.1deg", sx: -0.057, sy: 0.090, heading: 0.7658, label: "FL 46.1°" },
-      { name: "tof_front_left_60.4deg", sx: -0.057, sy: 0.090, heading: 0.5694, label: "FL 57.4°" },
-      { name: "tof_front_left_71.6deg", sx: -0.057, sy: 0.090, heading: 0.3731, label: "FL 68.6°" },
-      { name: "tof_front_left_82.9deg", sx: -0.057, sy: 0.090, heading: 0.1767, label: "FL 79.9°" },
-      // Front-Right Array (cross-pointing Left)
-      { name: "tof_front_right_4.1deg", sx: 0.058, sy: 0.092, heading: 1.5904, label: "FR 1.1°" },
-      { name: "tof_front_right_15.4deg", sx: 0.058, sy: 0.092, heading: 1.7868, label: "FR 12.4°" },
-      { name: "tof_front_right_26.6deg", sx: 0.058, sy: 0.092, heading: 1.9831, label: "FR 23.6°" },
-      { name: "tof_front_right_37.9deg", sx: 0.058, sy: 0.092, heading: 2.1795, label: "FR 34.9°" },
-      { name: "tof_front_right_49.1deg", sx: 0.057, sy: 0.090, heading: 2.3758, label: "FR 46.1°" },
-      { name: "tof_front_right_60.4deg", sx: 0.057, sy: 0.090, heading: 2.5722, label: "FR 57.4°" },
-      { name: "tof_front_right_71.6deg", sx: 0.057, sy: 0.090, heading: 2.7685, label: "FR 68.6°" },
-      { name: "tof_front_right_82.9deg", sx: 0.057, sy: 0.090, heading: 2.9649, label: "FR 79.9°" }
+      // Front-Left Array (cross-pointing Right, rotated 12.0 deg outwards)
+      { name: "tof_front_left_4.1deg", sx: -0.058, sy: 0.092, heading: 1.6821, label: "FL -6.4°" },
+      { name: "tof_front_left_15.4deg", sx: -0.058, sy: 0.092, heading: 1.4857, label: "FL 4.9°" },
+      { name: "tof_front_left_26.6deg", sx: -0.058, sy: 0.092, heading: 1.2894, label: "FL 16.1°" },
+      { name: "tof_front_left_37.9deg", sx: -0.058, sy: 0.092, heading: 1.0930, label: "FL 27.4°" },
+      { name: "tof_front_left_49.1deg", sx: -0.057, sy: 0.090, heading: 0.8967, label: "FL 38.6°" },
+      { name: "tof_front_left_60.4deg", sx: -0.057, sy: 0.090, heading: 0.7003, label: "FL 49.9°" },
+      { name: "tof_front_left_71.6deg", sx: -0.057, sy: 0.090, heading: 0.5040, label: "FL 61.1°" },
+      { name: "tof_front_left_82.9deg", sx: -0.057, sy: 0.090, heading: 0.3076, label: "FL 72.4°" },
+      // Front-Right Array (cross-pointing Left, rotated 12.0 deg outwards)
+      { name: "tof_front_right_4.1deg", sx: 0.058, sy: 0.092, heading: 1.4595, label: "FR -6.4°" },
+      { name: "tof_front_right_15.4deg", sx: 0.058, sy: 0.092, heading: 1.6559, label: "FR 4.9°" },
+      { name: "tof_front_right_26.6deg", sx: 0.058, sy: 0.092, heading: 1.8522, label: "FR 16.1°" },
+      { name: "tof_front_right_37.9deg", sx: 0.058, sy: 0.092, heading: 2.0486, label: "FR 27.4°" },
+      { name: "tof_front_right_49.1deg", sx: 0.057, sy: 0.090, heading: 2.2449, label: "FR 38.6°" },
+      { name: "tof_front_right_60.4deg", sx: 0.057, sy: 0.090, heading: 2.4413, label: "FR 49.9°" },
+      { name: "tof_front_right_71.6deg", sx: 0.057, sy: 0.090, heading: 2.6376, label: "FR 61.1°" },
+      { name: "tof_front_right_82.9deg", sx: 0.057, sy: 0.090, heading: 2.8340, label: "FR 72.4°" }
     ];
 
     // Offscreen canvas for pixel-exact costmap probability & C-space rendering

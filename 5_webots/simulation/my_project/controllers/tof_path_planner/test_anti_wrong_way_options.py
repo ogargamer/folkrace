@@ -766,7 +766,19 @@ def test_regression_fixes():
         f"CORRECTIVE_180[REVERSE] stall with blocked front must enter WIGGLE_ESCAPE, got {rec_180_wig.state}"
     )
 
-    print("  -> Regression Fixes (R1-R11): PASSED")
+    # R12: 12.0 deg outwards pod geometry — dead-center obstacle sits in ch 1 / ch 9 (15.4deg), not ch 0 / ch 8 (4.1deg)
+    tofs_center_pillar = {
+        "tof_front_left_4.1deg": 2.40,
+        "tof_front_left_15.4deg": 0.14,
+        "tof_front_right_4.1deg": 2.40,
+        "tof_front_right_15.4deg": 0.14,
+    }
+    summary_12 = StuckRecoveryManager.parse_cached_tofs(tofs_center_pillar)
+    assert abs(summary_12.d_straight - 0.14) < 1e-6, (
+        f"Dead-center obstacle on 15.4deg missed in d_straight: got {summary_12.d_straight}"
+    )
+
+    print("  -> Regression Fixes (R1-R12): PASSED")
 
 
 if __name__ == "__main__":

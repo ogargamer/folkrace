@@ -53,28 +53,28 @@ def wrap_to_pi(angle_rad: float) -> float:
 
 # 16-Channel Physical ToF Sensor Mounting Poses (only_front_tofs.proto)
 FRONT_TOF_SENSOR_RIG = [
-    # Front-Left Array (cross-pointing Right, rotated 3 deg outwards)
-    # Leftmost ToF (pointing straight and right, zones 1.1 deg to 34.9 deg)
-    ("tof_front_left_4.1deg",  -0.058, 0.092, 1.5512, "FL 1.1°"),
-    ("tof_front_left_15.4deg", -0.058, 0.092, 1.3548, "FL 12.4°"),
-    ("tof_front_left_26.6deg", -0.058, 0.092, 1.1585, "FL 23.6°"),
-    ("tof_front_left_37.9deg", -0.058, 0.092, 0.9621, "FL 34.9°"),
-    # Left ToF (pointing right, zones 46.1 deg to 79.9 deg)
-    ("tof_front_left_49.1deg", -0.057, 0.090, 0.7658, "FL 46.1°"),
-    ("tof_front_left_60.4deg", -0.057, 0.090, 0.5694, "FL 57.4°"),
-    ("tof_front_left_71.6deg", -0.057, 0.090, 0.3731, "FL 68.6°"),
-    ("tof_front_left_82.9deg", -0.057, 0.090, 0.1767, "FL 79.9°"),
-    # Front-Right Array (cross-pointing Left, mirrored along Y axis, rotated 3 deg outwards)
-    # Rightmost ToF (pointing straight and left, zones 1.1 deg to 34.9 deg)
-    ("tof_front_right_4.1deg",   0.058, 0.092, 1.5904, "FR 1.1°"),
-    ("tof_front_right_15.4deg",  0.058, 0.092, 1.7868, "FR 12.4°"),
-    ("tof_front_right_26.6deg",  0.058, 0.092, 1.9831, "FR 23.6°"),
-    ("tof_front_right_37.9deg",  0.058, 0.092, 2.1795, "FR 34.9°"),
-    # Right ToF (pointing left, zones 46.1 deg to 79.9 deg)
-    ("tof_front_right_49.1deg",  0.057, 0.090, 2.3758, "FR 46.1°"),
-    ("tof_front_right_60.4deg",  0.057, 0.090, 2.5722, "FR 57.4°"),
-    ("tof_front_right_71.6deg",  0.057, 0.090, 2.7685, "FR 68.6°"),
-    ("tof_front_right_82.9deg",  0.057, 0.090, 2.9649, "FR 79.9°"),
+    # Front-Left Array (cross-pointing Right, rotated 12.0 deg outwards)
+    # Leftmost ToF (zones -6.4 deg to +27.4 deg)
+    ("tof_front_left_4.1deg",  -0.058, 0.092, 1.6821, "FL -6.4°"),
+    ("tof_front_left_15.4deg", -0.058, 0.092, 1.4857, "FL 4.9°"),
+    ("tof_front_left_26.6deg", -0.058, 0.092, 1.2894, "FL 16.1°"),
+    ("tof_front_left_37.9deg", -0.058, 0.092, 1.0930, "FL 27.4°"),
+    # Left ToF (pointing right, zones +38.6 deg to +72.4 deg)
+    ("tof_front_left_49.1deg", -0.057, 0.090, 0.8967, "FL 38.6°"),
+    ("tof_front_left_60.4deg", -0.057, 0.090, 0.7003, "FL 49.9°"),
+    ("tof_front_left_71.6deg", -0.057, 0.090, 0.5040, "FL 61.1°"),
+    ("tof_front_left_82.9deg", -0.057, 0.090, 0.3076, "FL 72.4°"),
+    # Front-Right Array (cross-pointing Left, mirrored along Y axis, rotated 12.0 deg outwards)
+    # Rightmost ToF (zones +6.4 deg to -27.4 deg)
+    ("tof_front_right_4.1deg",   0.058, 0.092, 1.4595, "FR -6.4°"),
+    ("tof_front_right_15.4deg",  0.058, 0.092, 1.6559, "FR 4.9°"),
+    ("tof_front_right_26.6deg",  0.058, 0.092, 1.8522, "FR 16.1°"),
+    ("tof_front_right_37.9deg",  0.058, 0.092, 2.0486, "FR 27.4°"),
+    # Right ToF (pointing left, zones -38.6 deg to -72.4 deg)
+    ("tof_front_right_49.1deg",  0.057, 0.090, 2.2449, "FR 38.6°"),
+    ("tof_front_right_60.4deg",  0.057, 0.090, 2.4413, "FR 49.9°"),
+    ("tof_front_right_71.6deg",  0.057, 0.090, 2.6376, "FR 61.1°"),
+    ("tof_front_right_82.9deg",  0.057, 0.090, 2.8340, "FR 72.4°"),
 ]
 
 

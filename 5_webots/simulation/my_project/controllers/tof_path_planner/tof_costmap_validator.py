@@ -22,28 +22,28 @@ class ToFSensor:
     max_range: float = 2.40
 
 SENSOR_RIG = [
-    # Front-Left Array (cross-pointing Right, rotated 3 deg outwards)
-    # Leftmost ToF (pointing straight and right, zones 1.1 deg to 34.9 deg)
-    ToFSensor("tof_front_left_4.1deg",  -0.058, 0.092, 1.5512),
-    ToFSensor("tof_front_left_15.4deg", -0.058, 0.092, 1.3548),
-    ToFSensor("tof_front_left_26.6deg", -0.058, 0.092, 1.1585),
-    ToFSensor("tof_front_left_37.9deg", -0.058, 0.092, 0.9621),
-    # Left ToF (pointing right, zones 46.1 deg to 79.9 deg)
-    ToFSensor("tof_front_left_49.1deg", -0.057, 0.090, 0.7658),
-    ToFSensor("tof_front_left_60.4deg", -0.057, 0.090, 0.5694),
-    ToFSensor("tof_front_left_71.6deg", -0.057, 0.090, 0.3731),
-    ToFSensor("tof_front_left_82.9deg", -0.057, 0.090, 0.1767),
-    # Front-Right Array (cross-pointing Left, mirrored along Y axis, rotated 3 deg outwards)
-    # Rightmost ToF (pointing straight and left, zones 1.1 deg to 34.9 deg)
-    ToFSensor("tof_front_right_4.1deg",   0.058, 0.092, 1.5904),
-    ToFSensor("tof_front_right_15.4deg",  0.058, 0.092, 1.7868),
-    ToFSensor("tof_front_right_26.6deg",  0.058, 0.092, 1.9831),
-    ToFSensor("tof_front_right_37.9deg",  0.058, 0.092, 2.1795),
-    # Right ToF (pointing left, zones 46.1 deg to 79.9 deg)
-    ToFSensor("tof_front_right_49.1deg",  0.057, 0.090, 2.3758),
-    ToFSensor("tof_front_right_60.4deg",  0.057, 0.090, 2.5722),
-    ToFSensor("tof_front_right_71.6deg",  0.057, 0.090, 2.7685),
-    ToFSensor("tof_front_right_82.9deg",  0.057, 0.090, 2.9649),
+    # Front-Left Array (cross-pointing Right, rotated 12.0 deg outwards)
+    # Leftmost ToF (zones -6.4 deg to +27.4 deg)
+    ToFSensor("tof_front_left_4.1deg",  -0.058, 0.092, 1.6821),
+    ToFSensor("tof_front_left_15.4deg", -0.058, 0.092, 1.4857),
+    ToFSensor("tof_front_left_26.6deg", -0.058, 0.092, 1.2894),
+    ToFSensor("tof_front_left_37.9deg", -0.058, 0.092, 1.0930),
+    # Left ToF (pointing right, zones +38.6 deg to +72.4 deg)
+    ToFSensor("tof_front_left_49.1deg", -0.057, 0.090, 0.8967),
+    ToFSensor("tof_front_left_60.4deg", -0.057, 0.090, 0.7003),
+    ToFSensor("tof_front_left_71.6deg", -0.057, 0.090, 0.5040),
+    ToFSensor("tof_front_left_82.9deg", -0.057, 0.090, 0.3076),
+    # Front-Right Array (cross-pointing Left, mirrored along Y axis, rotated 12.0 deg outwards)
+    # Rightmost ToF (zones +6.4 deg to -27.4 deg)
+    ToFSensor("tof_front_right_4.1deg",   0.058, 0.092, 1.4595),
+    ToFSensor("tof_front_right_15.4deg",  0.058, 0.092, 1.6559),
+    ToFSensor("tof_front_right_26.6deg",  0.058, 0.092, 1.8522),
+    ToFSensor("tof_front_right_37.9deg",  0.058, 0.092, 2.0486),
+    # Right ToF (pointing left, zones -38.6 deg to -72.4 deg)
+    ToFSensor("tof_front_right_49.1deg",  0.057, 0.090, 2.2449),
+    ToFSensor("tof_front_right_60.4deg",  0.057, 0.090, 2.4413),
+    ToFSensor("tof_front_right_71.6deg",  0.057, 0.090, 2.6376),
+    ToFSensor("tof_front_right_82.9deg",  0.057, 0.090, 2.8340),
 ]
 
 

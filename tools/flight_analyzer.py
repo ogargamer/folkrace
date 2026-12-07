@@ -47,22 +47,22 @@ from debug_recorder import (  # noqa: E402
 # Exact 16-channel cross-eyed VL53L8CX mounting geometry from brain/tof_gap_scout.py
 # Format: (sensor_name, mount_x_m, mount_y_m, heading_rad)  [+X right, +Y forward]
 FRONT_TOF_SENSOR_RIG: List[Tuple[str, float, float, float]] = [
-    ("tof_front_left_4.1deg",   -0.058, 0.092, 1.5512),
-    ("tof_front_left_15.4deg",  -0.058, 0.092, 1.3548),
-    ("tof_front_left_26.6deg",  -0.058, 0.092, 1.1585),
-    ("tof_front_left_37.9deg",  -0.058, 0.092, 0.9621),
-    ("tof_front_left_49.1deg",  -0.057, 0.090, 0.7658),
-    ("tof_front_left_60.4deg",  -0.057, 0.090, 0.5694),
-    ("tof_front_left_71.6deg",  -0.057, 0.090, 0.3731),
-    ("tof_front_left_82.9deg",  -0.057, 0.090, 0.1767),
-    ("tof_front_right_4.1deg",   0.058, 0.092, 1.5904),
-    ("tof_front_right_15.4deg",  0.058, 0.092, 1.7868),
-    ("tof_front_right_26.6deg",  0.058, 0.092, 1.9831),
-    ("tof_front_right_37.9deg",  0.058, 0.092, 2.1795),
-    ("tof_front_right_49.1deg",  0.057, 0.090, 2.3758),
-    ("tof_front_right_60.4deg",  0.057, 0.090, 2.5722),
-    ("tof_front_right_71.6deg",  0.057, 0.090, 2.7685),
-    ("tof_front_right_82.9deg",  0.057, 0.090, 2.9649),
+    ("tof_front_left_4.1deg",   -0.058, 0.092, 1.6821),
+    ("tof_front_left_15.4deg",  -0.058, 0.092, 1.4857),
+    ("tof_front_left_26.6deg",  -0.058, 0.092, 1.2894),
+    ("tof_front_left_37.9deg",  -0.058, 0.092, 1.0930),
+    ("tof_front_left_49.1deg",  -0.057, 0.090, 0.8967),
+    ("tof_front_left_60.4deg",  -0.057, 0.090, 0.7003),
+    ("tof_front_left_71.6deg",  -0.057, 0.090, 0.5040),
+    ("tof_front_left_82.9deg",  -0.057, 0.090, 0.3076),
+    ("tof_front_right_4.1deg",   0.058, 0.092, 1.4595),
+    ("tof_front_right_15.4deg",  0.058, 0.092, 1.6559),
+    ("tof_front_right_26.6deg",  0.058, 0.092, 1.8522),
+    ("tof_front_right_37.9deg",  0.058, 0.092, 2.0486),
+    ("tof_front_right_49.1deg",  0.057, 0.090, 2.2449),
+    ("tof_front_right_60.4deg",  0.057, 0.090, 2.4413),
+    ("tof_front_right_71.6deg",  0.057, 0.090, 2.6376),
+    ("tof_front_right_82.9deg",  0.057, 0.090, 2.8340),
 ]
 
 TOF_SENSOR_NAMES = [s[0] for s in FRONT_TOF_SENSOR_RIG]
