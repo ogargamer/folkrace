@@ -25,14 +25,14 @@
 // --- STM32 Motor Controller #1: Front Axle (M1 FL, M2 FR) ---
 #define STM32_1_UART_NUM         1
 #define STM32_1_UART_BAUD        921600
-#define STM32_1_UART_TX_PIN      17  // ESP32 TX -> STM32 Front PA10 RX
-#define STM32_1_UART_RX_PIN      18  // ESP32 RX <- STM32 Front PA9 TX
+#define STM32_1_UART_TX_PIN      18  // ESP32 TX -> STM32 Front PA10 RX
+#define STM32_1_UART_RX_PIN      17  // ESP32 RX <- STM32 Front PA9 TX
 
 // --- STM32 Motor Controller #2: Rear Axle (M1 RL, M2 RR) ---
 #define STM32_2_UART_NUM         2
 #define STM32_2_UART_BAUD        921600
-#define STM32_2_UART_TX_PIN      15  // ESP32 TX -> STM32 Rear PA10 RX
-#define STM32_2_UART_RX_PIN      16  // ESP32 RX <- STM32 Rear PA9 TX
+#define STM32_2_UART_TX_PIN      16  // ESP32 TX -> STM32 Rear PA10 RX
+#define STM32_2_UART_RX_PIN      15  // ESP32 RX <- STM32 Rear PA9 TX
 
 // --- Raspberry Pi 4 Telemetry Link (Direct USB Serial Cable) ---
 #define PI_UART_BAUD             921600

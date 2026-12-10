@@ -73,12 +73,12 @@ ALLOCATION = {
     "SERVO_ACKERMANN_PWM":  {"gpio": 21, "dir": "OUT", "bus": "LEDC",      "target": "Steering Servo PWM (Signal)"},
 
     # STM32 Motor Controller 1 Link (Front Axle) -- Header J1 Pins 10-11 (Full Duplex)
-    "STM32_1_UART_TX":      {"gpio": 17, "dir": "OUT", "bus": "UART1",     "target": "STM32 #1 PA10 (RX)"},
-    "STM32_1_UART_RX":      {"gpio": 18, "dir": "IN",  "bus": "UART1",     "target": "STM32 #1 PA9 (TX)"},
+    "STM32_1_UART_TX":      {"gpio": 18, "dir": "OUT", "bus": "UART1",     "target": "STM32 #1 PA10 (RX)"},
+    "STM32_1_UART_RX":      {"gpio": 17, "dir": "IN",  "bus": "UART1",     "target": "STM32 #1 PA9 (TX)"},
 
     # STM32 Motor Controller 2 Link (Rear Axle) -- Header J1 Pins 8-9 (Full Duplex)
-    "STM32_2_UART_TX":      {"gpio": 15, "dir": "OUT", "bus": "UART2",     "target": "STM32 #2 PA10 (RX)"},
-    "STM32_2_UART_RX":      {"gpio": 16, "dir": "IN",  "bus": "UART2",     "target": "STM32 #2 PA9 (TX)"},
+    "STM32_2_UART_TX":      {"gpio": 16, "dir": "OUT", "bus": "UART2",     "target": "STM32 #2 PA10 (RX)"},
+    "STM32_2_UART_RX":      {"gpio": 15, "dir": "IN",  "bus": "UART2",     "target": "STM32 #2 PA9 (TX)"},
 
     # Raspberry Pi 4 Host Telemetry Link (Via Direct USB Cable to Pi 4 USB Port)
     # Onboard USB-to-UART bridge wires GPIO 43/44 internally to USB connector (0 header jumpers needed)

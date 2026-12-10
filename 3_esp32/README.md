@@ -80,10 +80,10 @@ flowchart TD
 ### Hardware Pinout (ESP32-S3 DevKitC-1)
 | Function | GPIO Pin | Connected Device / Role | Notes |
 | :--- | :--- | :--- | :--- |
-| **STM32 UART 1 TX** | GPIO 17 | STM32 Front PA10 RX | Motor target velocity packets (921,600 baud) |
-| **STM32 UART 1 RX** | GPIO 18 | STM32 Front PA9 TX | Motor actual RPM telemetry packets |
-| **STM32 UART 2 TX** | GPIO 15 | STM32 Rear PA10 RX | Motor target velocity packets (921,600 baud) |
-| **STM32 UART 2 RX** | GPIO 16 | STM32 Rear PA9 TX | Motor actual RPM telemetry packets |
+| **STM32 UART 1 TX** | GPIO 18 | STM32 Front PA10 RX | Motor target velocity packets (921,600 baud) |
+| **STM32 UART 1 RX** | GPIO 17 | STM32 Front PA9 TX | Motor actual RPM telemetry packets |
+| **STM32 UART 2 TX** | GPIO 16 | STM32 Rear PA10 RX | Motor target velocity packets (921,600 baud) |
+| **STM32 UART 2 RX** | GPIO 15 | STM32 Rear PA9 TX | Motor actual RPM telemetry packets |
 | **Host Link (Pi 4)** | USB Port | Raspberry Pi 4 USB Port | Direct USB Cable (Serial CDC / UART0 @ 921.6k) |
 | **IMU SPI SCK** | GPIO 12 | BNO08x SCK | Dedicated IMU SPI Clock (Header J1 Pin 18) |
 | **IMU SPI MOSI** | GPIO 11 | BNO08x MOSI / DI | IMU SPI Data In (Header J1 Pin 17) |
