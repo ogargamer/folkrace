@@ -778,7 +778,82 @@ def test_regression_fixes():
         f"Dead-center obstacle on 15.4deg missed in d_straight: got {summary_12.d_straight}"
     )
 
-    print("  -> Regression Fixes (R1-R12): PASSED")
+    # R13: Close left-front corner obstacle (< 0.05m on L0..L5 before x=0 crossover) must ONLY pin left, NOT right!
+    tofs_left_corner_touch = {
+        "tof_front_left_4.1deg": 0.028,
+        "tof_front_left_15.4deg": 0.028,
+        "tof_front_left_26.6deg": 0.029,
+        "tof_front_left_37.9deg": 0.032,
+        "tof_front_left_49.1deg": 0.038,
+        "tof_front_left_60.4deg": 0.047,
+        "tof_front_left_71.6deg": 2.40,
+        "tof_front_left_82.9deg": 2.40,
+        "tof_front_right_4.1deg": 2.40,
+        "tof_front_right_15.4deg": 2.40,
+        "tof_front_right_26.6deg": 2.40,
+        "tof_front_right_37.9deg": 2.40,
+        "tof_front_right_49.1deg": 2.40,
+        "tof_front_right_60.4deg": 2.40,
+        "tof_front_right_71.6deg": 2.40,
+        "tof_front_right_82.9deg": 0.099,
+    }
+    sum_lc = StuckRecoveryManager.parse_cached_tofs(tofs_left_corner_touch)
+    assert sum_lc.min_l <= 0.035 and sum_lc.min_r > 1.0, (
+        f"Left corner touch falsely bled into min_r! min_l={sum_lc.min_l:.3f}, min_r={sum_lc.min_r:.3f}"
+    )
+    is_lp_lc, is_rp_lc = rec_stall.evaluate_pinned_state(None, None, tofs_left_corner_touch)
+    assert is_lp_lc is True and is_rp_lc is False, (
+        f"Left corner touch must pin ONLY left, got L={is_lp_lc}, R={is_rp_lc}"
+    )
+    open_dir_lc = StuckRecoveryManager.resolve_open_side((0.50, 0.50, 0.50), cached_tofs=tofs_left_corner_touch)
+    assert open_dir_lc == -1.0, f"Left corner touch must resolve open side Right (-1.0), got {open_dir_lc}"
+
+    # R14: Mid-range front-left rival hitting L1 at 0.38m (before 0.68m x=0 crossover) must count as LEFT, not RIGHT
+    tofs_mid_left = {k: 2.40 for k in tofs_left_corner_touch}
+    tofs_mid_left["tof_front_left_15.4deg"] = 0.38
+    sum_ml = StuckRecoveryManager.parse_cached_tofs(tofs_mid_left)
+    assert abs(sum_ml.min_l - 0.38) < 1e-6 and sum_ml.min_r > 2.0, (
+        f"Mid-range L1 hit at 0.38m misclassified to right! min_l={sum_ml.min_l:.3f}, min_r={sum_ml.min_r:.3f}"
+    )
+
+    # R15: C++ SmD_Cone smooth cone-normalized x_end side_diff steers right away from close front-left obstacle,
+    # mirrors cleanly to left for a front-right obstacle, and produces zero bias on offline L1=0.0 sentinel.
+    from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap
+    cm_r15 = CppSmartHybridCostmap()
+    tofs_fl_obs = {k: 2.40 for k in tofs_left_corner_touch}
+    tofs_fl_obs["tof_front_left_4.1deg"] = 0.38
+    tofs_fl_obs["tof_front_left_15.4deg"] = 0.38
+    cm_r15.process_tof_frame(tofs_fl_obs, need_prob_map=False, need_unknown_mask=False)
+    tgts_fl = cm_r15.scout_gaps_native(max_lookahead_m=2.30, w_side_clearance=6.0)
+    assert tgts_fl and tgts_fl[0][0] > 0.05, (
+        f"SmD_Cone should bias target RIGHT (+X) for close front-left obstacle at 0.38m, got tx={tgts_fl[0][0]:.3f}"
+    )
+    tofs_fr_obs = {k: 2.40 for k in tofs_left_corner_touch}
+    tofs_fr_obs["tof_front_right_4.1deg"] = 0.38
+    tofs_fr_obs["tof_front_right_15.4deg"] = 0.38
+    cm_r15.process_tof_frame(tofs_fr_obs, need_prob_map=False, need_unknown_mask=False)
+    tgts_fr = cm_r15.scout_gaps_native(max_lookahead_m=2.30, w_side_clearance=6.0)
+    assert tgts_fr and tgts_fr[0][0] < -0.05, (
+        f"SmD_Cone should bias target LEFT (-X) for close front-right obstacle at 0.38m, got tx={tgts_fr[0][0]:.3f}"
+    )
+    # Single close L1-only hit at 0.38m (before 0.68m x=0 crossover) also biases RIGHT (fixes Stat8v8 inversion!)
+    cm_r15.process_tof_frame(tofs_mid_left, need_prob_map=False, need_unknown_mask=False)
+    tgts_l1_only = cm_r15.scout_gaps_native(max_lookahead_m=2.30, w_side_clearance=6.0)
+    assert tgts_l1_only and tgts_l1_only[0][0] > 0.05, (
+        f"SmD_Cone must bias target RIGHT (+X) on L1-only hit at 0.38m, got tx={tgts_l1_only[0][0]:.3f}"
+    )
+    tofs_all_open = {k: 2.40 for k in tofs_left_corner_touch}
+    cm_r15.process_tof_frame(tofs_all_open, need_prob_map=False, need_unknown_mask=False)
+    tgts_open = cm_r15.scout_gaps_native(max_lookahead_m=2.30, w_side_clearance=6.0)
+    tofs_open_off = dict(tofs_all_open)
+    tofs_open_off["tof_front_left_15.4deg"] = 0.0  # Offline sensor sentinel
+    cm_r15.process_tof_frame(tofs_open_off, need_prob_map=False, need_unknown_mask=False)
+    tgts_off = cm_r15.scout_gaps_native(max_lookahead_m=2.30, w_side_clearance=6.0)
+    assert tgts_off and abs(tgts_off[0][0] - tgts_open[0][0]) < 1e-4, (
+        f"SmD_Cone should match open baseline when L1 is offline (0.0): open={tgts_open[0][0]:.3f}, off={tgts_off[0][0]:.3f}"
+    )
+
+    print("  -> Regression Fixes (R1-R15): PASSED")
 
 
 if __name__ == "__main__":

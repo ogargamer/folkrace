@@ -224,6 +224,21 @@ FLOW_KNOWN_GRIP_BOOST: float = 0.0                            # Open-corridor kn
 FLOW_TANGENT_GAIN: float = 0.0                                # Hermite guide-spline turn-in tangent rotation [0, 0.65]
 FLOW_LEAD_S: float = 0.0                                      # Speed-adaptive lookahead lead time [0, 0.35 s]
 
+# 5.7 Emergency Safety Shield V2 Parameters
+SHIELD_MODE: int = 2                                          # 0=OFF, 1=LEGACY, 2=V2
+SHIELD_CHECK_HORIZON_S: float = 0.14                          # Base MPC trajectory collision-check horizon (s)
+SHIELD_SPEED_HORIZON_GAIN: float = 0.018                      # Extra check horizon (s) per m/s above 1.5 m/s
+SHIELD_EVADE_HORIZON_S: float = 0.15                          # Base evasion rollout horizon (s)
+SHIELD_SKIP_S_M: float = 0.070                                # Initial arc-length skip (m) for side-wall inflation grace
+SHIELD_MID_STEER_FRAC: float = 0.55                           # Moderate-steer evasion fraction of MAX_STEERING_RAD
+SHIELD_BRAKE_SCALE: float = 0.82                              # Gentle evasion speed scale factor
+SHIELD_MIN_ESCAPE_FRAC: float = 0.58                          # Min survival fraction for partial escape before reverse
+SHIELD_BUMPER_OFFSET_M: float = 0.052                         # Forward bumper capsule probe offset (m)
+SHIELD_MAX_CHECK_DIST_M: float = 0.41                         # Max arc-length (m) checked along best_line (prevents 90-deg corner overshoot)
+SHIELD_REV_DIST_M: float = 0.22                               # Min forward clearance (m) below which all-blocked can reverse
+SHIELD_ALT_ARBITRATION: int = 1                               # 1=prefer shield-safer solver in dual-path arbitration
+SHIELD_REV_CONFIRM_FRAMES: int = 2                            # Consecutive reverse frames required when f_tof >= 0.24m & v >= 0.80m/s
+
 
 # ==============================================================================
 # 6. NON-BLOCKING STUCK & REVERSE RECOVERY MANAGER
@@ -394,6 +409,19 @@ def _apply_best_genome_overrides() -> None:
         "flow_known_grip_boost": ("FLOW_KNOWN_GRIP_BOOST", float),
         "flow_tangent_gain": ("FLOW_TANGENT_GAIN", float),
         "flow_lead_s": ("FLOW_LEAD_S", float),
+        "shield_mode": ("SHIELD_MODE", int),
+        "shield_check_horizon_s": ("SHIELD_CHECK_HORIZON_S", float),
+        "shield_speed_horizon_gain": ("SHIELD_SPEED_HORIZON_GAIN", float),
+        "shield_evade_horizon_s": ("SHIELD_EVADE_HORIZON_S", float),
+        "shield_skip_s_m": ("SHIELD_SKIP_S_M", float),
+        "shield_mid_steer_frac": ("SHIELD_MID_STEER_FRAC", float),
+        "shield_brake_scale": ("SHIELD_BRAKE_SCALE", float),
+        "shield_min_escape_frac": ("SHIELD_MIN_ESCAPE_FRAC", float),
+        "shield_bumper_offset_m": ("SHIELD_BUMPER_OFFSET_M", float),
+        "shield_max_check_dist_m": ("SHIELD_MAX_CHECK_DIST_M", float),
+        "shield_rev_dist_m": ("SHIELD_REV_DIST_M", float),
+        "shield_alt_arbitration": ("SHIELD_ALT_ARBITRATION", int),
+        "shield_rev_confirm_frames": ("SHIELD_REV_CONFIRM_FRAMES", int),
         "recovery_steer_angle_rad": ("RECOVERY_STEER_ANGLE_RAD", float),
         "recovery_clearance_exit_m": ("RECOVERY_CLEARANCE_EXIT_M", float),
         "recovery_arc_lookahead_m": ("RECOVERY_ARC_LOOKAHEAD_M", float),

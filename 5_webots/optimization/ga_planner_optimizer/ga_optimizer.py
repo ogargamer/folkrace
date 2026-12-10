@@ -114,6 +114,21 @@ FLOW_FOCUSED_GENES: Tuple[str, ...] = (
     "q_cte",
 )
 
+SHIELD_FOCUSED_GENES: Tuple[str, ...] = (
+    "shield_check_horizon_s",
+    "shield_speed_horizon_gain",
+    "shield_evade_horizon_s",
+    "shield_skip_s_m",
+    "shield_mid_steer_frac",
+    "shield_brake_scale",
+    "shield_min_escape_frac",
+    "shield_bumper_offset_m",
+    "shield_max_check_dist_m",
+    "shield_rev_dist_m",
+    "shield_alt_arbitration",
+    "shield_rev_confirm_frames",
+)
+
 
 class CMAESOptimizerAdapter:
     """
@@ -913,6 +928,8 @@ if __name__ == "__main__":
     if args.active_genes and args.active_genes.lower() != "all":
         if args.active_genes.lower() == "flow":
             active_gene_list = list(FLOW_FOCUSED_GENES)
+        elif args.active_genes.lower() == "shield":
+            active_gene_list = list(SHIELD_FOCUSED_GENES)
         else:
             active_gene_list = [g.strip() for g in args.active_genes.split(",") if g.strip()]
 

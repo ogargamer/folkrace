@@ -175,6 +175,20 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     ("flow_known_grip_boost",    0.00,   0.35,  float,  0.00,   "Open-corridor known-track cornering grip multiplier"),
     ("flow_tangent_gain",        0.00,   0.65,  float,  0.00,   "Hermite guide-spline turn-in tangent rotation gain"),
     ("flow_lead_s",              0.00,   0.45,  float,  0.00,   "Speed-adaptive time-to-corner lookahead lead (s)"),
+    # Emergency Safety Shield V2 Parameters
+    ("shield_mode",               2.00,   2.00,    int,  2.00,   "Emergency Shield mode (0=OFF, 1=LEGACY, 2=V2)"),
+    ("shield_check_horizon_s",    0.10,   0.22,  float,  0.14,   "Base MPC trajectory collision-check horizon (s)"),
+    ("shield_speed_horizon_gain", 0.00,   0.045, float,  0.018,  "Extra check horizon (s) per m/s above 1.5 m/s"),
+    ("shield_evade_horizon_s",    0.12,   0.22,  float,  0.15,   "Base evasion rollout horizon (s)"),
+    ("shield_skip_s_m",           0.04,   0.095, float,  0.070,  "Initial arc-length skip (m) for side-wall inflation grace"),
+    ("shield_mid_steer_frac",     0.35,   0.80,  float,  0.55,   "Moderate-steer evasion fraction of MAX_STEERING_RAD"),
+    ("shield_brake_scale",        0.55,   0.95,  float,  0.82,   "Gentle evasion speed scale factor"),
+    ("shield_min_escape_frac",    0.35,   0.90,  float,  0.58,   "Min survival fraction for partial escape before reverse"),
+    ("shield_bumper_offset_m",    0.040,  0.075, float,  0.052,  "Forward bumper capsule probe offset (m)"),
+    ("shield_max_check_dist_m",   0.30,   0.55,  float,  0.41,   "Max arc-length (m) checked along best_line"),
+    ("shield_rev_dist_m",         0.14,   0.32,  float,  0.22,   "Forward clearance (m) below which all-blocked can reverse"),
+    ("shield_alt_arbitration",    0.00,   1.00,    int,  1.00,   "Prefer shield-safer solver in dual-path arbitration (0/1)"),
+    ("shield_rev_confirm_frames", 1.00,   4.00,    int,  2.00,   "Consecutive reverse frames required when f_tof >= 0.24m"),
 ]
 
 

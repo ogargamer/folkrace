@@ -65,6 +65,20 @@ except ImportError:
     )
 
 
+try:
+    from .tof_gap_scout import FRONT_TOF_SENSOR_RIG as _FRONT_TOF_SENSOR_RIG
+except ImportError:
+    from tof_gap_scout import FRONT_TOF_SENSOR_RIG as _FRONT_TOF_SENSOR_RIG
+
+# Precomputed (x0, cos_heading) lookup by sensor name and 16-ch index for geometric x_end side classification
+_TOF_GEOM_BY_NAME: Dict[str, Tuple[float, float]] = {
+    s[0]: (float(s[1]), math.cos(float(s[3]))) for s in _FRONT_TOF_SENSOR_RIG
+}
+_TOF_GEOM_LIST: Tuple[Tuple[float, float], ...] = tuple(
+    (float(s[1]), math.cos(float(s[3]))) for s in _FRONT_TOF_SENSOR_RIG
+)
+
+
 def wrap_to_pi(angle_rad: float) -> float:
     """Wraps an angle into [-pi, pi]."""
     return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
@@ -367,16 +381,57 @@ class StuckRecoveryManager:
                     if k in cached_tofs and _is_valid(cached_tofs[k])
                 ]
             d_str = min(f_vals) if f_vals else TOF_MAX_RANGE_M
-            l_v = [float(v) for k, v in cached_tofs.items() if cls._is_sensor_left(k) and _is_valid(v)]
-            r_v = [float(v) for k, v in cached_tofs.items() if cls._is_sensor_right(k) and _is_valid(v)]
-            all_v = [float(v) for v in cached_tofs.values() if _is_valid(v)]
+            # Classify known 16-ch rig sensors dynamically by physical hit coordinate x_end = x0 + r * cos(heading)
+            # so close-range hits (< 0.68m on L1/R1, < 0.21m on L2/R2, < 0.09m on outer zones) are attributed to the
+            # actual side of contact rather than the cross-pointing side.
+            l_v = []
+            r_v = []
+            all_v = []
+            for k, v in cached_tofs.items():
+                if not _is_valid(v):
+                    continue
+                fv = float(v)
+                all_v.append(fv)
+                geom = _TOF_GEOM_BY_NAME.get(k)
+                if geom is not None:
+                    x_end = geom[0] + fv * geom[1]
+                    if x_end < -0.005:
+                        l_v.append(fv)
+                    elif x_end > 0.005:
+                        r_v.append(fv)
+                    else:
+                        l_v.append(fv)
+                        r_v.append(fv)
+                else:
+                    if cls._is_sensor_left(k):
+                        l_v.append(fv)
+                    if cls._is_sensor_right(k):
+                        r_v.append(fv)
         else:
             vals = [float(v) for v in cached_tofs]
-            half = len(vals) // 2
-            l_v = [v for v in vals[:half] if _is_valid(v)]
-            r_v = [v for v in vals[half:] if _is_valid(v)]
             all_v = [v for v in vals if _is_valid(v)]
-            d_str = min(all_v) if all_v else TOF_MAX_RANGE_M
+            if len(vals) == len(_TOF_GEOM_LIST):
+                l_v = []
+                r_v = []
+                for idx, v in enumerate(vals):
+                    if not _is_valid(v):
+                        continue
+                    x0, cos_h = _TOF_GEOM_LIST[idx]
+                    x_end = x0 + v * cos_h
+                    if x_end < -0.005:
+                        l_v.append(v)
+                    elif x_end > 0.005:
+                        r_v.append(v)
+                    else:
+                        l_v.append(v)
+                        r_v.append(v)
+                f_vals = [vals[idx] for idx in (1, 9) if _is_valid(vals[idx])]
+                d_str = min(f_vals) if f_vals else (min(all_v) if all_v else TOF_MAX_RANGE_M)
+            else:
+                half = len(vals) // 2
+                l_v = [v for v in vals[:half] if _is_valid(v)]
+                r_v = [v for v in vals[half:] if _is_valid(v)]
+                d_str = min(all_v) if all_v else TOF_MAX_RANGE_M
 
         min_l = min(l_v) if l_v else TOF_MAX_RANGE_M
         min_r = min(r_v) if r_v else TOF_MAX_RANGE_M

@@ -119,6 +119,9 @@ _RIGHT_AZIMUTHS = (math.pi / 2.0) - _RIGHT_REL_ANGLES
 _RIGHT_COS = np.cos(_RIGHT_AZIMUTHS)
 _RIGHT_SIN = np.sin(_RIGHT_AZIMUTHS)
 
+# Precomputed (name, x0, cos_heading, max_range) for geometric left/right x_end classification
+_RIG_X0_COS = [(s[0], float(s[1]), math.cos(float(s[3])), float(s[4])) for s in FRONT_TOF_SENSOR_RIG]
+
 
 class ToFGapScout:
     """
@@ -278,6 +281,8 @@ class ToFGapScout:
             active_rig = FRONT_TOF_SENSOR_RIG
             for s_name, sx, sy, heading, max_range in active_rig:
                 raw_z = tof_readings.get(s_name, max_range)
+                if raw_z is None or raw_z <= 0.0 or math.isnan(raw_z):
+                    continue
                 z = min(max_range, max(0.10, raw_z))
                 cos_h = math.cos(heading)
                 sin_h = math.sin(heading)
@@ -408,25 +413,41 @@ class ToFGapScout:
             center_cands = [c["dist"] for c in candidates if abs(c["rel_angle"]) < math.radians(6)]
             d_center = max(center_cands) if center_cands else max_clear_dist
 
-        # Compute side clearance asymmetry from lateral and front ToF sensors (8 per side):
+        # Compute side clearance asymmetry matching C++ SmD_Cone:
+        # Cone-normalized smooth tanh(x_end / (0.04 + 0.06 * r)) clearance deficit
+        # with fixed symmetric denominator (C-infinity smooth, zero step jumps,
+        # exact mirror symmetry, fixes 12.0 deg cross-pod close-range inversion,
+        # skips offline <= 0.0 sensors).
         side_diff = 0.0
         if tof_readings:
             if any("front" in k for k in tof_readings):
-                # 16-channel array:
-                # Left-side openness: left front 4.1deg + right pod cross-pointing left 15.4deg to 82.9deg
-                left_keys = ["tof_front_left_4.1deg"] + [f"tof_front_right_{ang}deg" for ang in [15.4, 26.6, 37.9, 49.1, 60.4, 71.6, 82.9]]
-                # Right-side openness: right front 4.1deg + left pod cross-pointing right 15.4deg to 82.9deg
-                right_keys = ["tof_front_right_4.1deg"] + [f"tof_front_left_{ang}deg" for ang in [15.4, 26.6, 37.9, 49.1, 60.4, 71.6, 82.9]]
+                signed_def = 0.0
+                sum_r = 0.0
+                n_valid = 0
+                for s_name, sx, cos_h, max_r_s in _RIG_X0_COS:
+                    raw_val = tof_readings.get(s_name, max_r_s)
+                    if raw_val is None or raw_val <= 0.0 or math.isnan(raw_val) or math.isinf(raw_val):
+                        continue
+                    r_clamped = min(max_r_s, max(0.001, float(raw_val)))
+                    x_end = sx + r_clamped * cos_h
+                    sigma_x = 0.04 + 0.06 * r_clamped
+                    signed_def += math.tanh(x_end / sigma_x) * (max_r_s - r_clamped)
+                    sum_r += r_clamped
+                    n_valid += 1
+                if n_valid > 0:
+                    diff_m = signed_def / (0.5 * n_valid)
+                    mean_r = sum_r / n_valid
+                    side_diff = diff_m / max(0.25, mean_r)
             else:
                 left_keys = ["tof_fl_3", "tof_fr_0", "tof_fr_1", "tof_fr_2", "tof_bl_0", "tof_bl_1", "tof_bl_2", "tof_bl_3"]
                 right_keys = ["tof_fr_3", "tof_fl_0", "tof_fl_1", "tof_fl_2", "tof_br_0", "tof_br_1", "tof_br_2", "tof_br_3"]
-
-            l_vals = [tof_readings.get(k, TOF_MAX_RANGE_M) for k in left_keys]
-            r_vals = [tof_readings.get(k, TOF_MAX_RANGE_M) for k in right_keys]
-            l_total = sum(l_vals) / len(l_vals) if l_vals else TOF_MAX_RANGE_M
-            r_total = sum(r_vals) / len(r_vals) if r_vals else TOF_MAX_RANGE_M
-            denom = max(0.25, 0.5 * (l_total + r_total))
-            side_diff = (l_total - r_total) / denom
+                l_vals = [tof_readings.get(k, TOF_MAX_RANGE_M) for k in left_keys]
+                r_vals = [tof_readings.get(k, TOF_MAX_RANGE_M) for k in right_keys]
+                if l_vals and r_vals:
+                    l_total = sum(l_vals) / len(l_vals)
+                    r_total = sum(r_vals) / len(r_vals)
+                    denom = max(0.25, 0.5 * (l_total + r_total))
+                    side_diff = (l_total - r_total) / denom
 
         w_straight = self.w_align_straight
         straight_block_penalty = 0.0

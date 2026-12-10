@@ -16,6 +16,7 @@ import time
 import math
 import json
 import socket
+from collections import deque
 from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 
@@ -934,6 +935,25 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
             rm.corrective_align_rad = math.radians(float(eval_params["rec_180_align_deg"]))
         if "rec_180_early_exit_turn_deg" in eval_params:
             rm.corrective_early_exit_turn_rad = math.radians(float(eval_params["rec_180_early_exit_turn_deg"]))
+        if any(k.startswith("shield_") for k in eval_params):
+            pl = vehicle.planner
+            if hasattr(pl, "set_shield_params"):
+                pl.set_shield_params(
+                    shield_mode=int(eval_params.get("shield_mode", pl.shield_mode)),
+                    check_horizon_s=float(eval_params.get("shield_check_horizon_s", pl.shield_check_horizon_s)),
+                    speed_horizon_gain=float(eval_params.get("shield_speed_horizon_gain", pl.shield_speed_horizon_gain)),
+                    evade_horizon_s=float(eval_params.get("shield_evade_horizon_s", pl.shield_evade_horizon_s)),
+                    skip_s_m=float(eval_params.get("shield_skip_s_m", pl.shield_skip_s_m)),
+                    mid_steer_frac=float(eval_params.get("shield_mid_steer_frac", pl.shield_mid_steer_frac)),
+                    brake_scale=float(eval_params.get("shield_brake_scale", pl.shield_brake_scale)),
+                    min_escape_frac=float(eval_params.get("shield_min_escape_frac", pl.shield_min_escape_frac)),
+                    bumper_offset_m=float(eval_params.get("shield_bumper_offset_m", pl.shield_bumper_offset_m)),
+                    max_check_dist_m=float(eval_params.get("shield_max_check_dist_m", pl.shield_max_check_dist_m)),
+                    rev_dist_m=float(eval_params.get("shield_rev_dist_m", pl.shield_rev_dist_m)),
+                    alt_arbitration=int(eval_params.get("shield_alt_arbitration", pl.shield_alt_arbitration)),
+                )
+            if "shield_rev_confirm_frames" in eval_params:
+                vehicle.brain.shield_rev_confirm_frames = max(1, int(eval_params["shield_rev_confirm_frames"]))
 
     traj_csv = find_trajectory_csv()
     is_track_racing = ("track_racing" in world_tag)
@@ -1355,8 +1375,14 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         last_lap_num = 0
         last_lap_time_s = 0.50  # account for 0.50s physics warmup
         flow_confs: List[float] = []
+        planner_steps = 0
         shield_steps = 0
+        shield_episodes = 0
+        prev_shield_on = False
+        shield_breakdown: Dict[str, int] = {}
         recovery_steps = 0
+        near_wall_steps = 0
+        trace_ring: Any = deque(maxlen=25)
 
         total_steps = int(math.ceil(duration_s / DT))
 
@@ -1370,18 +1396,63 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             obs_positions = [] if park_opponents else obs_manager.update(sim_time)
             telemetry, planner_ran = vehicle.step(dt=DT, full_telemetry=False)
 
+            gx, gy, gyaw = vehicle.get_ground_truth_pose()
+            v_cur = telemetry.get("v_fused", 0.0)
+            true_speeds.append(v_cur)
+
+            closest_wall_m = 9.99
+            if len(track_left_wall) > 0 and len(track_right_wall) > 0:
+                min_dl_sq = np.min((track_left_wall[:, 0] - gx) ** 2 + (track_left_wall[:, 1] - gy) ** 2)
+                min_dr_sq = np.min((track_right_wall[:, 0] - gx) ** 2 + (track_right_wall[:, 1] - gy) ** 2)
+                closest_wall_m = math.sqrt(min(min_dl_sq, min_dr_sq))
+                if closest_wall_m < 0.08:
+                    near_wall_steps += 1
+
+            min_opp_m = 9.99
+            for ox, oy in obs_positions:
+                d_obs = math.hypot(gx - ox, gy - oy)
+                if d_obs < min_opp_m:
+                    min_opp_m = d_obs
+
             if planner_ran:
+                planner_steps += 1
                 if telemetry.get("track_flow_locked"):
                     flow_confs.append(float(telemetry.get("track_flow_conf", 0.0)))
                 mode_s = str(telemetry.get("mode", ""))
-                if "SHIELD" in mode_s:
+                sh_d = vehicle.brain.last_plan_res.get("shield") or {}
+                sh_on = bool(sh_d.get("active") or sh_d.get("reverse_suggested") or ("SHIELD" in mode_s))
+                if sh_on:
                     shield_steps += 1
+                    c_name = str(sh_d.get("chosen_name") or "active")
+                    shield_breakdown[c_name] = shield_breakdown.get(c_name, 0) + 1
+                if sh_on and not prev_shield_on:
+                    shield_episodes += 1
+                prev_shield_on = sh_on
                 if any(k in mode_s for k in ("PIVOT", "ESCAPE", "DECEL_CENTER")):
                     recovery_steps += 1
 
-            gx, gy, _ = vehicle.get_ground_truth_pose()
-            v_cur = telemetry.get("v_fused", 0.0)
-            true_speeds.append(v_cur)
+                sh_bits = (
+                    ("S" if sh_d.get("straight_safe") else ".")
+                    + ("Z" if sh_d.get("straight_zero_safe") else ".")
+                    + ("L" if sh_d.get("k2_left_safe") else ".")
+                    + ("R" if sh_d.get("k2_right_safe") else ".")
+                    + ("l" if sh_d.get("k1_left_safe") else ".")
+                    + ("r" if sh_d.get("k1_right_safe") else ".")
+                )
+                trace_ring.append({
+                    "t": round(sim_time, 3),
+                    "mode": mode_s,
+                    "v": round(float(v_cur), 2),
+                    "vc": round(float(telemetry.get("v_cmd", 0.0)), 2),
+                    "st": round(float(telemetry.get("steer_deg", 0.0)), 1),
+                    "ft": round(float(telemetry.get("f_tof", 0.0)), 2),
+                    "wm": round(float(closest_wall_m), 3),
+                    "om": round(float(min_opp_m), 2),
+                    "sh": sh_d.get("chosen_name") if sh_on else None,
+                    "sb": sh_bits,
+                    "w": int(telemetry.get("winner_id", 0)),
+                    "xy": [round(float(gx), 2), round(float(gy), 2)],
+                })
 
             track_tracker.update([gx, gy])
             if track_tracker.current_lap > last_lap_num:
@@ -1390,14 +1461,10 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 last_lap_num = track_tracker.current_lap
 
             # 1. Check Wall Collisions
-            if len(track_left_wall) > 0 and len(track_right_wall) > 0:
-                min_dl_sq = np.min((track_left_wall[:, 0] - gx) ** 2 + (track_left_wall[:, 1] - gy) ** 2)
-                min_dr_sq = np.min((track_right_wall[:, 0] - gx) ** 2 + (track_right_wall[:, 1] - gy) ** 2)
-                closest_wall_m = math.sqrt(min(min_dl_sq, min_dr_sq))
-                if closest_wall_m < 0.045:
-                    crashed = True
-                    crash_reason = "wall_collision"
-                    break
+            if closest_wall_m < 0.045:
+                crashed = True
+                crash_reason = "wall_collision"
+                break
 
             # 2. Dynamic Opponent Contacts / Legacy Cylinder Collisions
             for ox, oy in obs_positions:
@@ -1466,8 +1533,13 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             "crash_reason": crash_reason,
             "stalled": bool(stalled),
             "opponent_contacts": int(opponent_contacts),
+            "planner_steps": int(planner_steps),
             "shield_steps": int(shield_steps),
+            "shield_episodes": int(shield_episodes),
+            "shield_breakdown": shield_breakdown,
             "recovery_steps": int(recovery_steps),
+            "near_wall_steps": int(near_wall_steps),
+            "crash_trace": list(trace_ring) if (crashed or stalled) else [],
             "flow_locked": flow_locked,
             "flow_lock_time_s": flow_lock_t,
             "flow_lap_len_m": flow_lap_len,

@@ -580,10 +580,13 @@ public:
       for (int i = 0; i < 16; ++i) {
         if (n_cand >= MAX_CAND)
           break;
+        float raw_rk = ranges_16[i];
+        if (raw_rk <= 0.0f || std::isnan(raw_rk))
+          continue;
         float sx = SENSOR_RIG[i].x0;
         float sy = SENSOR_RIG[i].y0;
         float max_range = SENSOR_RIG[i].max_range;
-        float z = std::min(max_range, std::max(0.10f, ranges_16[i]));
+        float z = std::min(max_range, std::max(0.10f, raw_rk));
 
         float cos_h = sensor_cos[i];
         float sin_h = sensor_sin[i];
@@ -775,25 +778,36 @@ public:
 
     float side_diff = 0.0f;
     if (ranges_16) {
-      // Group 8 sensors per side:
-      // Left-side openness (indices 0 [left front ~4.1 deg] + 9..15 [right pod
-      // cross-pointing left 15.4 to 82.9 deg]) Right-side openness (indices 8
-      // [right front ~4.1 deg] + 1..7 [left pod cross-pointing right 15.4
-      // to 82.9 deg])
-      float l_sum = ranges_16[0];
-      for (int k = 9; k <= 15; ++k) {
-        l_sum += ranges_16[k];
+      // Cone-normalized smooth x_end clearance deficit (SmD_Cone):
+      // Each valid beam's hit lateral offset x_end = x0 + r * cos(heading) is
+      // smoothly weighted by tanh(x_end / (0.04 + 0.06 * r)), matching the
+      // 11.25 deg ToF beam lateral spread + pod offset.
+      // - C-infinity smooth (zero step jumps across x=0 crossover)
+      // - Fixed symmetric denominator (zero l_cnt/r_cnt gain spikes)
+      // - Exact 0.000 mirror symmetry and offline <= 0.0 sensor immunity
+      // - Fixes 12.0 deg cross-pod close-range sign inversion (L1/R1 < 0.68m,
+      //   L2/R2 < 0.21m) while preserving full 2.40m 90-deg corner depth.
+      float signed_def = 0.0f;
+      float sum_r = 0.0f;
+      int n_valid = 0;
+      for (int k = 0; k < 16; ++k) {
+        float rk = ranges_16[k];
+        if (rk <= 0.0f || std::isnan(rk))
+          continue;
+        float max_rk = SENSOR_RIG[k].max_range;
+        float rc = std::min(max_rk, std::max(SENSOR_RIG[k].min_range, rk));
+        float x_end = SENSOR_RIG[k].x0 + rc * sensor_cos[k];
+        float sigma_x = 0.04f + 0.06f * rc;
+        float s = std::tanh(x_end / sigma_x);
+        signed_def += s * (max_rk - rc);
+        sum_r += rc;
+        n_valid++;
       }
-      float l_total = l_sum / 8.0f;
-
-      float r_sum = ranges_16[8];
-      for (int k = 1; k <= 7; ++k) {
-        r_sum += ranges_16[k];
+      if (n_valid > 0) {
+        float diff_m = signed_def / (0.5f * static_cast<float>(n_valid));
+        float mean_r = sum_r / static_cast<float>(n_valid);
+        side_diff = diff_m / std::max(0.25f, mean_r);
       }
-      float r_total = r_sum / 8.0f;
-
-      float denom = std::max(0.25f, 0.5f * (l_total + r_total));
-      side_diff = (l_total - r_total) / denom;
     }
 
     float w_straight = w_align_straight;

@@ -93,6 +93,19 @@ try:
         FLOW_KNOWN_GRIP_BOOST,
         FLOW_TANGENT_GAIN,
         FLOW_LEAD_S,
+        SHIELD_MODE,
+        SHIELD_CHECK_HORIZON_S,
+        SHIELD_SPEED_HORIZON_GAIN,
+        SHIELD_EVADE_HORIZON_S,
+        SHIELD_SKIP_S_M,
+        SHIELD_MID_STEER_FRAC,
+        SHIELD_BRAKE_SCALE,
+        SHIELD_MIN_ESCAPE_FRAC,
+        SHIELD_BUMPER_OFFSET_M,
+        SHIELD_MAX_CHECK_DIST_M,
+        SHIELD_REV_DIST_M,
+        SHIELD_ALT_ARBITRATION,
+        SHIELD_REV_CONFIRM_FRAMES,
     )
 except ImportError:
     from planner_config import (
@@ -138,6 +151,19 @@ except ImportError:
         FLOW_KNOWN_GRIP_BOOST,
         FLOW_TANGENT_GAIN,
         FLOW_LEAD_S,
+        SHIELD_MODE,
+        SHIELD_CHECK_HORIZON_S,
+        SHIELD_SPEED_HORIZON_GAIN,
+        SHIELD_EVADE_HORIZON_S,
+        SHIELD_SKIP_S_M,
+        SHIELD_MID_STEER_FRAC,
+        SHIELD_BRAKE_SCALE,
+        SHIELD_MIN_ESCAPE_FRAC,
+        SHIELD_BUMPER_OFFSET_M,
+        SHIELD_MAX_CHECK_DIST_M,
+        SHIELD_REV_DIST_M,
+        SHIELD_ALT_ARBITRATION,
+        SHIELD_REV_CONFIRM_FRAMES,
     )
 
 MIN_TOF_PHYSICAL_M = 0.030  # 30 mm minimum floor matching physical VL53L8CX blind zone
@@ -207,6 +233,7 @@ class AutonomousBrain:
         self.steer_deadband = 0.002
         self.v_cruise_min = V_MIN_CRUISE
         self.v_cruise_max = V_MAX_CRUISE
+        self.shield_rev_confirm_frames = max(1, int(SHIELD_REV_CONFIRM_FRAMES))
 
         # 4. Internal State Memories
         self.step_counter = 0
@@ -216,6 +243,8 @@ class AutonomousBrain:
         self.rate_limited_speed = 0.0
         self.was_recovering = False
         self._vel_stall_timer = 0.0
+        self._shield_rev_streak = 0
+        self._post_recovery_grace_s = 0.0
         self.mode_desc = "SL_MPC"
         self.last_aww_status = None
         self.last_gap_info = (0.0, 1.0, 0.50, 0.0)
@@ -300,6 +329,14 @@ class AutonomousBrain:
             w_gap_clear=float(genes.get("w_gap_clear", genes.get("alt_lookahead_depth_weight", 3.00))),
         )
 
+        self.shield_rev_confirm_frames = max(
+            1, int(genes.get("shield_rev_confirm_frames", SHIELD_REV_CONFIRM_FRAMES))
+        )
+        _sh_mode = int(genes.get("shield_mode", SHIELD_MODE))
+        _sh_alt_arb = genes.get("shield_alt_arbitration", None)
+        if _sh_alt_arb is None:
+            _sh_alt_arb = int(SHIELD_ALT_ARBITRATION) if _sh_mode == 2 else 0
+
         self.planner = CurvilinearSLMPC(
             costmap_engine=self.costmap,
             horizon_N=int(genes.get("horizon_N", 30)),
@@ -336,6 +373,18 @@ class AutonomousBrain:
             flow_tangent_gain=self.flow_tangent_gain,
             flow_known_grip_boost=self.flow_known_grip_boost,
             flow_alt_bias=self.flow_alt_bias,
+            shield_mode=_sh_mode,
+            shield_check_horizon_s=float(genes.get("shield_check_horizon_s", SHIELD_CHECK_HORIZON_S)),
+            shield_speed_horizon_gain=float(genes.get("shield_speed_horizon_gain", SHIELD_SPEED_HORIZON_GAIN)),
+            shield_evade_horizon_s=float(genes.get("shield_evade_horizon_s", SHIELD_EVADE_HORIZON_S)),
+            shield_skip_s_m=float(genes.get("shield_skip_s_m", SHIELD_SKIP_S_M)),
+            shield_mid_steer_frac=float(genes.get("shield_mid_steer_frac", SHIELD_MID_STEER_FRAC)),
+            shield_brake_scale=float(genes.get("shield_brake_scale", SHIELD_BRAKE_SCALE)),
+            shield_min_escape_frac=float(genes.get("shield_min_escape_frac", SHIELD_MIN_ESCAPE_FRAC)),
+            shield_bumper_offset_m=float(genes.get("shield_bumper_offset_m", SHIELD_BUMPER_OFFSET_M)),
+            shield_max_check_dist_m=float(genes.get("shield_max_check_dist_m", SHIELD_MAX_CHECK_DIST_M)),
+            shield_rev_dist_m=float(genes.get("shield_rev_dist_m", SHIELD_REV_DIST_M)),
+            shield_alt_arbitration=int(_sh_alt_arb),
         )
         self.planner.costmap = self.costmap
 
@@ -394,6 +443,8 @@ class AutonomousBrain:
         self.rate_limited_speed = 0.0
         self.was_recovering = False
         self._vel_stall_timer = 0.0
+        self._shield_rev_streak = 0
+        self._post_recovery_grace_s = 0.0
         self.mode_desc = "SL_MPC"
         self.cached_f_tof = TOF_MAX_RANGE_M
 
@@ -658,8 +709,39 @@ class AutonomousBrain:
             self._vel_stall_timer = 0.0
         is_vel_stall = (self._vel_stall_timer >= 0.60)
         is_stall = is_close_stall or is_vel_stall
+        if self._post_recovery_grace_s > 0.0:
+            self._post_recovery_grace_s = max(0.0, self._post_recovery_grace_s - dt)
+
         is_wall_contact = (min_fwd_dist <= 0.05)
-        shield_reverse = bool(_shield_cur.get("reverse_suggested", False))
+        raw_shield_reverse = bool(_shield_cur.get("reverse_suggested", False))
+        if raw_shield_reverse and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
+            self._shield_rev_streak += 1
+        else:
+            self._shield_rev_streak = 0
+
+        # Brake-First Before Reverse (Shield V3, active when shield_mode == 2):
+        # At speed (v > 0.75 m/s) with forward space (f_tof > 0.22 m), execute full
+        # emergency braking + best-clearance steer instead of locking prematurely into
+        # PIVOT_REVERSE (zero stopping-distance loss, instant forward resume if gap opens!).
+        # Also honor a 0.25s post-recovery grace window so exit from DECEL_CENTER never oscillates.
+        _is_shield_v2 = (getattr(self.planner, "shield_mode", 2) == 2)
+        if not raw_shield_reverse:
+            shield_reverse = False
+        elif not _is_shield_v2:
+            shield_reverse = True
+        elif self._post_recovery_grace_s > 0.0 and min_fwd_dist > 0.14:
+            shield_reverse = False
+            raw_target_speed = min(raw_target_speed, self.v_cruise_min)
+        elif min_fwd_dist <= 0.22 or v_est <= 0.75:
+            shield_reverse = (self._shield_rev_streak >= 1)
+        elif self._shield_rev_streak < max(2, self.shield_rev_confirm_frames):
+            # High speed with >0.22m clearance: brake hard + best-clearance steer first
+            # (2 frames = 33ms) so transient glitches/passing opponents clear without
+            # burning 1.5s in PIVOT_REVERSE, while still catching stationary hairpin walls in time.
+            shield_reverse = False
+            raw_target_speed = 0.0
+        else:
+            shield_reverse = True
 
         is_aww_wrong_way = bool(self.last_aww_status and self.last_aww_status.is_wrong_way)
         target_breadcrumb_yaw = (
@@ -741,10 +823,12 @@ class AutonomousBrain:
                 self.was_recovering = False
                 self.active_steer = steer_actual_rad
                 self._vel_stall_timer = 0.0
+                self._shield_rev_streak = 0
+                self._post_recovery_grace_s = 0.25
 
             target_speed = raw_target_speed
             target_steer = raw_target_steer
-            is_shield_active = bool(_shield_cur.get("active", False))
+            is_shield_active = bool(_shield_cur.get("active", False)) and (v_est >= 0.15 or raw_shield_reverse)
 
             if is_shield_active:
                 self.active_steer = max(-MAX_STEERING_RAD, min(MAX_STEERING_RAD, target_steer))

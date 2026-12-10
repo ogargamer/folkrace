@@ -1593,13 +1593,23 @@ class ComprehensivePlannerGUI(QMainWindow):
             return
 
         min_overall = 999.0
-        front_beams = ["tof_front_left_4.1deg", "tof_front_left_15.4deg", "tof_front_right_4.1deg", "tof_front_right_15.4deg"]
-        left_beams = ["tof_front_right_60.4deg", "tof_front_right_71.6deg", "tof_front_right_82.9deg", "tof_front_right_49.1deg"]
-        right_beams = ["tof_front_left_60.4deg", "tof_front_left_71.6deg", "tof_front_left_82.9deg", "tof_front_left_49.1deg"]
-
-        min_f = min([float(tof.get(k, 2.40)) for k in front_beams], default=2.40)
-        min_l = min([float(tof.get(k, 2.40)) for k in left_beams], default=2.40)
-        min_r = min([float(tof.get(k, 2.40)) for k in right_beams], default=2.40)
+        front_beams = ["tof_front_left_15.4deg", "tof_front_right_15.4deg"]
+        min_f = min([float(tof[k]) for k in front_beams if k in tof and float(tof[k]) > 0.0], default=2.40)
+        l_vals_gui, r_vals_gui = [], []
+        for s_name, sx, _sy, hdg, _lbl in FRONT_TOF_SENSOR_RIG:
+            if s_name in tof:
+                rv = float(tof[s_name])
+                if rv > 0.0:
+                    x_end = sx + rv * math.cos(hdg)
+                    if x_end < -0.005:
+                        l_vals_gui.append(rv)
+                    elif x_end > 0.005:
+                        r_vals_gui.append(rv)
+                    else:
+                        l_vals_gui.append(rv)
+                        r_vals_gui.append(rv)
+        min_l = min(l_vals_gui, default=2.40)
+        min_r = min(r_vals_gui, default=2.40)
 
         if not hasattr(self, "_last_bar_colors"):
             self._last_bar_colors = {}

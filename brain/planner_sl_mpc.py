@@ -189,6 +189,27 @@ if CPP_AVAILABLE and _lib is not None:
         _lib.sl_mpc_get_shield_active.argtypes = [ctypes.c_void_p]
         _lib.sl_mpc_get_shield_active.restype = ctypes.c_int
 
+    if hasattr(_lib, "sl_mpc_get_shield_severity"):
+        _lib.sl_mpc_get_shield_severity.argtypes = [ctypes.c_void_p]
+        _lib.sl_mpc_get_shield_severity.restype = ctypes.c_int
+
+    if hasattr(_lib, "sl_mpc_set_shield_params"):
+        _lib.sl_mpc_set_shield_params.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+        ]
+        _lib.sl_mpc_set_shield_params.restype = None
+
     if hasattr(_lib, "sl_mpc_reset"):
         _lib.sl_mpc_reset.argtypes = [ctypes.c_void_p]
         _lib.sl_mpc_reset.restype = None
@@ -306,6 +327,18 @@ class CppCurvilinearSLMPC:
         flow_tangent_gain: float = 0.0,
         flow_known_grip_boost: float = 0.0,
         flow_alt_bias: float = 0.0,
+        shield_mode: int = 2,
+        shield_check_horizon_s: float = 0.14,
+        shield_speed_horizon_gain: float = 0.018,
+        shield_evade_horizon_s: float = 0.15,
+        shield_skip_s_m: float = 0.070,
+        shield_mid_steer_frac: float = 0.55,
+        shield_brake_scale: float = 0.82,
+        shield_min_escape_frac: float = 0.58,
+        shield_bumper_offset_m: float = 0.052,
+        shield_max_check_dist_m: float = 0.41,
+        shield_rev_dist_m: float = 0.22,
+        shield_alt_arbitration: Optional[int] = None,
         **kwargs,
     ):
         self._costmap = costmap_engine
@@ -343,6 +376,22 @@ class CppCurvilinearSLMPC:
         self.flow_tangent_gain = max(0.0, min(0.80, float(flow_tangent_gain)))
         self.flow_known_grip_boost = max(0.0, min(0.50, float(flow_known_grip_boost)))
         self.flow_alt_bias = max(0.0, min(30.0, float(flow_alt_bias)))
+        self.shield_mode = max(0, min(2, int(shield_mode)))
+        self.shield_check_horizon_s = max(0.08, min(0.45, float(shield_check_horizon_s)))
+        self.shield_speed_horizon_gain = max(0.0, min(0.12, float(shield_speed_horizon_gain)))
+        self.shield_evade_horizon_s = max(0.08, min(0.35, float(shield_evade_horizon_s)))
+        self.shield_skip_s_m = max(0.0, min(0.15, float(shield_skip_s_m)))
+        self.shield_mid_steer_frac = max(0.20, min(0.85, float(shield_mid_steer_frac)))
+        self.shield_brake_scale = max(0.35, min(1.00, float(shield_brake_scale)))
+        self.shield_min_escape_frac = max(0.25, min(1.01, float(shield_min_escape_frac)))
+        self.shield_bumper_offset_m = max(0.02, min(0.10, float(shield_bumper_offset_m)))
+        self.shield_max_check_dist_m = max(0.25, min(1.20, float(shield_max_check_dist_m)))
+        self.shield_rev_dist_m = max(0.12, min(0.45, float(shield_rev_dist_m)))
+        self.shield_alt_arbitration = (
+            int(bool(shield_alt_arbitration))
+            if shield_alt_arbitration is not None
+            else (1 if self.shield_mode == 2 else 0)
+        )
         self._flow_conf = 0.0
         self._flow_signal_dir = 0.0
         self.dt_actuator = DT_PLANNER
@@ -465,6 +514,67 @@ class CppCurvilinearSLMPC:
             known_grip_boost=self.flow_known_grip_boost,
             alt_bias=self.flow_alt_bias,
         )
+        self.set_shield_params(
+            shield_mode=self.shield_mode,
+            check_horizon_s=self.shield_check_horizon_s,
+            speed_horizon_gain=self.shield_speed_horizon_gain,
+            evade_horizon_s=self.shield_evade_horizon_s,
+            skip_s_m=self.shield_skip_s_m,
+            mid_steer_frac=self.shield_mid_steer_frac,
+            brake_scale=self.shield_brake_scale,
+            min_escape_frac=self.shield_min_escape_frac,
+            bumper_offset_m=self.shield_bumper_offset_m,
+            max_check_dist_m=self.shield_max_check_dist_m,
+            rev_dist_m=self.shield_rev_dist_m,
+            alt_arbitration=self.shield_alt_arbitration,
+        )
+
+    def set_shield_params(
+        self,
+        shield_mode: int = 2,
+        check_horizon_s: float = 0.14,
+        speed_horizon_gain: float = 0.018,
+        evade_horizon_s: float = 0.15,
+        skip_s_m: float = 0.070,
+        mid_steer_frac: float = 0.55,
+        brake_scale: float = 0.82,
+        min_escape_frac: float = 0.58,
+        bumper_offset_m: float = 0.052,
+        max_check_dist_m: float = 0.41,
+        rev_dist_m: float = 0.22,
+        alt_arbitration: Optional[int] = None,
+    ) -> None:
+        """Configures Emergency Shield parameters on both primary and challenger C++ solvers."""
+        self.shield_mode = max(0, min(2, int(shield_mode)))
+        self.shield_check_horizon_s = max(0.08, min(0.45, float(check_horizon_s)))
+        self.shield_speed_horizon_gain = max(0.0, min(0.12, float(speed_horizon_gain)))
+        self.shield_evade_horizon_s = max(0.08, min(0.35, float(evade_horizon_s)))
+        self.shield_skip_s_m = max(0.0, min(0.15, float(skip_s_m)))
+        self.shield_mid_steer_frac = max(0.20, min(0.85, float(mid_steer_frac)))
+        self.shield_brake_scale = max(0.35, min(1.00, float(brake_scale)))
+        self.shield_min_escape_frac = max(0.25, min(1.01, float(min_escape_frac)))
+        self.shield_bumper_offset_m = max(0.02, min(0.10, float(bumper_offset_m)))
+        self.shield_max_check_dist_m = max(0.25, min(1.20, float(max_check_dist_m)))
+        self.shield_rev_dist_m = max(0.12, min(0.45, float(rev_dist_m)))
+        if alt_arbitration is not None:
+            self.shield_alt_arbitration = int(bool(alt_arbitration))
+        if _lib is not None and hasattr(_lib, "sl_mpc_set_shield_params"):
+            for h in (getattr(self, "_handle", None), getattr(self, "_handle_alt", None)):
+                if h:
+                    _lib.sl_mpc_set_shield_params(
+                        h,
+                        ctypes.c_int(self.shield_mode),
+                        ctypes.c_double(self.shield_check_horizon_s),
+                        ctypes.c_double(self.shield_speed_horizon_gain),
+                        ctypes.c_double(self.shield_evade_horizon_s),
+                        ctypes.c_double(self.shield_skip_s_m),
+                        ctypes.c_double(self.shield_mid_steer_frac),
+                        ctypes.c_double(self.shield_brake_scale),
+                        ctypes.c_double(self.shield_min_escape_frac),
+                        ctypes.c_double(self.shield_bumper_offset_m),
+                        ctypes.c_double(self.shield_max_check_dist_m),
+                        ctypes.c_double(self.shield_rev_dist_m),
+                    )
 
     def reset_active_target(self) -> None:
         """Resets the currently tracked active corridor/target line and OSQP solver warm-start."""
@@ -634,7 +744,7 @@ class CppCurvilinearSLMPC:
 
             self._cb_ref = PROBE_CALLBACK_TYPE(_py_probe_cb)
             fn_addr = ctypes.cast(self._cb_ref, ctypes.c_void_p).value
-            return None, ctypes.c_void_p(fn_addr)
+            return ctypes.c_void_p(1), ctypes.c_void_p(fn_addr)
 
         return None, None
 
@@ -885,11 +995,26 @@ class CppCurvilinearSLMPC:
         if has_challenger:
             primary_ok = (status_prim == 0)
             alt_ok = (status_alt == 0)
+            sev_prim = 0
+            sev_alt = 0
+            if self.shield_alt_arbitration and self.shield_mode != 0 and _lib is not None:
+                if hasattr(_lib, "sl_mpc_get_shield_severity"):
+                    sev_prim = int(_lib.sl_mpc_get_shield_severity(self._handle))
+                    sev_alt = int(_lib.sl_mpc_get_shield_severity(self._handle_alt))
+                elif hasattr(_lib, "sl_mpc_get_shield_active"):
+                    sev_prim = int(_lib.sl_mpc_get_shield_active(self._handle))
+                    sev_alt = int(_lib.sl_mpc_get_shield_active(self._handle_alt))
             if not primary_ok and alt_ok:
                 # Primary line blocked/infeasible, challenger clear: immediate safety switch
                 winner = 1
             elif primary_ok and not alt_ok:
                 # Challenger infeasible, primary safe: retain primary
+                winner = 0
+            elif self.shield_alt_arbitration and sev_prim >= 3 and sev_alt < sev_prim:
+                # Primary is ALL_BLOCKED_REVERSE while Challenger has a forward path
+                winner = 1
+            elif self.shield_alt_arbitration and sev_alt >= 3 and sev_prim < sev_alt:
+                # Challenger is ALL_BLOCKED_REVERSE while Primary has a forward path
                 winner = 0
             elif is_clear_alt and not is_clear_prim:
                 # Challenger reaches unobstructed open horizon while primary terminates in an obstacle:
@@ -971,12 +1096,12 @@ class CppCurvilinearSLMPC:
             t_shield_0 = time.perf_counter()
             _lib.sl_mpc_get_shield_branches(
                 win_handle,
-                None, None, None, None,
-                None, None, None, None,
-                None, None, None, None,
-                None, None, None, None,
-                None, None, None, None,
-                None, None, None, None,
+                None, None, None, ctypes.byref(self._shield_k1_l_safe),
+                None, None, None, ctypes.byref(self._shield_k1_r_safe),
+                None, None, None, ctypes.byref(self._shield_k2_l_safe),
+                None, None, None, ctypes.byref(self._shield_k2_r_safe),
+                None, None, None, ctypes.byref(self._shield_straight_safe),
+                None, None, None, ctypes.byref(self._shield_straight_zero_safe),
                 ctypes.byref(self._shield_active), ctypes.byref(self._shield_chosen)
             )
 
@@ -1020,6 +1145,12 @@ class CppCurvilinearSLMPC:
                 "chosen_id": chosen_id,
                 "chosen_name": chosen_name,
                 "reverse_suggested": (chosen_id == 4),
+                "k1_left_safe": bool(self._shield_k1_l_safe.value),
+                "k1_right_safe": bool(self._shield_k1_r_safe.value),
+                "k2_left_safe": bool(self._shield_k2_l_safe.value),
+                "k2_right_safe": bool(self._shield_k2_r_safe.value),
+                "straight_safe": bool(self._shield_straight_safe.value),
+                "straight_zero_safe": bool(self._shield_straight_zero_safe.value),
             }
         t_shield_ms = (time.perf_counter() - t_shield_0) * 1000.0
 

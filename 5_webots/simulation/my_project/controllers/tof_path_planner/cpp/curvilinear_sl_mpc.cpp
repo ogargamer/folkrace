@@ -110,6 +110,20 @@ public:
   double flow_tangent_gain;
   double flow_known_grip_boost;
 
+  // Tunable Emergency Shield V2 Parameters (mode: 0=OFF, 1=LEGACY, 2=V2)
+  int shield_mode;
+  double shield_check_horizon_s;
+  double shield_speed_horizon_gain;
+  double shield_evade_horizon_s;
+  double shield_skip_s_m;
+  double shield_mid_steer_frac;
+  double shield_brake_scale;
+  double shield_min_escape_frac;
+  double shield_bumper_offset_m;
+  double shield_max_check_dist_m;
+  double shield_rev_dist_m;
+  int shield_severity; // 0=clear, 1=gentle/mid, 2=urgent/k1, 3=reverse
+
   int nx;
   int nu;
   int max_iterations;
@@ -125,6 +139,7 @@ public:
   int best_line_count;
   double best_line_x[MAX_TRAJ_POINTS];
   double best_line_y[MAX_TRAJ_POINTS];
+  double best_line_psi[MAX_TRAJ_POINTS];
 
   int guide_line_count;
   double guide_line_x[MAX_TRAJ_POINTS];
@@ -209,6 +224,12 @@ public:
         flow_v_limit_mps(10.0), flow_outer_setup_bias(0.0),
         flow_apex_bias(0.0), flow_speed_blend(0.0), flow_exit_boost(0.0),
         flow_tangent_gain(0.0), flow_known_grip_boost(0.0),
+        shield_mode(2), shield_check_horizon_s(0.14),
+        shield_speed_horizon_gain(0.018), shield_evade_horizon_s(0.15),
+        shield_skip_s_m(0.070), shield_mid_steer_frac(0.55),
+        shield_brake_scale(0.82), shield_min_escape_frac(0.58),
+        shield_bumper_offset_m(0.052), shield_max_check_dist_m(0.41),
+        shield_rev_dist_m(0.22), shield_severity(0),
         nx(7),
         nu(2), max_iterations(35), best_line_count(0), guide_line_count(0),
         corridor_count(0), shield_active(false), shield_chosen_id(-1),
@@ -591,14 +612,32 @@ public:
   }
 
   // --------------------------------------------------------------------------
-  // Emergency Shield: Evaluates evasion primitives against the costmap
+  // Emergency Shield: Capsule probe helper & kinematic rollout evaluator
   // --------------------------------------------------------------------------
+  inline bool probe_vehicle_capsule(double x, double y, double psi,
+                                    double bumper_off) const {
+    if (!costmap_probe_func || !costmap_handle)
+      return true;
+    float px = static_cast<float>(x);
+    float py = static_cast<float>(y);
+    float px_f = static_cast<float>(x - bumper_off * std::sin(psi));
+    float py_f = static_cast<float>(y + bumper_off * std::cos(psi));
+    return (costmap_probe_func(costmap_handle, &px, &py, 1) != 0) &&
+           (costmap_probe_func(costmap_handle, &px_f, &py_f, 1) != 0);
+  }
+
   bool simulate_and_probe_branch(double x0, double y0, double v0, double psi0,
                                  double delta0, double target_steer,
                                  double v_cmd, double lookahead_time,
                                  int lookahead_steps, double *out_xs = nullptr,
                                  double *out_ys = nullptr,
-                                 int *out_count = nullptr) {
+                                 int *out_count = nullptr,
+                                 double *out_safe_s = nullptr,
+                                 int *out_safe_steps = nullptr,
+                                 double s_init = 0.0, int i_start = 0,
+                                 double skip_s_m = 0.08,
+                                 double bumper_off = 0.06,
+                                 double max_probe_s_m = 9.99) {
     double dt_sim = lookahead_time / static_cast<double>(lookahead_steps);
     double x = x0;
     double y = y0;
@@ -616,6 +655,8 @@ public:
 
     bool is_safe = true;
     double s_traveled = 0.0;
+    double safe_s = s_init;
+    int safe_steps = 0;
     for (int i = 0; i < lookahead_steps; ++i) {
       double max_delta_change = MAX_SERVO_RATE_RAD_S_CONST * dt_sim;
       if (target_steer > delta + max_delta_change)
@@ -658,28 +699,41 @@ public:
 
       // Skip initial steps while close to origin (prevents side-wall inflation
       // overlap from triggering false reverses) without tunneling at high speed
-      if (i < 4 && s_traveled < 0.08) {
+      double s_total = s_init + s_traveled;
+      if ((i + i_start) < 4 && s_total < skip_s_m) {
+        if (is_safe) {
+          safe_s = s_total;
+          safe_steps = i + 1;
+        }
         continue;
       }
 
-      float px = static_cast<float>(x);
-      float py = static_cast<float>(y);
-      float px_f = static_cast<float>(x - 0.06 * std::sin(psi));
-      float py_f = static_cast<float>(y + 0.06 * std::cos(psi));
-      if (is_safe && costmap_probe_func && costmap_handle) {
-        if (costmap_probe_func(costmap_handle, &px, &py, 1) == 0 ||
-            costmap_probe_func(costmap_handle, &px_f, &py_f, 1) == 0) {
-          is_safe = false; // Collision
+      // Stop probing beyond max_probe_s_m so high-speed rollouts don't overshoot
+      // past the far exit wall of a 1.0m-wide 90-deg corner
+      if (s_total > max_probe_s_m && i >= 3) {
+        if (is_safe) {
+          safe_s = s_total;
+          safe_steps = lookahead_steps;
         }
+        break;
+      }
+
+      if (is_safe && !probe_vehicle_capsule(x, y, psi, bumper_off)) {
+        is_safe = false; // Collision
+      } else if (is_safe) {
+        safe_s = s_total;
+        safe_steps = i + 1;
       }
     }
+    if (out_safe_s)
+      *out_safe_s = safe_s;
+    if (out_safe_steps)
+      *out_safe_steps = safe_steps;
     return is_safe; // Safe
   }
 
   // --------------------------------------------------------------------------
-  // --------------------------------------------------------------------------
-  // Physical Trajectory & 4-Branch Escape Rollout (Step 1 Left/Right, Step 2
-  // Left/Right)
+  // Physical Trajectory & Emergency Shield Cascade (mode 0=OFF, 1=LEGACY, 2=V2)
   // --------------------------------------------------------------------------
   void run_shield_rollout_and_cascade(
       double &cmd_steer, double &cmd_speed, double xg, double v_bar,
@@ -687,21 +741,46 @@ public:
       double mpc_y_2 = 0.0, double mpc_psi_2 = 0.0, double mpc_v_2 = 0.0,
       double mpc_delta_2 = 0.0, double x0 = 0.0, double y0 = 0.0,
       double psi0 = 0.0) {
+    shield_active = false;
+    shield_chosen_id = -1;
+    shield_severity = 0;
+    shield_k1_l_cnt = 0;
+    shield_k1_r_cnt = 0;
+    shield_k1_l_safe = false;
+    shield_k1_r_safe = false;
+
+    shield_k2_l_cnt = 0;
+    shield_k2_r_cnt = 0;
+    shield_k2_l_safe = false;
+    shield_k2_r_safe = false;
+    shield_straight_cnt = 0;
+    shield_straight_safe = false;
+    shield_straight_zero_cnt = 0;
+    shield_straight_zero_safe = false;
+
+    if (shield_mode == 0) {
+      shield_straight_safe = true;
+      shield_straight_zero_safe = true;
+      shield_k1_l_safe = true;
+      shield_k1_r_safe = true;
+      shield_k2_l_safe = true;
+      shield_k2_r_safe = true;
+      return;
+    }
+
     double dt_sim_step = dt_actuator > 0.005 ? dt_actuator : (1.0 / 60.0);
     double max_delta_rate_step = MAX_SERVO_RATE_RAD_S_CONST * dt_sim_step;
     double max_a_acc = 0.85 * mu_friction * GRAVITY_G_CONST;
     double max_a_dec = 1.00 * mu_friction * GRAVITY_G_CONST;
 
-    // Actual State at t = 0 (vehicle frame origin or projected anchor: x0, y0,
-    // psi0)
+    // Actual State at t = 0 (vehicle frame origin or projected anchor)
     double act_x = x0;
     double act_y = y0;
     double act_psi = psi0;
     double act_v = std::max(0.0, v_bar);
     double act_delta = delta_0;
 
-    // State at Step 2 (t = 2 * dt). On a successful MPC solve it comes straight
-    // from the solution; otherwise propagate two steps of kinematics below.
+    // State at Step 2 (t = 2 * dt)
     double act_x_2 = mpc_x_2;
     double act_y_2 = mpc_y_2;
     double act_psi_2 = mpc_psi_2;
@@ -709,7 +788,6 @@ public:
     double act_delta_2 = mpc_delta_2;
 
     if (!use_mpc_step2) {
-      // Advance to Step 1 (t = 1 * dt)
       double d_delta_0 =
           std::max(-max_delta_rate_step,
                    std::min(max_delta_rate_step, cmd_steer - act_delta));
@@ -732,12 +810,9 @@ public:
       double psi_mid_0 = act_psi + 0.5 * d_psi_0;
       double act_psi_1 = act_psi + d_psi_0;
 
-      // In vehicle local frame: +Y is forward, +X is right, delta > 0 turns
-      // left (towards -X)
       double act_x_1 = act_x - v_mid_0 * std::sin(psi_mid_0) * dt_sim_step;
       double act_y_1 = act_y + v_mid_0 * std::cos(psi_mid_0) * dt_sim_step;
 
-      // Advance to Step 2 (t = 2 * dt)
       double d_delta_1 =
           std::max(-max_delta_rate_step,
                    std::min(max_delta_rate_step, cmd_steer - act_delta_1));
@@ -764,135 +839,435 @@ public:
       act_y_2 = act_y_1 + v_mid_1 * std::cos(psi_mid_1) * dt_sim_step;
     }
 
-    shield_active = false;
-    shield_chosen_id = -1;
-    shield_k1_l_cnt = 0;
-    shield_k1_r_cnt = 0;
-    shield_k1_l_safe = false;
-    shield_k1_r_safe = false;
+    // ------------------------------------------------------------------------
+    // LEGACY SHIELD (mode == 1): exact original behavior for A/B benchmarking
+    // ------------------------------------------------------------------------
+    if (shield_mode == 1) {
+      double lookahead_time = 10.0 / 60.0;
+      int lookahead_steps = 10;
+      double straight_lookahead_time = 12.0 / 60.0;
+      double escape_speed = 1.223;
 
-    shield_k2_l_cnt = 0;
-    shield_k2_r_cnt = 0;
-    shield_k2_l_safe = false;
-    shield_k2_r_safe = false;
-    shield_straight_cnt = 0;
-    shield_straight_safe = false;
-    shield_straight_zero_cnt = 0;
-    shield_straight_zero_safe = false;
+      shield_straight_zero_safe = simulate_and_probe_branch(
+          x0, y0, act_v, psi0, delta_0, 0.0,
+          std::max(v_cruise_min,
+                   act_v - 0.70 * max_a_dec * straight_lookahead_time),
+          straight_lookahead_time, 12, shield_straight_zero_x,
+          shield_straight_zero_y, &shield_straight_zero_cnt);
 
-    double lookahead_time = 10.0 / 60.0; // 10 steps * 16.67ms = 166.7ms
-    int lookahead_steps = 10;
-    double straight_lookahead_time = 12.0 / 60.0; // 12 steps (200.0ms)
-    double escape_speed = 1.223;                  // Safe escape velocity
+      shield_straight_safe = simulate_and_probe_branch(
+          act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2, cmd_steer,
+          std::max(v_cruise_min,
+                   act_v_2 - 0.70 * max_a_dec * straight_lookahead_time),
+          straight_lookahead_time, 12, shield_straight_x, shield_straight_y,
+          &shield_straight_cnt);
 
-    // 0A. Pure Zero-Steering Straight Line:
-    // Starts with 0.0 steering, heading 0.0, at vehicle origin (0, 0).
-    // An actually straight line projecting directly forward along the vehicle
-    // longitudinal axis (+Y).
-    shield_straight_zero_safe = simulate_and_probe_branch(
-        x0, y0, act_v, psi0, delta_0, // x0, y0, psi0, delta0
-        0.0, // target_steer = 0.0 (stays with 0 steer!)
-        std::max(v_cruise_min,
-                 act_v - 0.70 * max_a_dec * straight_lookahead_time),
-        straight_lookahead_time, 12, shield_straight_zero_x,
-        shield_straight_zero_y, &shield_straight_zero_cnt);
-
-    // 0B. MPC Course Follow Probe (target_steer = cmd_steer):
-    // Actively steers along planned MPC course toward cmd_steer, evaluating
-    // forward path safety.
-    shield_straight_safe = simulate_and_probe_branch(
-        act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2,
-        cmd_steer, // actively steer along planned course toward cmd_steer
-        std::max(v_cruise_min,
-                 act_v_2 - 0.70 * max_a_dec * straight_lookahead_time),
-        straight_lookahead_time, 12, shield_straight_x, shield_straight_y,
-        &shield_straight_cnt);
-
-    // Near-horizon obstacle check along MPC trajectory points (imminent
-    // collision check only)
-    if (use_mpc_step2 && shield_straight_safe && best_line_count > 2) {
-      int probe_steps = std::min(6, best_line_count - 1 - 2);
-      for (int i = 0; i <= probe_steps; ++i) {
-        float px = static_cast<float>(best_line_x[2 + i]);
-        float py = static_cast<float>(best_line_y[2 + i]);
-        if (costmap_probe_func && costmap_handle) {
-          if (costmap_probe_func(costmap_handle, &px, &py, 1) == 0) {
-            shield_straight_safe = false;
-            break;
+      if (use_mpc_step2 && shield_straight_safe && best_line_count > 2) {
+        int probe_steps = std::min(6, best_line_count - 1 - 2);
+        for (int i = 0; i <= probe_steps; ++i) {
+          float px = static_cast<float>(best_line_x[2 + i]);
+          float py = static_cast<float>(best_line_y[2 + i]);
+          if (costmap_probe_func && costmap_handle) {
+            if (costmap_probe_func(costmap_handle, &px, &py, 1) == 0) {
+              shield_straight_safe = false;
+              break;
+            }
           }
         }
       }
-    }
 
-    // 1. Step 0 (k=0) Evasion Micro-Rollouts from Current State (immediate)
-    shield_k1_l_safe = simulate_and_probe_branch(
-        act_x, act_y, act_v, act_psi, act_delta, +MAX_STEERING_RAD_CONST,
-        escape_speed, lookahead_time, lookahead_steps, shield_k1_l_x,
-        shield_k1_l_y, &shield_k1_l_cnt);
-    shield_k1_r_safe = simulate_and_probe_branch(
-        act_x, act_y, act_v, act_psi, act_delta, -MAX_STEERING_RAD_CONST,
-        escape_speed, lookahead_time, lookahead_steps, shield_k1_r_x,
-        shield_k1_r_y, &shield_k1_r_cnt);
+      shield_k1_l_safe = simulate_and_probe_branch(
+          act_x, act_y, act_v, act_psi, act_delta, +MAX_STEERING_RAD_CONST,
+          escape_speed, lookahead_time, lookahead_steps, shield_k1_l_x,
+          shield_k1_l_y, &shield_k1_l_cnt);
+      shield_k1_r_safe = simulate_and_probe_branch(
+          act_x, act_y, act_v, act_psi, act_delta, -MAX_STEERING_RAD_CONST,
+          escape_speed, lookahead_time, lookahead_steps, shield_k1_r_x,
+          shield_k1_r_y, &shield_k1_r_cnt);
 
-    // 2. Step 2 (k=2) Evasion Micro-Rollouts from Actual State 2
-    shield_k2_l_safe = simulate_and_probe_branch(
-        act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2,
-        +MAX_STEERING_RAD_CONST, escape_speed, lookahead_time, lookahead_steps,
-        shield_k2_l_x, shield_k2_l_y, &shield_k2_l_cnt);
-    shield_k2_r_safe = simulate_and_probe_branch(
-        act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2,
-        -MAX_STEERING_RAD_CONST, escape_speed, lookahead_time, lookahead_steps,
-        shield_k2_r_x, shield_k2_r_y, &shield_k2_r_cnt);
+      shield_k2_l_safe = simulate_and_probe_branch(
+          act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2,
+          +MAX_STEERING_RAD_CONST, escape_speed, lookahead_time,
+          lookahead_steps, shield_k2_l_x, shield_k2_l_y, &shield_k2_l_cnt);
+      shield_k2_r_safe = simulate_and_probe_branch(
+          act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2,
+          -MAX_STEERING_RAD_CONST, escape_speed, lookahead_time,
+          lookahead_steps, shield_k2_r_x, shield_k2_r_y, &shield_k2_r_cnt);
 
-    // 3. Safety Shield Cascade:
-    // Shield must only trigger when BOTH a side AND the straight line are
-    // blocked! If straight is clear -> hold course (MPC path is safe). If both
-    // sides are clear -> do not override MPC (open space on both sides).
-    double gentle_speed = std::max(v_cruise_min, act_v * 0.85);
-    double emergency_speed = std::max(v_cruise_min, act_v * 0.70);
+      double gentle_speed = std::max(v_cruise_min, act_v * 0.85);
+      double emergency_speed = std::max(v_cruise_min, act_v * 0.70);
 
-    if (!shield_straight_safe) {
-      if (shield_k2_l_safe && !shield_k2_r_safe) {
-        // Step 2 Left clear, Right blocked AND straight blocked -> swerve Left
-        shield_active = true;
-        cmd_steer = +MAX_STEERING_RAD_CONST;
-        shield_chosen_id = 0; // k2_left
-        cmd_speed = gentle_speed;
-      } else if (!shield_k2_l_safe && shield_k2_r_safe) {
-        // Step 2 Right clear, Left blocked AND straight blocked -> swerve Right
-        shield_active = true;
-        cmd_steer = -MAX_STEERING_RAD_CONST;
-        shield_chosen_id = 1; // k2_right
-        cmd_speed = gentle_speed;
-      } else if (!shield_k2_l_safe && !shield_k2_r_safe) {
-        // Both Step 2 swerves blocked AND straight blocked -> fall back to Step
-        // 0 immediate branch
-        if (shield_k1_l_safe && !shield_k1_r_safe) {
+      if (!shield_straight_safe) {
+        if (shield_k2_l_safe && !shield_k2_r_safe) {
           shield_active = true;
           cmd_steer = +MAX_STEERING_RAD_CONST;
-          shield_chosen_id = 2; // k1_left
-          cmd_speed = emergency_speed;
-        } else if (!shield_k1_l_safe && shield_k1_r_safe) {
+          shield_chosen_id = 0;
+          cmd_speed = gentle_speed;
+          shield_severity = 1;
+        } else if (!shield_k2_l_safe && shield_k2_r_safe) {
           shield_active = true;
           cmd_steer = -MAX_STEERING_RAD_CONST;
-          shield_chosen_id = 3; // k1_right
-          cmd_speed = emergency_speed;
-        } else if (shield_k1_l_safe && shield_k1_r_safe) {
-          shield_active = true;
-          cmd_steer = ((xg - x0) < 0.0) ? +MAX_STEERING_RAD_CONST
-                                        : -MAX_STEERING_RAD_CONST;
-          shield_chosen_id = ((xg - x0) < 0.0) ? 2 : 3; // k1_left or k1_right
-          cmd_speed = emergency_speed;
-        } else {
-          // All forward evasion paths exhausted -> recommend reverse
-          shield_active = true;
-          shield_chosen_id = 4; // ALL_BLOCKED_REVERSE
-          cmd_speed = 0.0;
+          shield_chosen_id = 1;
+          cmd_speed = gentle_speed;
+          shield_severity = 1;
+        } else if (!shield_k2_l_safe && !shield_k2_r_safe) {
+          if (shield_k1_l_safe && !shield_k1_r_safe) {
+            shield_active = true;
+            cmd_steer = +MAX_STEERING_RAD_CONST;
+            shield_chosen_id = 2;
+            cmd_speed = emergency_speed;
+            shield_severity = 2;
+          } else if (!shield_k1_l_safe && shield_k1_r_safe) {
+            shield_active = true;
+            cmd_steer = -MAX_STEERING_RAD_CONST;
+            shield_chosen_id = 3;
+            cmd_speed = emergency_speed;
+            shield_severity = 2;
+          } else if (shield_k1_l_safe && shield_k1_r_safe) {
+            shield_active = true;
+            cmd_steer = ((xg - x0) < 0.0) ? +MAX_STEERING_RAD_CONST
+                                          : -MAX_STEERING_RAD_CONST;
+            shield_chosen_id = ((xg - x0) < 0.0) ? 2 : 3;
+            cmd_speed = emergency_speed;
+            shield_severity = 2;
+          } else {
+            shield_active = true;
+            shield_chosen_id = 4;
+            cmd_speed = 0.0;
+            shield_severity = 3;
+          }
         }
       }
-      // If shield_k2_l_safe && shield_k2_r_safe:
-      // Both sides are open! Shield does NOT trigger - MPC retains control.
+      return;
     }
+
+    // ------------------------------------------------------------------------
+    // SHIELD V2 (mode == 2):
+    //   1. Probes actual MPC best_line with vehicle capsule (eliminates
+    //      constant-steer false triggers in clean corners).
+    //   2. Speed-adaptive lookahead & consistent cumulative skip distance.
+    //   3. Multi-angle evasion fan (moderate +/-mid_steer + full +/-max_steer
+    //      + straight-zero brake) with traction-consistent speed commands.
+    //   4. Inner-corner guard (never slams Step-0 full lock into an inner wall
+    //      when only Step-2 is clear).
+    //   5. Clearance-ranked partial escape before falling back to reverse.
+    // ------------------------------------------------------------------------
+    const double min_check_dist = 0.15;
+    const double v_excess = std::max(0.0, act_v - 1.50);
+    const double check_horizon_s = std::max(
+        0.10, std::min(0.40, shield_check_horizon_s +
+                                 shield_speed_horizon_gain * v_excess));
+    const double v_probe_min = (act_v < 0.75) ? 0.85 : act_v;
+    const double evade_horizon_s = std::max(
+        std::max(0.15, check_horizon_s),
+        std::min(0.38, std::max(shield_evade_horizon_s +
+                                    0.65 * shield_speed_horizon_gain * v_excess,
+                                (min_check_dist + 0.04) / v_probe_min)));
+    const int lookahead_steps = 10;
+    const double skip_s = shield_skip_s_m;
+    const double bump_off = shield_bumper_offset_m;
+    const double full_steer = MAX_STEERING_RAD_CONST;
+    const double mid_steer = shield_mid_steer_frac * MAX_STEERING_RAD_CONST;
+
+    const double v_grip_full = std::sqrt(
+        mu_friction * GRAVITY_G_CONST * WHEELBASE_CONST /
+        std::max(0.08, std::tan(full_steer)));
+    const double v_grip_mid = std::sqrt(
+        mu_friction * GRAVITY_G_CONST * WHEELBASE_CONST /
+        std::max(0.08, std::tan(mid_steer)));
+
+    // Rollout target speed: ensure at least 0.85 m/s probe speed when crawling
+    // so evasion rollouts actually reach walls at 0.16-0.22m ahead!
+    const double v_roll_full =
+        (act_v < 0.75)
+            ? 0.85
+            : std::min(act_v,
+                       std::max(v_cruise_min * 0.78,
+                                std::min(act_v * shield_brake_scale,
+                                         v_grip_full)));
+    const double v_roll_mid =
+        (act_v < 0.75)
+            ? 0.85
+            : std::min(act_v,
+                       std::max(v_cruise_min,
+                                std::min(act_v * shield_brake_scale,
+                                         v_grip_mid * 1.15)));
+    const double v_roll_zero =
+        (act_v < 0.75)
+            ? 0.85
+            : std::max(v_cruise_min * 0.60,
+                       act_v - 0.85 * max_a_dec * check_horizon_s);
+
+    // 0A. Zero-Steering Straight Braking Probe
+    const double max_check_dist = shield_max_check_dist_m;
+    const double max_evade_dist = std::max(0.42, max_check_dist + 0.06);
+    double z0_safe_s = 0.0;
+    int z0_safe_steps = 0;
+    shield_straight_zero_safe = simulate_and_probe_branch(
+        x0, y0, act_v, psi0, delta_0, 0.0, v_roll_zero, check_horizon_s, 12,
+        shield_straight_zero_x, shield_straight_zero_y,
+        &shield_straight_zero_cnt, &z0_safe_s, &z0_safe_steps, 0.0, 0, skip_s,
+        bump_off, max_check_dist);
+
+    // 0B. Actual MPC Planned Trajectory Safety Check (capsule along best_line,
+    // bounded by both check_horizon_s AND max_check_dist so tight 90-deg
+    // corners on 1.0m tracks don't false-trigger on far exit walls, while
+    // ensuring at least min_check_dist (0.18m) is probed even at low speed!)
+    double mpc_safe_s = 0.0;
+    int mpc_hit_step = -1;
+    if (use_mpc_step2 && best_line_count > 2) {
+      int k_time = std::min(
+          best_line_count - 1,
+          std::max(6, static_cast<int>(std::round(check_horizon_s / dt))));
+      shield_straight_safe = true;
+      shield_straight_cnt = 0;
+      double s_cum = 0.0;
+      int consec_hits = 0;
+      double first_hit_s = 0.0;
+      int first_hit_k = -1;
+      for (int k = 0; k < best_line_count; ++k) {
+        double bx = best_line_x[k];
+        double by = best_line_y[k];
+        double bpsi = best_line_psi[k];
+        if (k > 0) {
+          s_cum += std::hypot(bx - best_line_x[k - 1], by - best_line_y[k - 1]);
+        }
+        if (k > k_time && s_cum > min_check_dist) {
+          break;
+        }
+        if (shield_straight_cnt < MAX_TRAJ_POINTS) {
+          shield_straight_x[shield_straight_cnt] = bx;
+          shield_straight_y[shield_straight_cnt] = by;
+          shield_straight_cnt++;
+        }
+        if (k < 4 && s_cum < skip_s) {
+          if (shield_straight_safe)
+            mpc_safe_s = s_cum;
+          continue;
+        }
+        if (s_cum > max_check_dist && k >= 4) {
+          break;
+        }
+        if (shield_straight_safe) {
+          if (!probe_vehicle_capsule(bx, by, bpsi, bump_off)) {
+            if (consec_hits == 0) {
+              first_hit_s = mpc_safe_s;
+              first_hit_k = k;
+            }
+            consec_hits++;
+            // Close range (k <= 5 or s_cum <= 0.18m): single hit triggers immediately.
+            // Mid range: require 2 consecutive blocked steps to reject
+            // single-cell 1.5 cm inflation apex grazes on clean solo corners.
+            if (k <= 5 || s_cum <= min_check_dist || consec_hits >= 2) {
+              shield_straight_safe = false;
+              mpc_hit_step = first_hit_k;
+              mpc_safe_s = first_hit_s;
+            }
+          } else {
+            consec_hits = 0;
+            mpc_safe_s = s_cum;
+          }
+        }
+      }
+    } else {
+      // OSQP fallback: simulate cmd_steer from (x0, y0)
+      int mpc_safe_steps = 0;
+      shield_straight_safe = simulate_and_probe_branch(
+          act_x, act_y, act_v, act_psi, act_delta, cmd_steer,
+          std::min(act_v, cmd_speed), check_horizon_s, 12, shield_straight_x,
+          shield_straight_y, &shield_straight_cnt, &mpc_safe_s, &mpc_safe_steps,
+          0.0, 0, skip_s, bump_off, max_check_dist);
+      if (!shield_straight_safe)
+        mpc_hit_step = mpc_safe_steps;
+    }
+
+    // 1. Step 0 (k=0) Full-Lock Evasion Micro-Rollouts (immediate)
+    double k1_l_s = 0.0, k1_r_s = 0.0;
+    int k1_l_st = 0, k1_r_st = 0;
+    shield_k1_l_safe = simulate_and_probe_branch(
+        act_x, act_y, act_v, act_psi, act_delta, +full_steer, v_roll_full,
+        evade_horizon_s, lookahead_steps, shield_k1_l_x, shield_k1_l_y,
+        &shield_k1_l_cnt, &k1_l_s, &k1_l_st, 0.0, 0, skip_s, bump_off,
+        max_evade_dist);
+    shield_k1_r_safe = simulate_and_probe_branch(
+        act_x, act_y, act_v, act_psi, act_delta, -full_steer, v_roll_full,
+        evade_horizon_s, lookahead_steps, shield_k1_r_x, shield_k1_r_y,
+        &shield_k1_r_cnt, &k1_r_s, &k1_r_st, 0.0, 0, skip_s, bump_off,
+        max_evade_dist);
+
+    // 2. Step 2 (k=2) Full-Lock Evasion Micro-Rollouts (consistent s_init!)
+    const double s_step2 = std::hypot(act_x_2 - act_x, act_y_2 - act_y);
+    double k2_l_s = 0.0, k2_r_s = 0.0;
+    int k2_l_st = 0, k2_r_st = 0;
+    shield_k2_l_safe = simulate_and_probe_branch(
+        act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2, +full_steer,
+        v_roll_full, evade_horizon_s, lookahead_steps, shield_k2_l_x,
+        shield_k2_l_y, &shield_k2_l_cnt, &k2_l_s, &k2_l_st, s_step2, 2, skip_s,
+        bump_off, max_evade_dist);
+    shield_k2_r_safe = simulate_and_probe_branch(
+        act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2, -full_steer,
+        v_roll_full, evade_horizon_s, lookahead_steps, shield_k2_r_x,
+        shield_k2_r_y, &shield_k2_r_cnt, &k2_r_s, &k2_r_st, s_step2, 2, skip_s,
+        bump_off, max_evade_dist);
+
+    // Fast path: MPC's actual planned trajectory is collision-free -> no override!
+    if (shield_straight_safe) {
+      return;
+    }
+
+    // 3. Moderate-Steer Evasion Fan (only evaluated when MPC path is blocked!)
+    double k1_ml_s = 0.0, k1_mr_s = 0.0, k2_ml_s = 0.0, k2_mr_s = 0.0;
+    int k1_ml_st = 0, k1_mr_st = 0, k2_ml_st = 0, k2_mr_st = 0;
+    bool k1_ml_safe = simulate_and_probe_branch(
+        act_x, act_y, act_v, act_psi, act_delta, +mid_steer, v_roll_mid,
+        evade_horizon_s, lookahead_steps, nullptr, nullptr, nullptr, &k1_ml_s,
+        &k1_ml_st, 0.0, 0, skip_s, bump_off, max_evade_dist);
+    bool k1_mr_safe = simulate_and_probe_branch(
+        act_x, act_y, act_v, act_psi, act_delta, -mid_steer, v_roll_mid,
+        evade_horizon_s, lookahead_steps, nullptr, nullptr, nullptr, &k1_mr_s,
+        &k1_mr_st, 0.0, 0, skip_s, bump_off, max_evade_dist);
+    bool k2_ml_safe = simulate_and_probe_branch(
+        act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2, +mid_steer,
+        v_roll_mid, evade_horizon_s, lookahead_steps, nullptr, nullptr, nullptr,
+        &k2_ml_s, &k2_ml_st, s_step2, 2, skip_s, bump_off, max_evade_dist);
+    bool k2_mr_safe = simulate_and_probe_branch(
+        act_x_2, act_y_2, act_v_2, act_psi_2, act_delta_2, -mid_steer,
+        v_roll_mid, evade_horizon_s, lookahead_steps, nullptr, nullptr, nullptr,
+        &k2_mr_s, &k2_mr_st, s_step2, 2, skip_s, bump_off, max_evade_dist);
+
+    // Grip-consistent speed ceilings (never accelerate above MPC's cmd_speed!)
+    const double v_gentle_mid = std::max(
+        v_cruise_min,
+        std::min(act_v * shield_brake_scale, v_grip_mid * 1.15));
+    const double v_gentle_full = std::max(
+        v_cruise_min,
+        std::min(act_v * shield_brake_scale, v_grip_full * 1.15));
+    const double v_urgent_full = std::max(
+        v_cruise_min * 0.78,
+        std::min(act_v * shield_brake_scale * 0.75, v_grip_full));
+    const bool is_imminent =
+        (mpc_safe_s < 0.28) || (mpc_hit_step >= 0 && mpc_hit_step <= 5);
+
+    auto pick_left_tiebreak = [&]() -> bool {
+      // 1. Prefer the side where more forward/delayed branches are completely safe
+      int safe_cnt_l = (shield_k1_l_safe ? 1 : 0) + (shield_k2_l_safe ? 2 : 0) +
+                       (k1_ml_safe ? 1 : 0) + (k2_ml_safe ? 2 : 0);
+      int safe_cnt_r = (shield_k1_r_safe ? 1 : 0) + (shield_k2_r_safe ? 2 : 0) +
+                       (k1_mr_safe ? 1 : 0) + (k2_mr_safe ? 2 : 0);
+      if (safe_cnt_l != safe_cnt_r)
+        return safe_cnt_l > safe_cnt_r;
+      // 2. Compare total collision-free travel distance across branches
+      double score_l = k1_l_s + k2_l_s + k1_ml_s + k2_ml_s;
+      double score_r = k1_r_s + k2_r_s + k1_mr_s + k2_mr_s;
+      if (std::abs(score_l - score_r) > 0.02)
+        return score_l > score_r;
+      // 3. Target gap bias, then current steering direction to avoid chatter
+      if (std::abs(xg - x0) > 0.05)
+        return (xg - x0) < 0.0;
+      return delta_0 >= 0.0;
+    };
+
+    const bool ml_clean = k1_ml_safe && (k2_ml_safe || shield_k2_l_safe || (!k2_mr_safe && !shield_k2_r_safe));
+    const bool mr_clean = k1_mr_safe && (k2_mr_safe || shield_k2_r_safe || (!k2_ml_safe && !shield_k2_l_safe));
+
+    // Tier 1: Smooth Immediate Moderate Swerve (+/-mid_steer)
+    // Prefer smooth moderate steer whenever completely collision-free so the
+    // car clears opponents while staying parallel to the 1.0m track walls.
+    // Guard: NEVER un-steer (reduce steering magnitude) when evading in the
+    // same direction MPC is already turning tightly (e.g. 28-deg hairpin)!
+    if (ml_clean || mr_clean) {
+      bool go_left = ml_clean && (!mr_clean || pick_left_tiebreak());
+      shield_active = true;
+      if (go_left) {
+        cmd_steer = (cmd_steer > +mid_steer && shield_k1_l_safe)
+                        ? std::min(+full_steer, cmd_steer)
+                        : +mid_steer;
+      } else {
+        cmd_steer = (cmd_steer < -mid_steer && shield_k1_r_safe)
+                        ? std::max(-full_steer, cmd_steer)
+                        : -mid_steer;
+      }
+      cmd_speed = std::min(cmd_speed, is_imminent ? v_gentle_full : v_gentle_mid);
+      shield_chosen_id = go_left ? 0 : 1; // k2_left / k2_right (smooth evade)
+      shield_severity = 1;
+      return;
+    }
+
+    // Tier 2: Immediate Step-0 Full-Lock Evasion (+/-MAX_STEERING_RAD)
+    if (shield_k1_l_safe || shield_k1_r_safe) {
+      bool go_left =
+          shield_k1_l_safe && (!shield_k1_r_safe || pick_left_tiebreak());
+      shield_active = true;
+      cmd_steer = go_left ? +full_steer : -full_steer;
+      cmd_speed = std::min(cmd_speed, is_imminent ? v_urgent_full : v_gentle_full);
+      shield_chosen_id = go_left ? (is_imminent ? 2 : 0) : (is_imminent ? 3 : 1);
+      shield_severity = is_imminent ? 2 : 1;
+      return;
+    }
+
+    // Tier 3: Inner-Corner-Guarded Step-2 Safe Evasion
+    if (shield_k2_l_safe || shield_k2_r_safe || k2_ml_safe || k2_mr_safe) {
+      bool left_ok = (shield_k2_l_safe || k2_ml_safe);
+      bool right_ok = (shield_k2_r_safe || k2_mr_safe);
+      bool go_left = left_ok && (!right_ok || pick_left_tiebreak());
+      shield_active = true;
+      cmd_speed = std::min(cmd_speed, v_gentle_full);
+      shield_chosen_id = go_left ? 0 : 1;
+      shield_severity = 1;
+      return;
+    }
+
+    // Tier 4: Best-Effort Partial Escape with Hard Braking vs All-Blocked Reverse
+    struct PartialCand {
+      double steer;
+      double safe_s;
+      int safe_steps;
+      int max_steps;
+      double side_bonus;
+    };
+    const double gap_side_sign = (std::abs(xg - x0) > 0.05) ? (((xg - x0) < 0.0) ? 1.0 : -1.0) : 0.0;
+    const PartialCand cands[5] = {
+        {+full_steer, k1_l_s, k1_l_st, lookahead_steps, gap_side_sign > 0 ? 0.02 : 0.0},
+        {-full_steer, k1_r_s, k1_r_st, lookahead_steps, gap_side_sign < 0 ? 0.02 : 0.0},
+        {+mid_steer, k1_ml_s, k1_ml_st, lookahead_steps, gap_side_sign > 0 ? 0.015 : 0.0},
+        {-mid_steer, k1_mr_s, k1_mr_st, lookahead_steps, gap_side_sign < 0 ? 0.015 : 0.0},
+        {0.0, z0_safe_s, z0_safe_steps, 12, 0.0},
+    };
+    int best_idx = 0;
+    double best_score = cands[0].safe_s + cands[0].side_bonus;
+    for (int i = 1; i < 5; ++i) {
+      double sc = cands[i].safe_s + cands[i].side_bonus;
+      if (sc > best_score + 1e-4) {
+        best_score = sc;
+        best_idx = i;
+      }
+    }
+    const double best_s = cands[best_idx].safe_s;
+    const double best_frac =
+        static_cast<double>(cands[best_idx].safe_steps) /
+        static_cast<double>(std::max(1, cands[best_idx].max_steps));
+
+    const bool has_braking_room = (best_s >= shield_rev_dist_m);
+    const bool has_partial_escape =
+        (best_frac >= shield_min_escape_frac && best_s >= 0.16 &&
+         best_s >= (mpc_safe_s - 0.01));
+
+    if (has_braking_room || has_partial_escape) {
+      shield_active = true;
+      cmd_steer = cands[best_idx].steer;
+      cmd_speed = std::min(cmd_speed, std::max(0.35, v_cruise_min * 0.55));
+      shield_chosen_id = (cmd_steer >= 0.0) ? 2 : 3;
+      shield_severity = 2;
+      return;
+    }
+
+    // All forward evasion paths exhausted -> recommend reverse recovery
+    // Also steer toward longest-clearance branch so Brake-First frames evade while stopping!
+    shield_active = true;
+    shield_chosen_id = 4; // ALL_BLOCKED_REVERSE
+    cmd_steer = cands[best_idx].steer;
+    cmd_speed = 0.0;
+    shield_severity = 3;
   }
 
   // --------------------------------------------------------------------------
@@ -1425,6 +1800,7 @@ public:
       best_line_count = N + 1;
       best_line_x[0] = x0;
       best_line_y[0] = y0;
+      best_line_psi[0] = psi0;
       double cur_x = x0;
       double cur_y = y0;
       double cur_psi = psi0;
@@ -1445,6 +1821,7 @@ public:
 
         best_line_x[k + 1] = cur_x;
         best_line_y[k + 1] = cur_y;
+        best_line_psi[k + 1] = cur_psi;
 
         if (k == 1) {
           // Exactly at Step 2 (end of step 1 rollout):
@@ -1596,6 +1973,10 @@ SL_MPC_API void sl_mpc_reset(void *handle) {
   if (handle) {
     auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
     planner->has_solution = false;
+    planner->shield_active = false;
+    planner->shield_chosen_id = -1;
+    planner->shield_severity = 0;
+    planner->best_line_count = 0;
   }
 }
 
@@ -1819,6 +2200,41 @@ SL_MPC_API int sl_mpc_get_shield_active(void *handle) {
     return 0;
   auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
   return planner->shield_active ? 1 : 0;
+}
+
+SL_MPC_API int sl_mpc_get_shield_severity(void *handle) {
+  if (!handle)
+    return 0;
+  auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
+  return planner->shield_severity;
+}
+
+SL_MPC_API void sl_mpc_set_shield_params(
+    void *handle, int shield_mode, double check_horizon_s,
+    double speed_horizon_gain, double evade_horizon_s, double skip_s_m,
+    double mid_steer_frac, double brake_scale, double min_escape_frac,
+    double bumper_offset_m, double max_check_dist_m, double rev_dist_m) {
+  if (!handle)
+    return;
+  auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
+  planner->shield_mode = std::max(0, std::min(2, shield_mode));
+  planner->shield_check_horizon_s =
+      std::max(0.08, std::min(0.45, check_horizon_s));
+  planner->shield_speed_horizon_gain =
+      std::max(0.0, std::min(0.12, speed_horizon_gain));
+  planner->shield_evade_horizon_s =
+      std::max(0.08, std::min(0.35, evade_horizon_s));
+  planner->shield_skip_s_m = std::max(0.0, std::min(0.15, skip_s_m));
+  planner->shield_mid_steer_frac =
+      std::max(0.20, std::min(0.85, mid_steer_frac));
+  planner->shield_brake_scale = std::max(0.35, std::min(1.00, brake_scale));
+  planner->shield_min_escape_frac =
+      std::max(0.25, std::min(1.01, min_escape_frac));
+  planner->shield_bumper_offset_m =
+      std::max(0.02, std::min(0.10, bumper_offset_m));
+  planner->shield_max_check_dist_m =
+      std::max(0.25, std::min(1.20, max_check_dist_m));
+  planner->shield_rev_dist_m = std::max(0.12, std::min(0.45, rev_dist_m));
 }
 
 } // extern "C"
