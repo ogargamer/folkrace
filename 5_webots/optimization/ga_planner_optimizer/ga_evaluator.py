@@ -477,7 +477,7 @@ class ParallelWorkerPool:
             worker = fig8_q.get()
             try:
                 fitness, metrics = worker.evaluate(
-                    planner_name, genome.to_dict(), max(float(fig8_duration_s), float(duration_s) + 5.0), use_track2=False, park_opponents=False
+                    planner_name, genome.to_dict(), max(float(fig8_duration_s), float(duration_s) + 5.0), use_track2=False, park_opponents=True
                 )
                 return ("fig8", cand_idx, fitness, metrics)
             finally:

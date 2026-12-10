@@ -6,7 +6,7 @@
   Evaluates candidate planner genomes across 4 real Webots scenarios in parallel:
     1. track_racing.wbt SOLO  (35s, ~6 laps, 0 opponent noise -> pure lap times)
     2. track_racing.wbt T1+T2 (30s each: forward & reverse physical opponents)
-    3. track_figure8.wbt      (40s, ~5 full Figure-8 laps, 0 deg net yaw)
+    3. track_figure8.wbt      (45s, 3D walled bridge-over-track solo, 0 deg net yaw)
 
   Reports per-lap split times (Lap 1 vs Lap 2+), loop-closure accuracy,
   flow confidence, shield/recovery counts, and multi-track aggregate fitness.
@@ -125,7 +125,7 @@ def evaluate_candidates(
     candidates: List[Tuple[str, Dict[str, Any]]],
     solo_s: float = 35.0,
     race_s: float = 30.0,
-    fig8_s: float = 40.0,
+    fig8_s: float = 45.0,
     race_repeats: int = 1,
     base_port: int = 10310,
 ) -> List[Dict[str, Any]]:
@@ -255,7 +255,7 @@ def main():
     parser.add_argument("--single", action="store_true", help="Evaluate only the specified genome (no ablation suite)")
     parser.add_argument("--solo-s", type=float, default=35.0)
     parser.add_argument("--race-s", type=float, default=30.0)
-    parser.add_argument("--fig8-s", type=float, default=40.0)
+    parser.add_argument("--fig8-s", type=float, default=45.0)
     parser.add_argument("--repeats", type=int, default=1, help="Parallel repeats of T1+T2 traffic trials (1-6)")
     parser.add_argument("--quick", action="store_true", help="Run compact 4-config suite (Baseline, M1, CombGentle, CombAggr)")
     parser.add_argument("--out", type=str, default=None, help="Optional JSON output report path")

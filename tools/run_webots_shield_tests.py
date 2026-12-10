@@ -4,8 +4,9 @@
   AUTOMATED WEBOTS 3D MULTI-WORLD SHIELD BENCHMARK & FORENSIC PROFILER
 ================================================================================
   Evaluates shield configurations across Track 1 (forward traffic), Track 2
-  (oncoming reverse traffic), Figure-8 Traffic, Track 1 Solo, and Figure-8 Solo
-  using parallel headless Webots workers.
+  (oncoming reverse traffic), and Track 1 Solo using parallel headless Webots
+  workers. (Figure-8 is a 3D bridge-over-track world reserved for track-flow
+  testing via tools/benchmark_track_flow.py and tools/test_track_flow.py.)
 
   Reports survival rates, fitness, distance, lap times, opponent contacts,
   near-wall grazes, shield activation breakdown by branch, recovery rates,
@@ -141,10 +142,19 @@ def _print_summary(label: str, summaries: Dict[str, Dict[str, Any]], show_traces
         tot_surv = t1["survived"] + t2["survived"] + f8["survived"]
         tot_n = t1["n"] + t2["n"] + f8["n"]
         parts.append(f"TrafficCompFit={comp_traffic:.2f} (Surv={tot_surv}/{tot_n}={100.0*tot_surv/tot_n:.1f}%)")
+    elif t1.get("n") and t2.get("n"):
+        f1, f2 = t1["fit_mean"], t2["fit_mean"]
+        comp_traffic = 0.85 * (0.65 * f1 + 0.35 * f2) + 0.15 * min(f1, f2)
+        tot_surv = t1["survived"] + t2["survived"]
+        tot_n = t1["n"] + t2["n"]
+        parts.append(f"RaceCompFit={comp_traffic:.2f} (Surv={tot_surv}/{tot_n}={100.0*tot_surv/tot_n:.1f}%)")
     if t1.get("n") and t2.get("n") and f8.get("n") and s1.get("n") and sf8.get("n"):
         race_fit = 0.5 * (t1["fit_mean"] + t2["fit_mean"])
         overall4 = 0.25 * (race_fit + f8["fit_mean"] + s1["fit_mean"] + sf8["fit_mean"])
         parts.append(f"Overall4Fit={overall4:.2f}")
+    elif t1.get("n") and t2.get("n") and s1.get("n"):
+        race_fit = 0.5 * (t1["fit_mean"] + t2["fit_mean"])
+        parts.append(f"RaceAvgFit={race_fit:.2f} | SoloFit={s1['fit_mean']:.2f}")
     if parts:
         print("  " + "-" * 106, flush=True)
         print("  COMPOSITE: " + "  |  ".join(parts), flush=True)
@@ -292,11 +302,11 @@ def main() -> int:
         g2.update(json.loads(args.compare_json))
         configs.append((args.compare_label, g2))
 
-    # Split workers: ~60% track_racing (runs T1+T2 sequentially per trial), ~40% figure8
-    n_fig8 = max(1, min(args.cores // 3, args.repeats)) if os.path.isfile(FIGURE8_WORLD_PATH) else 0
-    n_main = max(1, args.cores - n_fig8)
+    # Shield benchmark runs exclusively on track_racing.wbt (Figure-8 is strictly for track-flow testing)
+    n_fig8 = 0
+    n_main = max(1, args.cores)
 
-    print(f"[ShieldBench] Launching {n_main} track_racing + {n_fig8} figure8 Webots workers...", flush=True)
+    print(f"[ShieldBench] Launching {n_main} track_racing Webots workers...", flush=True)
     t_init = time.perf_counter()
     main_workers: List[HeadlessWebotsWorker] = []
     fig8_workers: List[HeadlessWebotsWorker] = []

@@ -40,7 +40,7 @@ except ImportError:
     WEBOTS_AVAILABLE = False
 
 from vehicle_harness import FolkraceVehicle, read_tof_multi_ray
-from progress_tracker import WebotsTrackProgressTracker, load_track_walls
+from progress_tracker import WebotsTrackProgressTracker, load_track_walls, load_track_walls_3d, min_wall_distance_3d
 from obstacle_engine import ReverseObstacleEngine, MovingObstacleManager
 from brain.planner_config import (
     TIME_STEP_MS,
@@ -110,7 +110,8 @@ def run_racing_studio(robot: any, vehicle: FolkraceVehicle) -> None:
     print("  Zero cheating: 16-ch ToF, IMU+Encoder Odometry, Curvilinear S-L MPC", flush=True)
     print("=" * 80, flush=True)
 
-    traj_csv = find_trajectory_csv()
+    is_figure8_world = bool(getattr(vehicle, "_has_bridge_world", False))
+    traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv") if is_figure8_world else find_trajectory_csv()
     obs_engine = ReverseObstacleEngine(traj_csv, speed_mps=MOVING_OBSTACLE_SPEED_MPS)
     obs_manager = MovingObstacleManager(
         robot=robot,
@@ -134,7 +135,6 @@ def run_racing_studio(robot: any, vehicle: FolkraceVehicle) -> None:
     except Exception as e:
         print(f"[Racing Studio] Note: Could not bind command port 9877: {e}", flush=True)
 
-    traj_csv = find_trajectory_csv()
     track_tracker = WebotsTrackProgressTracker(traj_csv)
     track_tracker.reset(vehicle.get_ground_truth_pose()[:2])
 
@@ -449,7 +449,8 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
 
     vehicle.configure(genes)
 
-    traj_csv = find_trajectory_csv()
+    is_figure8_world = bool(getattr(vehicle, "_has_bridge_world", False))
+    traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv") if is_figure8_world else find_trajectory_csv()
     try:
         obs_dir = int(os.environ.get("FOLKRACE_OBS_DIRECTION", MOVING_OBSTACLE_DIRECTION))
     except ValueError:
@@ -465,11 +466,16 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
     )
 
     track_tracker = WebotsTrackProgressTracker(traj_csv)
-    track_left_wall, track_right_wall = load_track_walls()
+    world_for_walls = os.path.join(MY_PROJECT_DIR, "worlds", "track_figure8.wbt") if is_figure8_world else None
+    track_left_wall, track_right_wall = load_track_walls(world_for_walls)
 
     from ga_planner_config import ROBOT_START_POS, ROBOT_START_ROT
-    start_pos = list(ROBOT_START_POS)
-    start_rot = list(ROBOT_START_ROT)
+    if is_figure8_world and vehicle._trans_field is not None and vehicle._rot_field is not None:
+        start_pos = [float(v) for v in vehicle._trans_field.getSFVec3f()]
+        start_rot = [float(v) for v in vehicle._rot_field.getSFRotation()]
+    else:
+        start_pos = list(ROBOT_START_POS)
+        start_rot = list(ROBOT_START_ROT)
     vehicle.reset(start_pos=start_pos, start_rot=start_rot)
     obs_manager.reset()
     track_tracker.reset(start_pos[:2])
@@ -790,7 +796,8 @@ def run_fast_champion_drive(robot: any, vehicle: FolkraceVehicle) -> None:
     if genes and not already_configured:
         vehicle.configure(genes)
 
-    traj_csv = find_trajectory_csv()
+    is_figure8_world = bool(getattr(vehicle, "_has_bridge_world", False))
+    traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv") if is_figure8_world else find_trajectory_csv()
     try:
         obs_dir = int(os.environ.get("FOLKRACE_OBS_DIRECTION", MOVING_OBSTACLE_DIRECTION))
     except ValueError:
@@ -806,8 +813,12 @@ def run_fast_champion_drive(robot: any, vehicle: FolkraceVehicle) -> None:
     )
 
     from ga_planner_config import ROBOT_START_POS, ROBOT_START_ROT
-    start_pos = list(ROBOT_START_POS)
-    start_rot = list(ROBOT_START_ROT)
+    if is_figure8_world and vehicle._trans_field is not None and vehicle._rot_field is not None:
+        start_pos = [float(v) for v in vehicle._trans_field.getSFVec3f()]
+        start_rot = [float(v) for v in vehicle._rot_field.getSFRotation()]
+    else:
+        start_pos = list(ROBOT_START_POS)
+        start_rot = list(ROBOT_START_ROT)
     vehicle.reset(start_pos=start_pos, start_rot=start_rot)
     obs_manager.reset()
 
@@ -1287,8 +1298,8 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
 
     worker_port = int(os.environ.get("GA_WORKER_PORT", BASE_WORKER_PORT))
     world_path_env = os.environ.get("GA_WORLD_PATH", "").strip()
-    is_figure8 = ("figure8" in os.path.basename(world_path_env).lower())
-    print(f"[GA Worker] Initializing on TCP port {worker_port} (world={os.path.basename(world_path_env) or 'track_racing.wbt'})...", flush=True)
+    is_figure8 = ("figure8" in os.path.basename(world_path_env).lower()) or bool(getattr(vehicle, "_has_bridge_world", False))
+    print(f"[GA Worker] Initializing on TCP port {worker_port} (world={os.path.basename(world_path_env) or ('track_figure8.wbt' if is_figure8 else 'track_racing.wbt')})...", flush=True)
 
     if is_figure8:
         traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv")
@@ -1305,7 +1316,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         elevation_z=MOVING_OBSTACLE_Z_ELEVATION,
         speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS,
     )
-    track_left_wall, track_right_wall = load_track_walls(world_for_walls)
+    track_walls_3d = load_track_walls_3d(world_for_walls)
 
     # Auto-read world spawn pose from robot node when on alternate tracks (e.g. Figure-8)
     if is_figure8 and vehicle._trans_field is not None and vehicle._rot_field is not None:
@@ -1397,14 +1408,13 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             telemetry, planner_ran = vehicle.step(dt=DT, full_telemetry=False)
 
             gx, gy, gyaw = vehicle.get_ground_truth_pose()
+            gz = vehicle.get_ground_truth_z()
             v_cur = telemetry.get("v_fused", 0.0)
             true_speeds.append(v_cur)
 
             closest_wall_m = 9.99
-            if len(track_left_wall) > 0 and len(track_right_wall) > 0:
-                min_dl_sq = np.min((track_left_wall[:, 0] - gx) ** 2 + (track_left_wall[:, 1] - gy) ** 2)
-                min_dr_sq = np.min((track_right_wall[:, 0] - gx) ** 2 + (track_right_wall[:, 1] - gy) ** 2)
-                closest_wall_m = math.sqrt(min(min_dl_sq, min_dr_sq))
+            if len(track_walls_3d) > 0:
+                closest_wall_m = min_wall_distance_3d(track_walls_3d, gx, gy, gz)
                 if closest_wall_m < 0.08:
                     near_wall_steps += 1
 

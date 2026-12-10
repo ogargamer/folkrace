@@ -293,6 +293,34 @@ class FolkraceVehicle:
         if not defer_tof_enable:
             self.enable_tof_sensors()
 
+        # Bridge-over-track ToF visibility masking (makes ramp deck & floor 100% invisible to Lidars
+        # while keeping them visible in Webots 3D GUI, and prevents horizontal up-ramp rays from
+        # seeing through the invisible ramp to hit the lower underpass crossing walls behind it).
+        self._tof_lidar_nodes: List[Any] = []
+        self._underpass_walls_node: Any = None
+        self._underpass_walls_visible: Optional[bool] = None
+        self._has_bridge_world: bool = False
+        if self.is_supervisor and hasattr(robot, "getFromDevice") and hasattr(robot, "getFromDef"):
+            try:
+                for dev in self.tof_devices:
+                    if dev is not None:
+                        tag = getattr(dev, "_tag", dev)
+                        lnode = robot.getFromDevice(tag)
+                        if lnode is not None:
+                            self._tof_lidar_nodes.append(lnode)
+                bridge_phys = robot.getFromDef("BRIDGE_DECK_PHYSICS")
+                bridge_vis = robot.getFromDef("BRIDGE_DECK_VISUAL")
+                if bridge_phys is not None or bridge_vis is not None:
+                    self._has_bridge_world = True
+                    for def_name in ("BRIDGE_DECK_VISUAL", "TRACK_FLOOR", "START_FINISH_LINE"):
+                        node = robot.getFromDef(def_name)
+                        if node is not None:
+                            for lnode in self._tof_lidar_nodes:
+                                node.setVisibility(lnode, False)
+                    self._underpass_walls_node = robot.getFromDef("UNDERPASS_CROSSING_WALLS")
+            except Exception as e:
+                print(f"[VehicleHarness] Warning: Bridge ToF visibility setup failed: {e}", flush=True)
+
         self.imu_dev = (
             robot.getDevice("bno08x_imu")
             or robot.getDevice("imu")
@@ -562,8 +590,39 @@ class FolkraceVehicle:
                 dev.enable(self._tof_step_ms_int)
         self._tofs_enabled = True
 
+    def _update_bridge_tof_visibility(self) -> None:
+        """
+        On bridge-over-track worlds (track_figure8.wbt), hides UNDERPASS_CROSSING_WALLS
+        from the robot's ToF Lidars ONLY while the robot is on the upper Eastbound
+        ramp/bridge corridor so horizontal ToFs cannot see through the ToF-invisible ramp
+        deck and falsely detect the lower tunnel wall behind it.
+        """
+        if self._underpass_walls_node is None or not self._tof_lidar_nodes or self._trans_field is None:
+            return
+        try:
+            pos = self._trans_field.getSFVec3f()
+            gx, gy, gz = float(pos[0]), float(pos[1]), float(pos[2])
+            on_upper_corridor = (gz >= 0.08) or (abs(gy) < 0.55 and abs(gx) > 0.55)
+            want_visible = not on_upper_corridor
+            if want_visible != self._underpass_walls_visible:
+                for lnode in self._tof_lidar_nodes:
+                    self._underpass_walls_node.setVisibility(lnode, want_visible)
+                self._underpass_walls_visible = want_visible
+        except Exception:
+            pass
+
+    def get_ground_truth_z(self) -> float:
+        """Returns ground-truth world Z elevation (m) if supervisor available, else 0.0275."""
+        if self.is_supervisor and self._trans_field is not None:
+            try:
+                return float(self._trans_field.getSFVec3f()[2])
+            except Exception:
+                pass
+        return 0.0275
+
     def read_tof_sensors(self) -> Dict[str, float]:
         """Reads all 16 ToF range zones (from 4-bank Lidars or 16 legacy devices) and returns a dict."""
+        self._update_bridge_tof_visibility()
         cached_tofs: Dict[str, float] = {}
         noise_pct = getattr(self, "tof_noise_pct", float(os.environ.get("TOF_NOISE_PCT", 0.0)))
         if self.tof_banks:

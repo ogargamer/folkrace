@@ -36,9 +36,10 @@ AUTO_SCALE_EVAL_DURATION: bool = True
 EVAL_DURATION_HOURLY_GROWTH_S: float = 2.50  # Linear seconds added per wall-clock hour (+5s every 2h)
 EVAL_DURATION_MAX_S: float = 60.0            # Maximum simulation duration ceiling
 
-# Multi-World Figure-8 Validation in GA (averages Track 1 + Track 2 + Figure-8)
-USE_FIGURE8_TRACK: bool = True
-FIGURE8_EVAL_DURATION_S: float = 35.0
+# Multi-World Figure-8 Validation in GA (disabled by default: track_figure8.wbt is strictly
+# a 3D walled bridge-over-track world for IMU track-flow testing, not GA traffic optimization)
+USE_FIGURE8_TRACK: bool = False
+FIGURE8_EVAL_DURATION_S: float = 45.0
 
 # Number of evaluation runs per candidate to average (1 for deterministic, >1 if noisy)
 RUNS_PER_EVALUATION: int = 1

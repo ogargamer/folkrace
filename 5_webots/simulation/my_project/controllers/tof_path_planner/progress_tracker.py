@@ -51,6 +51,71 @@ def load_track_walls(world_path: Optional[str] = None) -> Tuple[np.ndarray, np.n
     return np.zeros((0, 2)), np.zeros((0, 2))
 
 
+def load_track_walls_3d(world_path: Optional[str] = None) -> np.ndarray:
+    """
+    Loads 3D wall columns [x, y, z_bot, z_top] from a Webots world file
+    (track_left_wall, track_right_wall, and optional underpass_crossing_walls).
+    Supports both flat tracks and 3D bridge-over-track worlds without false
+    cross-level wall collisions.
+    """
+    if world_path is None:
+        world_path = os.path.join(MY_PROJECT_DIR, "worlds", "track_racing.wbt")
+
+    if not os.path.exists(world_path):
+        return np.zeros((0, 4), dtype=float)
+
+    try:
+        with open(world_path, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+
+        all_cols: List[np.ndarray] = []
+        for wall_name in ("track_left_wall", "track_right_wall", "underpass_crossing_walls"):
+            start_idx = text.find(f'name "{wall_name}"')
+            if start_idx == -1:
+                start_idx = text.find(wall_name)
+            if start_idx == -1:
+                continue
+            m = re.search(r"Coordinate\s*\{\s*point\s*\[\s*([-\d\.\s,]+)\]", text[start_idx:])
+            if not m:
+                continue
+            pts = np.array([float(x) for x in m.group(1).replace(",", " ").split() if x], dtype=float).reshape(-1, 3)
+            half = len(pts) // 2
+            if half > 0 and len(pts) % 2 == 0 and np.allclose(pts[:half, :2], pts[half:, :2], atol=1e-3):
+                z_bot = np.minimum(pts[:half, 2], pts[half:, 2])
+                z_top = np.maximum(pts[:half, 2], pts[half:, 2])
+                cols = np.column_stack([pts[:half, 0], pts[:half, 1], z_bot, z_top])
+            else:
+                cols = np.column_stack([pts[:, 0], pts[:, 1], pts[:, 2], pts[:, 2] + 0.12])
+            all_cols.append(cols)
+
+        if all_cols:
+            return np.vstack(all_cols)
+    except Exception as e:
+        print(f"[ProgressTracker] Warning: Could not load 3D track walls from {world_path}: {e}", flush=True)
+
+    return np.zeros((0, 4), dtype=float)
+
+
+def min_wall_distance_3d(
+    wall_cols: np.ndarray,
+    gx: float,
+    gy: float,
+    gz: float = 0.0275,
+    chassis_height: float = 0.095,
+) -> float:
+    """Computes horizontal distance (m) to the nearest wall column overlapping the robot's Z span."""
+    if wall_cols is None or len(wall_cols) == 0:
+        return 9.99
+    z_lo = float(gz)
+    z_hi = float(gz) + float(chassis_height)
+    mask = (wall_cols[:, 2] <= z_hi) & (wall_cols[:, 3] >= z_lo)
+    if not np.any(mask):
+        return 9.99
+    sub = wall_cols[mask]
+    d_sq = (sub[:, 0] - gx) ** 2 + (sub[:, 1] - gy) ** 2
+    return math.sqrt(float(np.min(d_sq)))
+
+
 class WebotsTrackProgressTracker:
     """
     Monotonically tracks true ground-truth progress along the racing line.
