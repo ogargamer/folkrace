@@ -348,7 +348,31 @@ def test_6_all_freeze_gates_and_3wd_immunity() -> None:
     assert est_3wd.updates_down == 0 and math.isclose(est_3wd.mu_est, 0.92, abs_tol=1e-9), (
         "3WD/back-EMF straight acceleration shortfall falsely dragged mu_est down"
     )
-    print("  -> PASSED (all 11 freeze gates + zero-accel guard + 3WD/back-EMF immunity verified)")
+
+    # Speed-dependent steering-cap parity: at high speed (v=3.5 m/s, mu=0.80), electronic_diff
+    # caps driver_steer_rad to atan(1.25*0.80*g*L/v^2) + 0.16 ~= 0.266 rad. Raw MPC steer=0.48 rad
+    # must NOT falsely trigger understeer when gyro_z tracks the capped steer cleanly.
+    est_cap = OnlineTractionEstimator(mu_clean=0.80, shadow_mode=False)
+    v_hi = 3.50
+    delta_grip = math.atan((1.25 * 0.80 * GRAVITY_G * WHEELBASE) / (v_hi * v_hi))
+    steer_capped = min(MAX_STEERING_RAD, delta_grip + 0.16)
+    omega_capped = (v_hi * math.tan(steer_capped)) / WHEELBASE
+    for _ in range(60):
+        est_cap.update(
+            v_est=v_hi,
+            steer_cmd_rad=0.48,  # Uncapped raw MPC demand (> steer_capped)
+            gyro_z_rad_s=omega_capped * 0.78,  # Normal ~22% slip compliance on capped steer
+            accel_fwd=0.0,
+            accel_lat=0.72 * GRAVITY_G,
+            slip_state="NORMAL",
+            f_tof_m=2.00,
+            dt=DT,
+            effective_mu=0.80,
+        )
+    assert est_cap.updates_down == 0 and math.isclose(est_cap.mu_est, 0.80, abs_tol=1e-9), (
+        f"High-speed steering cap mismatch falsely triggered understeer: mu={est_cap.mu_est}"
+    )
+    print("  -> PASSED (all 11 freeze gates + zero-accel guard + 3WD immunity + steer-cap parity verified)")
 
 
 # ------------------------------------------------------------------------------
@@ -888,6 +912,9 @@ def replay_flight_db(db_spec: str, mu_clean: float = 0.92) -> int:
         t = float(f.get("sim_time", 0.0))
         dt = (t - prev_t) if (prev_t is not None and 0.002 < (t - prev_t) < 0.25) else DT
         prev_t = t
+        rec_state = f.get("recovery_state") or (
+            "DRIVE" if f.get("mode") in ("SL_MPC", "RAMP_SL_MPC", "DRIVE") else f.get("mode", "DRIVE")
+        )
         res = est.update(
             v_est=float(f.get("v_real", 0.0)),
             steer_cmd_rad=math.radians(float(f.get("steer_cmd_deg", 0.0))),
@@ -897,7 +924,7 @@ def replay_flight_db(db_spec: str, mu_clean: float = 0.92) -> int:
             slip_state=str(f.get("slip_state", "NORMAL")),
             f_tof_m=float(f.get("f_tof_min", 2.4)),
             shield_active=bool(f.get("shield_active", False)),
-            recovery_state=str(f.get("mode", "DRIVE")),
+            recovery_state=str(rec_state),
             is_on_ramp=bool(f.get("is_on_ramp", False)),
             pitch_deg=float(f.get("pitch_deg", 0.0)),
             roll_deg=float(f.get("roll_deg", 0.0)),

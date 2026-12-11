@@ -9,8 +9,9 @@
 
   Scenarios:
     1. clean_tire_pace           - High clean-silicone friction (0.95)
-    2. dusty_degrading_adaptive  - Mid-run drop (0.95 -> 0.50) vs fixed high mu
-    3. proximity_recovery_freeze - Wall proximity (f_tof < 0.25) & recovery freeze
+    2. upward_clean_recovery     - Low dusty start (0.55) on clean (0.95) floor
+    3. dusty_degrading_adaptive  - Mid-run drop (0.95 -> 0.50) vs fixed high mu
+    4. proximity_recovery_freeze - Wall proximity (f_tof < 0.25) & recovery freeze
 ================================================================================
 """
 
@@ -70,9 +71,29 @@ def run_traction_suite(
     env["PYTHONUNBUFFERED"] = "1"
 
     port_arg = [f"--port={port}"] if port is not None else []
-    mode_arg = "--mode=realtime" if render else "--mode=fast"
-    # Desktop-attached session (--mode=fast --batch without CREATE_NO_WINDOW) avoids Windows OpenGL crashes
-    cmd = [WEBOTS_BIN, *port_arg, mode_arg, "--batch", "--stdout", "--stderr", WORLD_PATH]
+    if render:
+        cmd = [WEBOTS_BIN, *port_arg, "--mode=realtime", "--batch", "--stdout", "--stderr", WORLD_PATH]
+        startupinfo = None
+        creationflags = 0
+    else:
+        cmd = [
+            WEBOTS_BIN,
+            *port_arg,
+            "--mode=fast",
+            "--no-rendering",
+            "--batch",
+            "--minimize",
+            "--stdout",
+            "--stderr",
+            WORLD_PATH,
+        ]
+        startupinfo = None
+        creationflags = 0
+        if sys.platform == "win32":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
     t0 = time.perf_counter()
     proc = subprocess.Popen(
@@ -82,6 +103,8 @@ def run_traction_suite(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        startupinfo=startupinfo,
+        creationflags=creationflags,
     )
     try:
         stdout_txt, _ = proc.communicate(timeout=timeout_s)

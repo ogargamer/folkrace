@@ -31,6 +31,7 @@ try:
     from .planner_config import (
         GRAVITY_G,
         WHEELBASE,
+        MAX_STEERING_RAD,
         TRACTION_EST_ENABLED,
         TRACTION_EST_SHADOW_MODE,
         TRACTION_EST_MU_CLEAN,
@@ -47,6 +48,7 @@ except ImportError:
     from planner_config import (
         GRAVITY_G,
         WHEELBASE,
+        MAX_STEERING_RAD,
         TRACTION_EST_ENABLED,
         TRACTION_EST_SHADOW_MODE,
         TRACTION_EST_MU_CLEAN,
@@ -61,18 +63,20 @@ except ImportError:
     )
 
 
-# Match ESP32 electronic_diff.cpp yaw-reference dynamics
+# Match ESP32 electronic_diff.cpp yaw-reference & speed-based steering-cap dynamics
 YAW_REF_TAU_S = 0.055          # 55 ms chassis + servo yaw buildup lag (kGyroYawRefTauS)
 YAW_REF_UNWIND_TAU_S = 0.020   # 20 ms fast unwind when straightening (kGyroYawRefUnwindTauS)
 ACCEL_LPF_TAU_S = 0.045        # ~3.5 Hz 1st-order LPF on planar linear acceleration
 GYRO_LPF_TAU_S = 0.025         # ~6.4 Hz light LPF on gyro_z to reject single-tick spikes
+EDIFF_STEER_GRIP_MARGIN = 1.25 # Match electronic_diff.cpp kSteerGripMargin
+EDIFF_PEAK_FRONT_SLIP_RAD = 0.16  # Match electronic_diff.cpp kPeakFrontSlipRad
 
 # Freeze-gate thresholds
 FREEZE_MIN_F_TOF_M = 0.25
 FREEZE_MAX_PITCH_DEG = 5.0
 FREEZE_MAX_ROLL_DEG = 10.0
 FREEZE_MIN_SPEED_MPS = 1.00
-FREEZE_MAX_STEER_RATE_RAD_S = 2.00
+FREEZE_MAX_STEER_RATE_RAD_S = 5.00  # Reject rapid steering flicks/reversals without killing mid-corner MPC modulation
 
 # Saturation & plausibility thresholds
 MIN_PLANAR_ACCEL_MPS2 = 1.00   # >= ~0.10 g floor rejects offline/zeroed IMU or airborne spin
@@ -109,10 +113,11 @@ class OnlineTractionEstimator:
         up_confirm_s: float = TRACTION_EST_UP_CONFIRM_S,
         down_margin: float = TRACTION_EST_DOWN_MARGIN,
         up_margin: float = TRACTION_EST_UP_MARGIN,
-        down_tau_s: float = 1.20,
-        up_tau_s: float = 2.00,
+        down_tau_s: float = 0.50,
+        up_tau_s: float = 1.25,
         wheelbase_m: float = WHEELBASE,
         gravity_g: float = GRAVITY_G,
+        max_steer_rad: float = MAX_STEERING_RAD,
     ):
         self.enabled: bool = bool(enabled)
         self.shadow_mode: bool = bool(shadow_mode)
@@ -130,6 +135,7 @@ class OnlineTractionEstimator:
         self.up_tau_s: float = max(0.10, float(up_tau_s))
         self.wheelbase_m: float = max(0.05, float(wheelbase_m))
         self.gravity_g: float = max(1.0, float(gravity_g))
+        self.max_steer_rad: float = max(0.10, float(max_steer_rad))
 
         self.reset()
 
@@ -192,6 +198,7 @@ class OnlineTractionEstimator:
         pitch_deg: float = 0.0,
         roll_deg: float = 0.0,
         dt: float = 1.0 / 60.0,
+        effective_mu: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Executes one 60 Hz traction estimation step.
@@ -203,10 +210,23 @@ class OnlineTractionEstimator:
         safe_dt = min(safe_dt, 0.10)
 
         v_val = float(v_est) if math.isfinite(v_est) else 0.0
-        steer_val = float(steer_cmd_rad) if math.isfinite(steer_cmd_rad) else 0.0
+        raw_steer_val = float(steer_cmd_rad) if math.isfinite(steer_cmd_rad) else 0.0
         gyro_val = float(gyro_z_rad_s) if math.isfinite(gyro_z_rad_s) else 0.0
 
-        # 1. Steering transient rate
+        # 0. Mirror electronic_diff speed-dependent steering cap so clipped high-speed
+        # commands do not inflate omega_kin and cause false understeer triggers.
+        steer_val = _clamp(raw_steer_val, -self.max_steer_rad, self.max_steer_rad)
+        mu_cap_ref = float(effective_mu) if (effective_mu is not None and math.isfinite(effective_mu)) else self.mu_est
+        mu_cap_ref = max(0.20, mu_cap_ref)
+        if abs(v_val) > 0.50:
+            delta_grip = math.atan(
+                (EDIFF_STEER_GRIP_MARGIN * mu_cap_ref * self.gravity_g * self.wheelbase_m)
+                / (v_val * v_val)
+            )
+            steer_cap_rad = min(self.max_steer_rad, delta_grip + EDIFF_PEAK_FRONT_SLIP_RAD)
+            steer_val = _clamp(steer_val, -steer_cap_rad, steer_cap_rad)
+
+        # 1. Steering transient rate (computed on effective capped driver steer)
         if self._prev_steer_cmd is None:
             steer_rate = 0.0
         else:
@@ -275,8 +295,14 @@ class OnlineTractionEstimator:
             freeze_reason = "steer_transient"
 
         if freeze_reason:
-            self._sat_timer_s = 0.0
-            self._up_timer_s = 0.0
+            if freeze_reason == "steer_transient":
+                # Brief mid-corner steering modulation pauses adaptation and gently decays
+                # confirmation timers instead of wiping a sustained tire-saturation streak.
+                self._sat_timer_s = max(0.0, self._sat_timer_s - safe_dt)
+                self._up_timer_s = max(0.0, self._up_timer_s - safe_dt)
+            else:
+                self._sat_timer_s = 0.0
+                self._up_timer_s = 0.0
             self.sat_state = "NONE"
             self.frozen = True
             self.freeze_reason = freeze_reason

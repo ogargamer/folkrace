@@ -139,6 +139,7 @@ static std::atomic<int64_t> s_last_cli_drive_us{0};
 static std::atomic<uint32_t> s_stm32_pending_ops{0};
 static std::atomic<bool> s_clear_wheel_isolation{false};
 static std::atomic<float> s_road_mu{DEFAULT_ROAD_MU};
+static bool s_os_mu_manual_override = false;
 static float s_pending_pid_kp = 0.1f;
 static float s_pending_pid_ki = 1.5f;
 static bool s_pending_dfu_front = true;
@@ -1195,15 +1196,27 @@ static void handleAsciiCommand(const char *raw_line) {
     }
   } else if (line.startsWith("OS_MU ") || line.startsWith("os_mu ")) {
     float mu_os = line.substring(6).toFloat();
-    if (mu_os >= 0.40f && mu_os <= 2.50f) {
+    if (mu_os <= 0.0f) {
+      s_os_mu_manual_override = false;
+      float cur_mu = s_road_mu.load(std::memory_order_relaxed);
+      float auto_os = fmaxf(0.65f, fminf(1.20f, cur_mu * 1.50f));
+      s_ediff.setOversteerMuCap(auto_os);
+      Serial.printf(">>> Oversteer Mu Cap: AUTO (%.2f)\n", s_ediff.getOversteerMuCap());
+    } else if (mu_os >= 0.40f && mu_os <= 2.50f) {
+      s_os_mu_manual_override = true;
       s_ediff.setOversteerMuCap(mu_os);
-      Serial.printf(">>> Oversteer Mu Cap: %.2f\n", s_ediff.getOversteerMuCap());
+      Serial.printf(">>> Oversteer Mu Cap (manual): %.2f\n", s_ediff.getOversteerMuCap());
     }
   } else if (line.startsWith("MU ") || line.startsWith("mu ")) {
     float mu_val = line.substring(3).toFloat();
     if (mu_val >= 0.30f && mu_val <= 1.30f) {
       s_road_mu.store(mu_val, std::memory_order_relaxed);
-      Serial.printf(">>> Road Mu Updated: %.3f\n", mu_val);
+      if (!s_os_mu_manual_override) {
+        float auto_os = fmaxf(0.65f, fminf(1.20f, mu_val * 1.50f));
+        s_ediff.setOversteerMuCap(auto_os);
+      }
+      Serial.printf(">>> Road Mu Updated: %.3f (OS_MU=%.2f)\n",
+                    mu_val, s_ediff.getOversteerMuCap());
     }
   }
 }

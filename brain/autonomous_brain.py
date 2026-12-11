@@ -971,6 +971,7 @@ class AutonomousBrain:
             pitch_deg=math.degrees(pitch_rad),
             roll_deg=math.degrees(roll_rad),
             dt=dt,
+            effective_mu=self.mu_val,
         )
         self.last_traction_res = trac_res
         if self.traction_estimator.enabled and not self.traction_estimator.shadow_mode:

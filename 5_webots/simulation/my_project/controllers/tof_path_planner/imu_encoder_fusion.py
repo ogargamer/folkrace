@@ -177,6 +177,8 @@ class IMUEncoderFusion:
         self.pitch_rate = gyro_pitch
 
         # 4. Read Inertial Unit (Euler angles: +X pitch, +Y roll, +Z yaw in ENU vehicle frame)
+        g_lat = 0.0
+        g_fwd = 0.0
         if self.imu_dev is not None:
             rpy = self.imu_dev.getRollPitchYaw()
             if rpy and len(rpy) >= 3:
@@ -189,14 +191,26 @@ class IMUEncoderFusion:
                 self.yaw = float(rpy[2])
                 self.tilt_mag = float(math.hypot(self.roll, self.pitch))
 
+            # Project world upward reaction (+g along world +Z) into robot body frame
+            # so Webots Accelerometer matches BNO086 gravity-removed LINEAR_ACCELERATION.
+            quat = self.imu_dev.getQuaternion() if hasattr(self.imu_dev, "getQuaternion") else None
+            if quat and len(quat) >= 4:
+                qx, qy, qz, qw = float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
+                g_lat = 9.80665 * 2.0 * (qx * qz - qw * qy)
+                g_fwd = 9.80665 * 2.0 * (qy * qz + qw * qx)
+            else:
+                g_lat = -9.80665 * math.sin(self.roll)
+                g_fwd = 9.80665 * math.sin(self.pitch) * math.cos(self.roll)
+
         # 5. Read IMU Accelerometer (local robot body: +Y is Forward, +X is Right)
+        # Subtract gravity specific-force projection to obtain pure linear acceleration.
         a_fwd = 0.0
         a_lat = 0.0
         if self.accel_dev is not None:
             raw_accel = self.accel_dev.getValues()
             if raw_accel and len(raw_accel) >= 3:
-                a_lat = float(raw_accel[0])
-                a_fwd = float(raw_accel[1])
+                a_lat = float(raw_accel[0]) - g_lat
+                a_fwd = float(raw_accel[1]) - g_fwd
         self.a_forward = a_fwd
         self.a_lateral = a_lat
 

@@ -142,6 +142,7 @@ class ElectronicDifferential4WD:
         self.tv_kd_psi = DEFAULT_TV_KD_PSI
         self.tv_max_vff = DEFAULT_TV_MAX_VFF
         self.mu_os_cap = DEFAULT_OVERSTEER_MU_CAP
+        self.mu_os_cap_manual = False
 
         self.reset()
 
@@ -223,8 +224,10 @@ class ElectronicDifferential4WD:
         alpha_tv_ref = safe_dt / (TV_YAW_REF_TAU_S + safe_dt)
         self.omega_tv_target += alpha_tv_ref * (omega_kin_driver - self.omega_tv_target)
 
-        # 2b. Grip-capped (mu_os_cap ~ 1.20) & lagged reference for oversteer & gyro assist
-        omega_grip_max = (self.mu_os_cap * GRAVITY_G) / max(abs(v_yaw), 0.50)
+        # 2b. Grip-capped (preserves 1.20 on >=0.80 floors; scales down proportionally on dust <0.80)
+        # Mirrors ESP32 main.cpp MU -> OS_MU soft coupling so countersteer triggers earlier on dust.
+        eff_os_mu = self.mu_os_cap if self.mu_os_cap_manual else max(0.65, min(DEFAULT_OVERSTEER_MU_CAP, safe_mu * 1.50))
+        omega_grip_max = (eff_os_mu * GRAVITY_G) / max(abs(v_yaw), 0.50)
         omega_ref_target = max(-omega_grip_max, min(omega_grip_max, omega_kin_driver))
         is_unwinding = (abs(omega_ref_target) < abs(self.omega_ref)) or (omega_ref_target * self.omega_ref < 0.0)
         tau_ref = GYRO_YAW_REF_UNWIND_TAU_S if is_unwinding else GYRO_YAW_REF_TAU_S

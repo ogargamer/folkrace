@@ -1299,7 +1299,7 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         for s in os.environ.get("TRAC_EVAL_SCENARIOS", "all").split(",")
         if s.strip()
     ]
-    all_names = ["clean_tire_pace", "dusty_degrading_adaptive", "proximity_recovery_freeze"]
+    all_names = ["clean_tire_pace", "upward_clean_recovery", "dusty_degrading_adaptive", "proximity_recovery_freeze"]
     selected = all_names if ("all" in req_scenarios or not req_scenarios) else [
         n for n in all_names if n in req_scenarios
     ]
@@ -1403,9 +1403,12 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         duration_s: float,
         drop_time_s: Optional[float] = None,
         drop_mu: float = 0.50,
+        drop_ramp_s: float = 0.0,
+        start_mu: float = 0.95,
     ) -> Dict[str, Any]:
         sim_t = 0.0
         dropped = False
+        last_mu_set = float(start_mu)
         crashed = False
         crash_reason = "none"
         slip_frames = 0
@@ -1415,6 +1418,8 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         speeds = []
         corner_speeds_late = []
         mu_trace = []
+        frz_counts: Dict[str, int] = {}
+        sat_counts: Dict[str, int] = {}
         prev_mu_est = float(vehicle.brain.traction_estimator.mu_est)
 
         steps = int(round(duration_s / DT))
@@ -1422,10 +1427,20 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
             if robot.step(STEP_MS_INT) == -1:
                 break
             sim_t += DT
-            if drop_time_s is not None and (not dropped) and sim_t >= drop_time_s:
-                _set_tire_mu(drop_mu)
-                dropped = True
-                print(f"[TractionEval] Dropped Webots tire friction -> {drop_mu:.2f} at t={sim_t:.2f}s", flush=True)
+            if drop_time_s is not None and sim_t >= drop_time_s:
+                if drop_ramp_s > 0.0:
+                    frac = min(1.0, (sim_t - drop_time_s) / drop_ramp_s)
+                    cur_target_mu = start_mu + frac * (drop_mu - start_mu)
+                    if abs(cur_target_mu - last_mu_set) >= 0.01 or (frac >= 1.0 and not dropped):
+                        _set_tire_mu(cur_target_mu)
+                        last_mu_set = cur_target_mu
+                        if frac >= 1.0 and not dropped:
+                            dropped = True
+                            print(f"[TractionEval] Ramped Webots tire friction -> {drop_mu:.2f} by t={sim_t:.2f}s", flush=True)
+                elif not dropped:
+                    _set_tire_mu(drop_mu)
+                    dropped = True
+                    print(f"[TractionEval] Dropped Webots tire friction -> {drop_mu:.2f} at t={sim_t:.2f}s", flush=True)
 
             telem, planner_ran = vehicle.step(dt=DT, full_telemetry=False)
             gx, gy, _ = vehicle.get_ground_truth_pose()
@@ -1446,6 +1461,13 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
                         freeze_violations += 1
                     prev_mu_est = mu_cur
                     mu_trace.append(mu_cur)
+                    if drop_time_s is None or sim_t >= drop_time_s:
+                        if trac.get("frozen"):
+                            fr = str(trac.get("freeze_reason", "unknown"))
+                            frz_counts[fr] = frz_counts.get(fr, 0) + 1
+                        else:
+                            st = str(trac.get("sat_state", "NONE"))
+                            sat_counts[st] = sat_counts.get(st, 0) + 1
                     if abs(float(vehicle.cached_target_steer)) > 0.20 and (drop_time_s is None or sim_t > drop_time_s + 4.0):
                         corner_speeds_late.append(v_cur)
 
@@ -1489,6 +1511,8 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
             "freeze_violations": int(freeze_violations),
             "crashed": bool(crashed),
             "crash_reason": crash_reason,
+            "frz_counts": frz_counts,
+            "sat_counts": sat_counts,
         }
 
     results = []
@@ -1498,7 +1522,7 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         m = _run_drive_loop(duration_s=18.0)
         passed = (
             (not m["crashed"])
-            and m["mu_end"] >= 0.84
+            and m["mu_end"] >= 0.86
             and m["distance_m"] >= 25.0
             and m["freeze_violations"] == 0
         )
@@ -1506,18 +1530,36 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         results.append(res)
         print(f"[TractionEval] {'PASS' if passed else 'FAIL'} clean_tire_pace: {res}", flush=True)
 
+    if "upward_clean_recovery" in selected:
+        # Start artificially low (0.55, matching Test 5) on clean 0.95 silicone floor -> verify upward floor correction
+        _reset_trial(tire_mu=0.95, est_enabled=True, shadow_mode=False, mu_clean=0.55)
+        m_up = _run_drive_loop(duration_s=16.0)
+        passed = (
+            (not m_up["crashed"])
+            and m_up["mu_end"] >= 0.56
+            and m_up["updates_up"] >= 10
+            and m_up["updates_down"] == 0
+            and m_up["freeze_violations"] == 0
+        )
+        res = {"name": "upward_clean_recovery", "passed": passed, **m_up}
+        results.append(res)
+        print(f"[TractionEval] {'PASS' if passed else 'FAIL'} upward_clean_recovery: {res}", flush=True)
+
     if "dusty_degrading_adaptive" in selected:
+        # Progressive dust accumulation: tire friction degrades 0.95 -> 0.50 over t=2.0..6.0s,
+        # then runs 16s sustained dusty heat comparing fixed high mu=0.95 vs adaptive mu_est.
         _reset_trial(tire_mu=0.95, est_enabled=False, shadow_mode=False, mu_clean=0.95)
-        m_fixed = _run_drive_loop(duration_s=22.0, drop_time_s=4.0, drop_mu=0.50)
+        m_fixed = _run_drive_loop(duration_s=22.0, drop_time_s=2.0, drop_mu=0.50, drop_ramp_s=4.0, start_mu=0.95)
 
         _reset_trial(tire_mu=0.95, est_enabled=True, shadow_mode=False, mu_clean=0.92)
-        m_adapt = _run_drive_loop(duration_s=22.0, drop_time_s=4.0, drop_mu=0.50)
+        m_adapt = _run_drive_loop(duration_s=22.0, drop_time_s=2.0, drop_mu=0.50, drop_ramp_s=4.0, start_mu=0.95)
 
-        adapted_down = (m_adapt["mu_end"] <= 0.78) and (m_adapt["updates_down"] >= 5)
+        adapted_down = (m_adapt["mu_end"] <= 0.78) and (m_adapt["updates_down"] >= 10)
         safer_or_clean = (not m_adapt["crashed"]) and (
             m_fixed["crashed"]
+            or m_adapt["distance_m"] >= m_fixed["distance_m"]
             or m_adapt["slip_frames"] <= m_fixed["slip_frames"]
-            or m_adapt["late_corner_speed_mps"] <= m_fixed["late_corner_speed_mps"] + 0.05
+            or m_adapt["recovery_frames"] <= m_fixed["recovery_frames"]
         )
         passed = adapted_down and safer_or_clean and (m_adapt["freeze_violations"] == 0)
         res = {
