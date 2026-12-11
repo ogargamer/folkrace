@@ -1585,7 +1585,7 @@
                   Saved Angles</button>
                 <button id="btnSteerCalSyncCfg" class="btn-preset" onclick="syncSteeringVehicleConfig()"
                   style="border-color:var(--accent-green);color:var(--accent-green);"
-                  title="Write calibrated min/center/max PWM, max_steering_rad, and ackermann_percent to brain/vehicle_config.json">Sync
+                  title="Save the typed Min/Max PWM, Arc, Speed and Inner/Outer Lock permanently (Pi + ESP32 NVS), then write min/center/max PWM, max_steering_rad, and ackermann_percent to brain/vehicle_config.json">Sync
                   Config</button>
               </div>
               <div id="steerCalStatusBox"
@@ -3938,6 +3938,19 @@
       if (maxEl && (overwriteInputs || (!steerCalInputsInitialized && activeEl !== maxEl))) {
         maxEl.value = formatUs(cal.servo_max_us);
       }
+      // Saved form values (Sync Config persists them in servo_trim.json)
+      const uiFields = [
+        ["steerCalArcInput", cal.ui_arc_distance_m],
+        ["steerCalSpeedInput", cal.ui_cruise_speed],
+        ["steerCalInnerInput", cal.ui_inner_lock_deg],
+        ["steerCalOuterInput", cal.ui_outer_lock_deg],
+      ];
+      for (const [id, val] of uiFields) {
+        const el = document.getElementById(id);
+        if (!el || !(overwriteInputs || (!steerCalInputsInitialized && activeEl !== el))) continue;
+        if (val === undefined) continue;  // older server: keep HTML default
+        el.value = (val === null) ? "" : String(val);
+      }
       steerCalInputsInitialized = true;
 
       const pwmTxt = document.getElementById("steerCalPwmTxt");
@@ -3980,7 +3993,10 @@
         radiusTxt.innerText = `${Number(cal.left_turn_radius_m).toFixed(2)}m / ${Number(cal.right_turn_radius_m).toFixed(2)}m`;
       }
       if (badgeEl) {
-        if (!cal.calibrated) {
+        if (!cal.calibrated && cal.endpoint_source === "manual") {
+          badgeEl.innerText = "MANUAL";
+          badgeEl.style.color = "var(--accent-cyan)";
+        } else if (!cal.calibrated) {
           badgeEl.innerText = "DEFAULT";
           badgeEl.style.color = "var(--text-secondary)";
         } else if (cal.endpoints_verified_at_center) {
@@ -4202,15 +4218,37 @@
     }
 
     async function syncSteeringVehicleConfig() {
+      // Save what is typed in the form (persisted on the Pi + ESP32 NVS), then sync config
+      const payload = { action: "sync_vehicle_config" };
+      const numOf = (id) => {
+        const raw = document.getElementById(id)?.value;
+        if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+        const v = parseFloat(raw);
+        return Number.isFinite(v) ? v : null;
+      };
+      const minVal = numOf("steerCalMinPwmInput");
+      const maxVal = numOf("steerCalMaxPwmInput");
+      const arcVal = numOf("steerCalArcInput");
+      const spdVal = numOf("steerCalSpeedInput");
+      if (minVal !== null) payload.min_pwm_us = minVal;
+      if (maxVal !== null) payload.max_pwm_us = maxVal;
+      if (arcVal !== null) payload.arc_distance_m = arcVal;
+      if (spdVal !== null) payload.cruise_speed = spdVal;
+      payload.inner_lock_deg = numOf("steerCalInnerInput");  // null = blank (keep %)
+      payload.outer_lock_deg = numOf("steerCalOuterInput");
       try {
         const res = await fetch("/api/mcu/command", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "sync_vehicle_config" })
+          body: JSON.stringify(payload)
         });
         const data = await res.json();
+        if (data.servo_calibration) {
+          applyServoCalibrationUI(data.servo_calibration, true);
+        }
         if (data.ok) {
-          appendMcuConsole(`>>> [SteerCal] Synced brain/vehicle_config.json (sync_params=${data.synced_params})`);
+          const c = data.servo_calibration || {};
+          appendMcuConsole(`>>> [SteerCal] Saved ${formatUs(c.servo_min_us)} / ${formatUs(c.servo_center_us)} / ${formatUs(c.servo_max_us)} µs, Ackermann ${Number(c.ackermann_percent).toFixed(1)}% · synced brain/vehicle_config.json (sync_params=${data.synced_params})`);
         } else {
           appendMcuConsole(`[ERROR] Sync Config: ${data.error || "failed"}`);
         }

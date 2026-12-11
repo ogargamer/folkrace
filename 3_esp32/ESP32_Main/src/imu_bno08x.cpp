@@ -1,4 +1,5 @@
 #include "imu_bno08x.h"
+#include "config.h"
 #include <cmath>
 #include <esp_timer.h>
 
@@ -133,11 +134,48 @@ void BNO08xIMU::setReportModeUs(ReportMode mode, uint32_t intervalUs) {
 }
 
 // Rotate a 3D vector from IMU sensor frame to Robot Body frame (+X Forward, +Y Left, +Z Up).
-// Physical mount: IMU +X points Left (+Y_body), IMU +Y points Back (-X_body), IMU +Z points Up (+Z_body).
+// IMU_MOUNT_VERSION (config.h) selects the chassis mount.
+static constexpr float kInvSqrt2 = 0.70710678118654752f;
+#if IMU_MOUNT_VERSION == 1
+// V1: IMU +X Left (+Y_body), +Y Back (-X_body), +Z Up (+Z_body). R = Rz(+90 deg).
 static inline void rotateImuToBody(float ix, float iy, float iz, float &bx, float &by, float &bz) {
     bx = -iy;
     by = ix;
     bz = iz;
+}
+// Body orientation q_b = kQuatWorld * q_sensor * kQuatMount, kQuatMount = q(R^T)
+static constexpr float kQuatMount[4] = {kInvSqrt2, 0.0f, 0.0f, -kInvSqrt2};
+#elif IMU_MOUNT_VERSION == 2
+// V2: IMU +X Right (-Y_body), +Y Back (-X_body), +Z Down (-Z_body).
+// R = 180 deg about (1,-1,0)/sqrt2 (symmetric: R^T = R).
+static inline void rotateImuToBody(float ix, float iy, float iz, float &bx, float &by, float &bz) {
+    bx = -iy;
+    by = -ix;
+    bz = -iz;
+}
+static constexpr float kQuatMount[4] = {0.0f, kInvSqrt2, -kInvSqrt2, 0.0f};
+#else
+#error "IMU_MOUNT_VERSION must be 1 (V1 chassis) or 2 (V2 chassis)"
+#endif
+// World-frame yaw reference kept identical to the legacy V1 remap (Rz(+90 deg)),
+// so heading continuity / yaw offsets do not shift between mounts.
+static constexpr float kQuatWorld[4] = {kInvSqrt2, 0.0f, 0.0f, kInvSqrt2};
+
+static inline void quatMul(const float a[4], const float b[4], float out[4]) {
+    out[0] = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
+    out[1] = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
+    out[2] = a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1];
+    out[3] = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0];
+}
+
+// Sensor orientation quaternion (sensor -> world) to body orientation (body -> world).
+// A proper frame change (right-multiply by the mount), not a conjugation: with a
+// flipped (Z-down) board, conjugation would also flip the world frame and invert yaw.
+static inline void sensorQuatToBody(float qw, float qx, float qy, float qz, float out[4]) {
+    const float qs[4] = {qw, qx, qy, qz};
+    float tmp[4];
+    quatMul(qs, kQuatMount, tmp);
+    quatMul(kQuatWorld, tmp, out);
 }
 
 bool BNO08xIMU::update() {
@@ -165,12 +203,13 @@ bool BNO08xIMU::update() {
             case SENSOR_REPORTID_GAME_ROTATION_VECTOR:
             case SENSOR_REPORTID_AR_VR_STABILIZED_ROTATION_VECTOR:
             case SENSOR_REPORTID_AR_VR_STABILIZED_GAME_ROTATION_VECTOR: {
-                float qw = bno08x_.getQuatReal();
-                float qx_i = bno08x_.getQuatI();
-                float qy_i = bno08x_.getQuatJ();
-                float qz_i = bno08x_.getQuatK();
-                float qx, qy, qz;
-                rotateImuToBody(qx_i, qy_i, qz_i, qx, qy, qz);
+                float qb[4];
+                sensorQuatToBody(bno08x_.getQuatReal(), bno08x_.getQuatI(), bno08x_.getQuatJ(),
+                                 bno08x_.getQuatK(), qb);
+                float qw = qb[0];
+                float qx = qb[1];
+                float qy = qb[2];
+                float qz = qb[3];
                 float qnorm = sqrtf(qw * qw + qx * qx + qy * qy + qz * qz);
                 if (qnorm > 1e-6f) {
                     float inv = 1.0f / qnorm;

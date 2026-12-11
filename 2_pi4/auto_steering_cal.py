@@ -417,6 +417,37 @@ def _turn_radius_m(angle_deg: float) -> float:
     return round(WHEELBASE / t, 3) if t > 1e-4 else 999.0
 
 
+# Steering-cal form fields the user types in the GUI; persisted in servo_trim.json
+# so they survive reloads / server restarts (None = blank input).
+UI_PARAM_DEFAULTS: Dict[str, Optional[float]] = {
+    "ui_arc_distance_m": 0.55,
+    "ui_cruise_speed": 0.40,
+    "ui_inner_lock_deg": None,
+    "ui_outer_lock_deg": None,
+}
+UI_PARAM_LIMITS: Dict[str, Tuple[float, float]] = {
+    "ui_arc_distance_m": (0.35, 1.50),
+    "ui_cruise_speed": (0.25, 0.75),
+    "ui_inner_lock_deg": (5.0, 65.0),
+    "ui_outer_lock_deg": (5.0, 65.0),
+}
+# Fields owned by the GUI form rather than a calibration run
+PERSISTENT_UI_KEYS = tuple(UI_PARAM_DEFAULTS.keys()) + ("endpoint_source",)
+
+
+def _norm_ui_param(key: str, val: Any) -> Optional[float]:
+    if val is None or (isinstance(val, str) and val.strip() == ""):
+        return None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    lo, hi = UI_PARAM_LIMITS[key]
+    return round(_clamp(fval, lo, hi), 2)
+
+
 def default_servo_calibration(center_us: Optional[float] = None) -> Dict[str, Any]:
     """Returns default steering calibration dictionary derived from vehicle_params."""
     ctr = round(
@@ -464,6 +495,8 @@ def default_servo_calibration(center_us: Optional[float] = None) -> Dict[str, An
         "endpoints_verified_at_center": False,
         "last_center_shift_us": 0.0,
         "updated_at": 0.0,
+        "endpoint_source": "default",
+        **UI_PARAM_DEFAULTS,
     }
 
 
@@ -559,9 +592,105 @@ def normalize_servo_calibration(
             "endpoints_verified_at_center": bool(raw.get("endpoints_verified_at_center", False)),
             "last_center_shift_us": round(float(raw.get("last_center_shift_us", 0.0)), 1),
             "updated_at": float(raw.get("updated_at", 0.0)),
+            "endpoint_source": str(
+                raw.get("endpoint_source") or ("measured" if raw.get("calibrated") else "default")
+            ),
         }
     )
+    for key, default in UI_PARAM_DEFAULTS.items():
+        val = _norm_ui_param(key, raw[key]) if key in raw else default
+        out[key] = default if (val is None and default is not None) else val
     return out
+
+
+def apply_manual_steering_params(
+    cal: Dict[str, Any],
+    min_pwm_us: Optional[float] = None,
+    max_pwm_us: Optional[float] = None,
+    inner_lock_deg: Optional[float] = None,
+    outer_lock_deg: Optional[float] = None,
+    arc_distance_m: Optional[float] = None,
+    cruise_speed: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Applies hand-typed steering-cal form values (GUI "Sync Config") to the saved
+    calibration. A changed Min/Max PWM becomes the new physical lock on that side;
+    its turning angle is estimated from the previous lock through the linkage
+    curve (marked endpoint_source="manual" until a calibration run measures it).
+    Inner/Outer lock set the Ackermann % the same way a calibration run does.
+    Arc distance / speed / lock inputs are stored so the form reloads them.
+    """
+    cur = normalize_servo_calibration(cal)
+    ctr = float(cur["servo_center_us"])
+    updated = dict(cur)
+    endpoints_changed = False
+
+    for side, req in (("left", min_pwm_us), ("right", max_pwm_us)):
+        if req is None:
+            continue
+        req_f = float(req)
+        if not math.isfinite(req_f):
+            continue
+        if side == "left":
+            end = round(_clamp(req_f, SERVO_HARD_MIN_US, ctr - MIN_SIDE_SPAN_US), 1)
+            if abs(end - float(cur["servo_min_us"])) < 0.05:
+                continue
+            span = ctr - end
+        else:
+            end = round(_clamp(req_f, ctr + MIN_SIDE_SPAN_US, SERVO_HARD_MAX_US), 1)
+            if abs(end - float(cur["servo_max_us"])) < 0.05:
+                continue
+            span = end - ctr
+        lock_span = max(MIN_SIDE_SPAN_US, float(cur[f"lock_{side}_span_us"]))
+        lock_deg = float(cur[f"lock_{side}_angle_deg"])
+        ratio = span / lock_span
+        if ratio <= 1.0:
+            deg = lock_deg * linkage_angle_frac(side, ratio)
+        else:
+            # Past the previous lock: linear extrapolation at the lock's mean slope
+            deg = lock_deg * ratio
+        deg = round(_clamp(deg, 3.0, 65.0), 2)
+        updated["servo_min_us" if side == "left" else "servo_max_us"] = end
+        updated[f"{side}_span_us"] = round(span, 1)
+        updated[f"{side}_angle_deg"] = deg
+        updated[f"lock_{side}_span_us"] = round(span, 1)
+        updated[f"lock_{side}_angle_deg"] = deg
+        updated[f"us_per_deg_{side}"] = round(span / max(1.0, deg), 3)
+        updated[f"{side}_turn_radius_m"] = _turn_radius_m(deg)
+        endpoints_changed = True
+
+    if endpoints_changed:
+        updated["endpoint_warning"] = ""
+        updated["endpoint_source"] = "manual"
+        updated["endpoints_verified_at_center"] = False
+        updated["calibrated"] = False
+
+    in_v = _norm_ui_param("ui_inner_lock_deg", inner_lock_deg)
+    out_v = _norm_ui_param("ui_outer_lock_deg", outer_lock_deg)
+    eff_deg = min(float(updated["left_angle_deg"]), float(updated["right_angle_deg"]))
+    if in_v is not None and out_v is not None:
+        if in_v <= out_v:
+            raise ValueError(f"Inner lock ({in_v:.1f}°) must be larger than outer lock ({out_v:.1f}°)")
+        ack = compute_hybrid_ackermann(eff_deg, inner_lock_deg=in_v, outer_lock_deg=out_v)
+    elif in_v is not None or out_v is not None:
+        raise ValueError("Fill in BOTH Inner and Outer Lock to set Ackermann %, or leave both blank")
+    else:
+        kept_pct = float(updated["ackermann_percent"])
+        ack = ackermann_lock_angles(eff_deg, kept_pct)
+        ack["ackermann_percent"] = round(kept_pct, 1)
+        ack["ackermann_source"] = str(updated.get("ackermann_source", "vehicle_config_default"))
+    for key in ("ackermann_percent", "ackermann_source", "inner_lock_deg", "outer_lock_deg",
+                "inner_100_deg", "outer_100_deg"):
+        updated[key] = ack[key]
+
+    updated["ui_inner_lock_deg"] = in_v
+    updated["ui_outer_lock_deg"] = out_v
+    if arc_distance_m is not None:
+        updated["ui_arc_distance_m"] = _norm_ui_param("ui_arc_distance_m", arc_distance_m) or cur["ui_arc_distance_m"]
+    if cruise_speed is not None:
+        updated["ui_cruise_speed"] = _norm_ui_param("ui_cruise_speed", cruise_speed) or cur["ui_cruise_speed"]
+    updated["updated_at"] = round(time.time(), 2)
+    return normalize_servo_calibration(updated)
 
 
 def shift_calibration_for_new_center(
@@ -1409,11 +1538,18 @@ class AutoSteeringCalibrator:
         expected_sign = +1.0 if side == "left" else -1.0
         angle_mag_deg = expected_sign * signed_angle_deg
         if angle_mag_deg < self.MIN_VALID_ANGLE_DEG:
+            hint = ""
+            if angle_mag_deg <= -self.MIN_VALID_ANGLE_DEG:
+                hint = (
+                    " — turn is mirrored: IMU gyro_z sign is inverted (check IMU_MOUNT_VERSION in "
+                    "ESP32 config.h matches the chassis) or the servo linkage is reversed"
+                )
             return {
                 "ok": False,
                 "error": (
                     f"{side.capitalize()} PWM ({applied_us:.1f} us) produced invalid turning angle "
                     f"{signed_angle_deg:+.2f}° (expected {'positive' if expected_sign > 0 else 'negative'} >= {self.MIN_VALID_ANGLE_DEG:.1f}°)"
+                    f"{hint}"
                 ),
             }
 

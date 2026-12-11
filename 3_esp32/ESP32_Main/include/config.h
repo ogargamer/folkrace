@@ -17,6 +17,14 @@
 #define IMU_SPI_CS_PIN           10  // Header J1 Pin 16 (CS Active LOW)
 #define IMU_INT_PIN              9   // Header J1 Pin 15 (INT Active LOW)
 #define IMU_RST_PIN              14  // Header J1 Pin 20 (RST Active LOW)
+// Chassis IMU mount (sensor -> body frame +X fwd, +Y left, +Z up):
+//   1 = V1: IMU +X left,  +Y back, +Z up
+//   2 = V2: IMU +X right, +Y back, +Z down (board flipped 180 deg about body X)
+// Wrong value inverts gyro_z / accel_lat: e-diff gyro countersteer becomes
+// positive feedback and Pi calibrations see every turn mirrored.
+#ifndef IMU_MOUNT_VERSION
+#define IMU_MOUNT_VERSION        2
+#endif
 
 // --- Single Ackermann Steering Servo (LEDC PWM) ---
 // (SERVO_STEER_PWM_PIN, FREQ, RESOLUTION, and PULSE widths defined in vehicle_params.h)

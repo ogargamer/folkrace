@@ -55,7 +55,9 @@ from debug_recorder import TelemetryFlightRecorder, TelemetryLogReader
 from flog_logger import get_flog_frame_count
 from auto_servo_center import AutoServoCenterCalibrator
 from auto_steering_cal import (
+    UI_PARAM_DEFAULTS,
     AutoSteeringCalibrator,
+    apply_manual_steering_params,
     build_esp_servo_cal_commands,
     normalize_servo_calibration,
     shift_calibration_for_new_center,
@@ -234,6 +236,13 @@ class DebugServerState:
 
     def save_servo_calibration(self, cal: Dict[str, Any]) -> Dict[str, Any]:
         """Normalize, store, and persist full servo calibration to servo_trim.json."""
+        cal = dict(cal)
+        with self.lock:
+            prev = dict(self.servo_calibration)
+        # Calibration runs rebuild the dict from scratch: keep the user's typed form values
+        for key in UI_PARAM_DEFAULTS:
+            if key not in cal and key in prev:
+                cal[key] = prev[key]
         norm = normalize_servo_calibration(cal)
         with self.lock:
             self.servo_calibration = norm
@@ -278,6 +287,36 @@ class DebugServerState:
             res = self.auto_steering_cal.start(mode="retarget_saved_angles")
             if not res.get("started"):
                 print(f"[DebugServer] Post-center endpoint retune skipped: {res.get('error')}")
+
+    def save_manual_steering_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Persists the steering-cal form (Min/Max PWM, Inner/Outer lock, Arc, Speed)
+        to servo_trim.json and pushes changed endpoints to ESP32 NVS, like Set Center.
+        """
+        if self.auto_steering_cal.is_running() or self.auto_servo_center.is_running():
+            raise ValueError("Stop the running calibration before saving steering params")
+        with self.lock:
+            cur = dict(self.servo_calibration)
+        updated = apply_manual_steering_params(
+            cur,
+            min_pwm_us=params.get("min_pwm_us"),
+            max_pwm_us=params.get("max_pwm_us"),
+            inner_lock_deg=params.get("inner_lock_deg"),
+            outer_lock_deg=params.get("outer_lock_deg"),
+            arc_distance_m=params.get("arc_distance_m"),
+            cruise_speed=params.get("cruise_speed"),
+        )
+        saved = self.save_servo_calibration(updated)
+        for cmd in build_esp_servo_cal_commands(saved, save_nvs=True):
+            send_mcu_cmd(cmd)
+            time.sleep(0.025)
+        print(
+            f"[DebugServer] Steering params saved: min/ctr/max = {saved['servo_min_us']:.1f}/"
+            f"{saved['servo_center_us']:.1f}/{saved['servo_max_us']:.1f} us, "
+            f"{saved['left_angle_deg']:.1f}° L / {saved['right_angle_deg']:.1f}° R, "
+            f"Ackermann {saved['ackermann_percent']:.1f}% ({saved['ackermann_source']})"
+        )
+        return saved
 
     def sync_calibration_to_vehicle_config(self) -> Dict[str, Any]:
         """Writes calibrated servo PWM limits, max_steering_rad, and ackermann_percent to brain/vehicle_config.json."""
@@ -940,7 +979,16 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 })
                 return
             elif action == "sync_vehicle_config":
+                param_keys = ("min_pwm_us", "max_pwm_us", "inner_lock_deg", "outer_lock_deg",
+                              "arc_distance_m", "cruise_speed")
+                if any(k in data for k in param_keys):
+                    try:
+                        STATE.save_manual_steering_params(data)
+                    except ValueError as e:
+                        self._send_json({"ok": False, "error": str(e)}, 400)
+                        return
                 res = STATE.sync_calibration_to_vehicle_config()
+                res["servo_calibration"] = STATE.get_servo_calibration()
                 self._send_json(res, 200 if res.get("ok") else 500)
                 return
             elif action == "keepalive":
