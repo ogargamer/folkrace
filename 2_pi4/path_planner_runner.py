@@ -545,15 +545,16 @@ def run_path_planner():
             t_ctrl_ms = (time.perf_counter() - t_step_start) * 1000.0
 
             # 3b. Ultra-Lightweight 60 Hz Binary Flight Logging (.flog)
-            # Gate on brain_stepped (not planner_running) so STANDBY with offline ToF/MCU doesn't record empty frames
-            active_log = (
-                brain_stepped
-                or (run_mode_val == 1)
-                or abs(v_cmd) > 0.01
-                or abs(v_actual) > 0.05
+            # Never record ESP32 bench/fake-data (synthetic) telemetry: it would pollute real flight logs.
+            is_fake_data = bool(flags_dict.get("fake_data"))
+            # Recording only runs between "Start autonomous drive" and the end of the stop-braking tail;
+            # wheel motion, manual override or idle links never start it (FLOG_RECORD_IDLE=1 forces it for debugging).
+            active_log = (not is_fake_data) and (
+                planner_running
+                or (brake_until > 0.0)
                 or (os.environ.get("FLOG_RECORD_IDLE") == "1")
             )
-            if active_log or was_logging_active:
+            if (active_log or was_logging_active) and not is_fake_data:
                 shield_dict = brain_telem.get("shield") if isinstance(brain_telem.get("shield"), dict) else {}
                 flog_flags = 0
                 if flags_dict.get("override_active"):

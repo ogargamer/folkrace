@@ -539,25 +539,31 @@ def download_database(base_url: str, output_path: Optional[str] = None) -> Optio
     """Downloads the active flight recorder SQLite database and returns its local path."""
     status = query_api_json(base_url, "/api/status")
     session_id = status.get("session_id", "recording") if status else "recording"
-    
-    if not output_path:
-        out_dir = Path(ROOT_DIR) / "data" / "recordings"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        output_path = str(out_dir / f"{session_id}.db")
 
     url = f"{base_url}/api/download"
-    print(f"[Download] Fetching flight database from {url}...")
+    print(f"[Download] Fetching flight recording from {url}...")
     t0 = time.time()
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "FolkraceLauncher/1.0"})
-        with urllib.request.urlopen(req, timeout=30.0) as resp, open(output_path, "wb") as f:
-            total_bytes = 0
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-                total_bytes += len(chunk)
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            # The Pi serves a binary .flog (live recorder) or a SQLite .db snapshot (legacy);
+            # keep the server's filename/extension so the bytes are never mislabeled.
+            served_name = os.path.basename(resp.headers.get_filename() or "")
+            ext = os.path.splitext(served_name)[1].lower()
+            if ext not in (".flog", ".db"):
+                ext = ".flog"
+            if not output_path:
+                out_dir = Path(ROOT_DIR) / "data" / "recordings"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                output_path = str(out_dir / (served_name if served_name.lower().endswith(ext) and served_name else f"{session_id}{ext}"))
+            with open(output_path, "wb") as f:
+                total_bytes = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    total_bytes += len(chunk)
         dt = time.time() - t0
         mb = total_bytes / (1024 * 1024)
         print(f"[Download] Saved {mb:.2f} MB in {dt:.2f}s ({mb/max(0.01, dt):.2f} MB/s) -> {output_path}")
@@ -568,16 +574,47 @@ def download_database(base_url: str, output_path: Optional[str] = None) -> Optio
 
 
 def find_latest_local_recording() -> Optional[str]:
-    """Returns the most recently modified .db file in data/recordings/, if any."""
+    """Returns the most recently modified .flog/.db file in data/recordings/, if any."""
     rec_dir = Path(ROOT_DIR) / "data" / "recordings"
     if not rec_dir.exists():
         return None
-    dbs = sorted(rec_dir.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return str(dbs[0]) if dbs else None
+    recs = sorted(
+        [p for p in rec_dir.iterdir() if p.suffix.lower() in (".flog", ".db")],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return str(recs[0]) if recs else None
+
+
+def resolve_replay_db(path: str) -> str:
+    """Returns a replayable SQLite .db path for a recording.
+
+    A .db is returned unchanged. A binary .flog from the Pi is reconstructed into
+    data/recordings/<stem>.db (full costmaps/corridors via AutonomousBrain replay);
+    an existing .db that is at least as new as the .flog is reused.
+    """
+    if not path.lower().endswith(".flog"):
+        return path
+    rec_dir = Path(ROOT_DIR) / "data" / "recordings"
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    out_db = rec_dir / (Path(path).stem + ".db")
+    if out_db.exists() and out_db.stat().st_mtime >= Path(path).stat().st_mtime:
+        print(f"[Replay] Using previously reconstructed {out_db}")
+        return str(out_db)
+    tools_dir = os.path.join(ROOT_DIR, "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from reconstruct_flight import reconstruct_flog_to_db
+
+    print(f"[Replay] Reconstructing {path} -> {out_db} (one-time, replays the planner over every frame)...")
+    if out_db.exists():
+        out_db.unlink()
+    reconstruct_flog_to_db(path, str(out_db))
+    return str(out_db)
 
 
 def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_browser: bool = True):
-    """Starts a localhost 60 Hz offline replay server for a downloaded SQLite flight database."""
+    """Starts a localhost 60 Hz offline replay server for a downloaded .flog / SQLite flight recording."""
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from urllib.parse import urlparse
     import threading
@@ -588,6 +625,8 @@ def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_b
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     from debug_recorder import TelemetryLogReader, add_label
+
+    db_path = resolve_replay_db(db_path)
     from debug_server import build_live_binary_packet
     from flight_analyzer import FlightSession
 
@@ -757,6 +796,7 @@ def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_b
                 with open(target_path, "wb") as f:
                     f.write(body)
                 try:
+                    target_path = resolve_replay_db(target_path)
                     _reload_db(target_path)
                     self._send_json({"status": "ok", "db_path": target_path})
                 except Exception as e:

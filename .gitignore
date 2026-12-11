@@ -30,3 +30,6 @@ data/recordings/
 data/ai_exports/
 *.db
 *.sqlite
+
+# Claude Code: skills are a junction to .agents/skills (see CLAUDE.md)
+.claude/skills

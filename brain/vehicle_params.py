@@ -34,17 +34,17 @@ STEERING_LINKAGE_RIGHT: tuple = ((10.0, 12.63, 12.33), (20.0, 25.68, 24.4), (30.
 # ============================================================================== #
 # 2. TIRE & VEHICLE DYNAMICS LIMITS                                              #
 # ============================================================================== #
-TIRE_MU: float = 0.8
+TIRE_MU: float = 1.0
 GRAVITY_G: float = 9.80665
-A_MAX_BASE: float = 7.84532
+A_MAX_BASE: float = 9.80665
 ACCEL_FWD_RATIO: float = 0.95
 BRAKE_DECEL_RATIO: float = 1.0
 LAT_ACCEL_RATIO: float = 1.0
-ACCEL_FWD_MAX: float = 7.453054
-BRAKE_DECEL_MAX: float = 7.84532
-LAT_ACCEL_MAX: float = 7.84532
+ACCEL_FWD_MAX: float = 9.316317499999998
+BRAKE_DECEL_MAX: float = 9.80665
+LAT_ACCEL_MAX: float = 9.80665
 R_MIN_TURN: float = 0.20796897408016457
-V_MIN_CRUISE: float = 1.2773343930743417
+V_MIN_CRUISE: float = 1.4281032664563322
 SLIP_GATE_SPEED_MPS: float = 0.3
 SLIP_THRESH_SPIN_RAD_S: float = 0.45
 

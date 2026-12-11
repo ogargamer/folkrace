@@ -25,16 +25,16 @@
 #define VEHICLE_MAX_WHEEL_SPEED     3.84f
 
 // --- Tire Friction & Dynamic Traction Envelopes ---
-#define DEFAULT_ROAD_MU             0.80f
+#define DEFAULT_ROAD_MU             1.00f
 #define GRAVITY_G_CONST             9.80665f
 #define ACCEL_FWD_RATIO             0.95f
 #define BRAKE_DECEL_RATIO           1.00f
 #define LAT_ACCEL_RATIO             1.00f
-#define ACCEL_FWD_MAX               7.453f
-#define BRAKE_DECEL_MAX             7.845f
-#define LAT_ACCEL_MAX               7.845f
+#define ACCEL_FWD_MAX               9.316f
+#define BRAKE_DECEL_MAX             9.807f
+#define LAT_ACCEL_MAX               9.807f
 #define R_MIN_TURN_M                0.2080f
-#define V_MIN_CRUISE_MPS            1.2773f
+#define V_MIN_CRUISE_MPS            1.4281f
 #define SLIP_GATE_SPEED_MPS         0.30f
 #define SLIP_THRESH_SPIN_RAD_S      0.45f
 

@@ -311,8 +311,8 @@ RAMP_HOLD_TIME_S: float = 0.30          # Hold latch duration (s) across ramp ap
 
 TRACTION_EST_ENABLED: bool = True
 TRACTION_EST_SHADOW_MODE: bool = os.environ.get("TRACTION_EST_SHADOW_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
-TRACTION_EST_MU_CLEAN: float = 0.80          # Starting grip estimate matching vehicle_config.json tire_mu (climbs on clean >0.90 silicone, drops on dust)
-TRACTION_EST_MU_MIN: float = 0.35            # Lower bound on dusty floor grip estimate
+TRACTION_EST_MU_CLEAN: float = TIRE_MU       # Starting grip estimate = vehicle_config.json tire_mu (drops on slip/dust, climbs on clean high-g cornering)
+TRACTION_EST_MU_MIN: float = 0.60            # Lower bound on dusty floor grip estimate
 TRACTION_EST_MU_MAX: float = 1.05            # Upper bound on clean tire grip estimate
 TRACTION_EST_MAX_DOWN_RATE: float = 0.32     # Max downward decay rate (mu/s) during confirmed saturation
 TRACTION_EST_MAX_UP_RATE: float = 0.06       # Max upward floor correction rate (mu/s) during clean high-g cornering

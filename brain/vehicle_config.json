@@ -22,7 +22,7 @@
     "right": [[10.0, 12.63, 12.33], [20.0, 25.68, 24.40], [30.0, 39.01, 35.75]]
   },
   "dynamics": {
-    "tire_mu": 0.80,
+    "tire_mu": 1.00,
     "gravity_g": 9.80665,
     "accel_fwd_ratio": 0.95,
     "brake_decel_ratio": 1.00,

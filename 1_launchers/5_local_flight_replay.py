@@ -2,13 +2,13 @@
 ================================================================================
   LAUNCHER: OFFLINE 60 HZ FLIGHT LOG REPLAY VIEWER
 ================================================================================
-  Opens downloaded SQLite flight recordings (.db) locally on your laptop
+  Opens downloaded flight recordings (.flog from the Pi, or reconstructed .db) locally on your laptop
   at full 60 Hz using the Tactical Mission Control GUI—without requiring
   a connection to the Raspberry Pi 4.
 
   Usage:
-    python 1_launchers/5_local_flight_replay.py                  # Opens latest .db in Downloads or data/recordings/
-    python 1_launchers/5_local_flight_replay.py path/to/file.db  # Opens a specific .db file
+    python 1_launchers/5_local_flight_replay.py                  # Opens latest .flog/.db in Downloads or data/recordings/
+    python 1_launchers/5_local_flight_replay.py path/to/file.db  # Opens a specific .flog or .db file
     python 1_launchers/5_local_flight_replay.py --list           # Lists available local recordings
     python 1_launchers/5_local_flight_replay.py --pick           # Choose a recording interactively
     python 1_launchers/5_local_flight_replay.py --tab            # Opens in standard browser tab
@@ -53,13 +53,13 @@ def _load_debug_studio_module():
 
 
 def list_local_recordings(directories=SEARCH_DIRS) -> List[Path]:
-    """Returns all .db files in the given directories sorted newest first."""
+    """Returns all .flog/.db recordings in the given directories sorted newest first."""
     dbs: List[Path] = []
     seen = set()
     for directory in directories:
         if not directory.exists():
             continue
-        for p in directory.glob("*.db"):
+        for p in (*directory.glob("*.flog"), *directory.glob("*.db")):
             resolved = p.resolve()
             if resolved not in seen:
                 seen.add(resolved)
@@ -68,7 +68,7 @@ def list_local_recordings(directories=SEARCH_DIRS) -> List[Path]:
 
 
 def get_latest_downloads_recording() -> Optional[Path]:
-    """Returns the newest .db file in Downloads, or None if none exist."""
+    """Returns the newest .flog/.db recording in Downloads, or None if none exist."""
     downloads_dbs = list_local_recordings((DOWNLOADS_DIR,))
     return downloads_dbs[0] if downloads_dbs else None
 
@@ -79,6 +79,7 @@ def print_recordings(dbs: List[Path]):
     if pi4_dir not in sys.path:
         sys.path.insert(0, pi4_dir)
     from debug_recorder import TelemetryLogReader
+    from flog_logger import get_flog_frame_count
 
     print("\nAvailable local flight recordings (Downloads & data/recordings/):")
     print("-" * 90)
@@ -86,10 +87,13 @@ def print_recordings(dbs: List[Path]):
         size_mb = p.stat().st_size / (1024 * 1024)
         frames_str = "?"
         try:
-            reader = TelemetryLogReader(str(p))
-            _, _, total = reader.get_frame_bounds()
-            reader.close()
-            frames_str = f"{total} frames"
+            if p.suffix.lower() == ".flog":
+                frames_str = f"{get_flog_frame_count(str(p))} frames (.flog)"
+            else:
+                reader = TelemetryLogReader(str(p))
+                _, _, total = reader.get_frame_bounds()
+                reader.close()
+                frames_str = f"{total} frames"
         except Exception:
             pass
         source = "Downloads" if p.parent.resolve() == DOWNLOADS_DIR.resolve() else "data/recordings"
@@ -99,8 +103,8 @@ def print_recordings(dbs: List[Path]):
 
 def main():
     parser = argparse.ArgumentParser(description="Offline 60 Hz Local Flight Log Replay Viewer")
-    parser.add_argument("db_path", nargs="?", default=None, help="Path to a downloaded .db flight recording")
-    parser.add_argument("--list", action="store_true", help="List available .db files in Downloads and data/recordings/")
+    parser.add_argument("db_path", nargs="?", default=None, help="Path to a downloaded .flog or .db flight recording")
+    parser.add_argument("--list", action="store_true", help="List available .flog/.db files in Downloads and data/recordings/")
     parser.add_argument("--pick", action="store_true", help="Interactively pick a recording from Downloads or data/recordings/")
     parser.add_argument("--tab", dest="browser_tab", action="store_true", help="Open in standard browser tab instead of standalone app window")
     parser.add_argument("--digest", action="store_true", help="Print AI debugging digest for the recording and exit")
@@ -125,7 +129,7 @@ def main():
     target_db = args.db_path
     if not target_db:
         if not dbs:
-            print(f"[Replay ERROR] No .db recordings found in {DOWNLOADS_DIR} or {RECORDINGS_DIR}")
+            print(f"[Replay ERROR] No .flog/.db recordings found in {DOWNLOADS_DIR} or {RECORDINGS_DIR}")
             print(f"  Download one from the Pi with: python 1_launchers/{_find_debug_studio_path().name} --download")
             sys.exit(1)
 
@@ -142,8 +146,12 @@ def main():
             print(f"[Replay] Auto-selected latest recording from {source_label}: {target_db}")
 
     if not os.path.exists(target_db):
-        print(f"[Replay ERROR] Database not found: {target_db}")
+        print(f"[Replay ERROR] Recording not found: {target_db}")
         sys.exit(1)
+
+    studio = _load_debug_studio_module()
+    # Pi recordings are binary .flog: reconstruct (cached) into the .db the viewer/analyzer read.
+    target_db = studio.resolve_replay_db(target_db)
 
     if args.digest or args.export:
         import json
@@ -165,7 +173,6 @@ def main():
             print(json.dumps(outputs, indent=2))
         return
 
-    studio = _load_debug_studio_module()
     studio.run_local_replay_server(
         target_db,
         prefer_app_window=not args.browser_tab,
