@@ -423,6 +423,7 @@ class MCU_UART_Bridge:
         self.latest_chassis: Dict[str, Any] = {}
         self.latest_esp_servo_center_us: Optional[float] = None
         self.latest_esp_servo_trim_us: Optional[float] = None
+        self.latest_esp_servo_cal: Optional[Dict[str, Any]] = None
         self.latest_tof_ranges = [0.0] * 16
         self.latest_tof_ranges_raw = [0.0] * 16
         self.latest_tof_target0_mm = [0] * 16
@@ -477,6 +478,7 @@ class MCU_UART_Bridge:
                 self.latest_chassis = {}
                 self.latest_esp_servo_center_us = None
                 self.latest_esp_servo_trim_us = None
+                self.latest_esp_servo_cal = None
 
     @property
     def main_port(self) -> Optional[str]:
@@ -710,6 +712,7 @@ class MCU_UART_Bridge:
                     else:
                         os.write(fd, b"STATUS\n")
                         os.write(fd, b"TRIM_GET\n")
+                        os.write(fd, b"SERVO_CAL_GET\n")
                 except Exception:
                     pass
 
@@ -838,6 +841,8 @@ class MCU_UART_Bridge:
                             self.latest_esp_servo_center_us = float(trim_obj["servo_center_us"])
                             if "servo_trim_us" in trim_obj:
                                 self.latest_esp_servo_trim_us = float(trim_obj["servo_trim_us"])
+                            if trim_obj.get("servo_cal") == 1 or ("servo_min_us" in trim_obj and "servo_max_us" in trim_obj):
+                                self.latest_esp_servo_cal = trim_obj
                     except Exception:
                         pass
                 print(f"[MCU Main Text] {text}")
@@ -951,6 +956,9 @@ class MCU_UART_Bridge:
                 telemetry["esp_servo_center_us"] = self.latest_esp_servo_center_us
                 if self.latest_esp_servo_trim_us is not None:
                     telemetry["esp_servo_trim_us"] = self.latest_esp_servo_trim_us
+            if main_fresh and self.latest_esp_servo_cal is not None:
+                telemetry["esp_servo_cal"] = dict(self.latest_esp_servo_cal)
+                telemetry["esp_servo_cal_supported"] = True
 
             debug_telemetry = None
             if send_debug:
