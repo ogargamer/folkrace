@@ -76,9 +76,11 @@ public:
   double r_accel;
   double r_steer_rate;
   double mu_friction;
+  double base_mu_friction;
   double v_corner_factor;
   double v_cruise_max;
   double v_cruise_min;
+  double base_v_cruise_min;
   double dt_actuator;
   double center_bias;
 
@@ -212,8 +214,10 @@ public:
       : costmap_handle(cm_handle), costmap_probe_func(probe_fn), N(horizon_N),
         dt(dt_val), q_progress(q_prog), q_cte(q_lat), q_heading(q_head),
         r_steer(r_st), r_accel(r_acc), r_steer_rate(r_str_rate),
-        mu_friction(mu), v_corner_factor(v_corner), v_cruise_max(v_max),
-        v_cruise_min(v_min), dt_actuator(DT_PLANNER_CONST), center_bias(0.0),
+        mu_friction(mu), base_mu_friction(std::max(0.20, mu)),
+        v_corner_factor(v_corner), v_cruise_max(v_max),
+        v_cruise_min(v_min), base_v_cruise_min(v_min),
+        dt_actuator(DT_PLANNER_CONST), center_bias(0.0),
         track_width_cap_m(0.0), corner_outer_bias(0.0),
         inner_corner_margin_m(0.0), blind_turn_kappa(0.0),
         brake_decel_scale(1.0), narrow_corridor_v_gain(0.0),
@@ -846,7 +850,7 @@ public:
       double lookahead_time = 10.0 / 60.0;
       int lookahead_steps = 10;
       double straight_lookahead_time = 12.0 / 60.0;
-      double escape_speed = 1.223;
+      double escape_speed = v_cruise_min;
 
       shield_straight_zero_safe = simulate_and_probe_branch(
           x0, y0, act_v, psi0, delta_0, 0.0,
@@ -1284,7 +1288,8 @@ public:
 
     // 1. Establish Curvilinear Reference Spline towards gap centroid
     double L_guide = std::hypot(xg - x0, std::max(0.35, yg - y0));
-    double v_nom = std::max(v_bar, v_nom_min);
+    double v_nom_floor = std::min(v_nom_min, std::max(0.75, v_cruise_min));
+    double v_nom = std::max(v_bar, v_nom_floor);
     double dt_val = this->dt;
 
     // Tangent vector at start:
@@ -1356,11 +1361,25 @@ public:
       }
     }
 
-    double lat_limit = mu_friction * GRAVITY_G_CONST * v_corner_factor;
     double eff_pitch = (std::abs(pitch_rad) >= 0.087) ? pitch_rad : 0.0;
+    // Account for GA-tuned brake_decel_scale (>1.0 at base_mu=0.80) so braking
+    // stays physically achievable when mu starts higher than 0.80 or drops on dust
+    // while preserving bit-for-bit parity at mu == base_mu_friction.
+    double eff_brake_mu = brake_decel_scale * mu_friction;
+    if (brake_decel_scale > 0.95) {
+      if (mu_friction > base_mu_friction) {
+        double base_brake_mu = brake_decel_scale * base_mu_friction;
+        eff_brake_mu = std::max(base_brake_mu, 0.95 * mu_friction);
+      } else if (mu_friction < base_mu_friction) {
+        double denom = std::max(0.05, base_mu_friction - 0.55);
+        double t_low = std::max(0.0, std::min(1.0, (mu_friction - 0.55) / denom));
+        double eff_scale = 0.95 + (brake_decel_scale - 0.95) * t_low;
+        eff_brake_mu = eff_scale * mu_friction;
+      }
+    }
     double a_decel = std::max(
         0.35 * mu_friction * GRAVITY_G_CONST,
-        brake_decel_scale * mu_friction * GRAVITY_G_CONST * std::cos(eff_pitch) +
+        eff_brake_mu * GRAVITY_G_CONST * std::cos(eff_pitch) +
             GRAVITY_G_CONST * std::sin(eff_pitch));
 
     // Preferred bypass side
@@ -1466,6 +1485,12 @@ public:
             : 1.0;
     double lat_limit_eff = mu_friction * GRAVITY_G_CONST * v_corner_factor *
                            std::min(1.55, eff_exit_mult * eff_known_mult);
+    if (mu_friction > base_mu_friction) {
+      // Prevent combined flow boosts from exceeding physical grip ceiling above base_mu
+      double high_mu_cap =
+          std::max(1.15 * base_mu_friction, 0.98 * mu_friction) * GRAVITY_G_CONST;
+      lat_limit_eff = std::min(lat_limit_eff, high_mu_cap);
+    }
 
     // Compute local speed ceiling at each stage k:
     double v_ref_k[N + 1];
@@ -1927,8 +1952,27 @@ SL_MPC_API void sl_mpc_set_costmap(void *handle, void *cm_handle,
 SL_MPC_API void sl_mpc_set_mu(void *handle, double mu) {
   if (handle) {
     auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
-    planner->mu_friction = mu;
+    double clamped_mu = std::max(0.20, std::min(1.50, mu));
+    planner->mu_friction = clamped_mu;
+    double mu_ratio =
+        std::max(0.20, clamped_mu / std::max(0.20, planner->base_mu_friction));
+    planner->v_cruise_min = std::max(
+        0.45,
+        std::min(planner->v_cruise_max,
+                 planner->base_v_cruise_min * std::sqrt(mu_ratio)));
   }
+}
+
+SL_MPC_API double sl_mpc_get_mu(void *handle) {
+  if (!handle)
+    return 0.0;
+  return static_cast<CurvilinearSLMPCNative *>(handle)->mu_friction;
+}
+
+SL_MPC_API double sl_mpc_get_v_cruise_min(void *handle) {
+  if (!handle)
+    return 0.0;
+  return static_cast<CurvilinearSLMPCNative *>(handle)->v_cruise_min;
 }
 
 SL_MPC_API void sl_mpc_set_center_bias(void *handle, double center_bias) {

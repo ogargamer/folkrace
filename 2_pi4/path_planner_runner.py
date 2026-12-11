@@ -186,6 +186,28 @@ def run_path_planner():
         except Exception:
             pass
 
+    last_sent_esp_mu: Optional[float] = None
+    last_sent_esp_mu_t: float = 0.0
+
+    def maybe_sync_esp_mu(force: bool = False):
+        nonlocal last_sent_esp_mu, last_sent_esp_mu_t
+        te = getattr(brain, "traction_estimator", None)
+        if te is None or (not te.enabled) or te.shadow_mode:
+            return
+        mu_cur = float(brain.mu_val)
+        now_t = time.monotonic()
+        if (
+            force
+            or last_sent_esp_mu is None
+            or (abs(mu_cur - last_sent_esp_mu) >= 0.02 and (now_t - last_sent_esp_mu_t) >= 0.50)
+        ):
+            try:
+                cmd_sock.sendto(f"MU {mu_cur:.3f}\n".encode("ascii"), mcu_cmd_target)
+                last_sent_esp_mu = mu_cur
+                last_sent_esp_mu_t = now_t
+            except Exception:
+                pass
+
     planner_running = False
     was_mcu_main_connected = False
     was_driving_links_ok = False
@@ -230,8 +252,14 @@ def run_path_planner():
                         brake_until = 0.0
                         if not planner_running:
                             planner_running = True
+                            if hasattr(brain, "reset_traction_estimator"):
+                                brain.reset_traction_estimator()
                             dispatch_start_hw()
-                            print("[Planner Core 1] ▶ STARTED (Line calc active, motor drivers enabled)")
+                            maybe_sync_esp_mu(force=True)
+                            print(
+                                f"[Planner Core 1] ▶ STARTED (Line calc active, motor drivers enabled, "
+                                f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode})"
+                            )
                     elif p_cmd == "STOP":
                         if planner_running:
                             planner_running = False
@@ -249,8 +277,14 @@ def run_path_planner():
                         if not planner_running:
                             brake_until = 0.0
                             planner_running = True
+                            if hasattr(brain, "reset_traction_estimator"):
+                                brain.reset_traction_estimator()
                             dispatch_start_hw()
-                            print("[Planner Core 1] ▶ STARTED (Line calc active, motor drivers enabled)")
+                            maybe_sync_esp_mu(force=True)
+                            print(
+                                f"[Planner Core 1] ▶ STARTED (Line calc active, motor drivers enabled, "
+                                f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode})"
+                            )
                         else:
                             planner_running = False
                             if was_driving_links_ok or was_mcu_main_connected:
@@ -267,6 +301,9 @@ def run_path_planner():
                     elif p_cmd == "NEW_SESSION_RESET_FLOW":
                         if getattr(brain, "track_flow", None) is not None:
                             brain.track_flow.reset()
+                        if hasattr(brain, "reset_traction_estimator"):
+                            brain.reset_traction_estimator()
+                            maybe_sync_esp_mu(force=True)
                         if hasattr(brain.costmap, "set_track_flow"):
                             brain.costmap.set_track_flow(0.0, 0.0)
                         if hasattr(brain.planner, "set_track_flow_state"):
@@ -344,6 +381,9 @@ def run_path_planner():
             active_mcu = latest_mcu_pkt or (last_mcu_pkt if (now_mono - last_mcu_time <= LINK_TIMEOUT_S) else None)
             has_imu_yaw = False
             yaw_deg = 0.0
+            accel_fwd_mcu: Optional[float] = None
+            accel_lat_mcu: Optional[float] = None
+            slip_state_mcu: Optional[str] = None
             if active_mcu and "rpms_act" in active_mcu:
                 v_actual = float(active_mcu.get("v_est", active_mcu.get("v_real", v_actual)))
                 steer_actual_deg = float(active_mcu.get("steer_actual_deg", steer_actual_deg))
@@ -352,6 +392,10 @@ def run_path_planner():
                 roll_deg = float(active_mcu.get("roll_deg", 0.0))
                 has_imu_yaw = ("yaw_deg" in active_mcu)
                 yaw_deg = float(active_mcu.get("yaw_deg", 0.0))
+                if "accel_fwd" in active_mcu and "accel_lat" in active_mcu:
+                    accel_fwd_mcu = float(active_mcu["accel_fwd"])
+                    accel_lat_mcu = float(active_mcu["accel_lat"])
+                slip_state_mcu = str(active_mcu.get("slip_state", "NORMAL"))
             else:
                 v_actual = 0.0
                 steer_actual_deg = 0.0
@@ -412,7 +456,11 @@ def run_path_planner():
                     pitch_rad=math.radians(pitch_deg),
                     roll_rad=math.radians(roll_deg),
                     imu_yaw_rad=(math.radians(yaw_deg) if has_imu_yaw else None),
+                    accel_fwd=accel_fwd_mcu,
+                    accel_lat=accel_lat_mcu,
+                    slip_state=slip_state_mcu,
                 )
+                maybe_sync_esp_mu(force=False)
                 steer_cmd_deg = math.degrees(steer_cmd_rad)
                 run_mode_val = 1
             else:
@@ -607,6 +655,12 @@ def run_path_planner():
                 telemetry["flog_bytes"] = flog_logger.total_bytes_written
                 if getattr(brain, "track_flow", None) is not None and "track_flow" not in telemetry:
                     telemetry["track_flow"] = brain.track_flow.get_telemetry_dict()
+                if getattr(brain, "traction_estimator", None) is not None:
+                    trac_dict = brain_telem.get("traction") or brain.traction_estimator.get_telemetry_dict()
+                    telemetry["traction"] = trac_dict
+                    telemetry["mu_est"] = float(trac_dict.get("mu_est", brain.mu_val))
+                    telemetry["mu_obs"] = float(trac_dict.get("mu_obs", brain.mu_val))
+                    telemetry["effective_mu"] = round(float(brain.mu_val), 4)
 
                 if need_full_telem:
                     if active_mcu and "rpms_act" in active_mcu:

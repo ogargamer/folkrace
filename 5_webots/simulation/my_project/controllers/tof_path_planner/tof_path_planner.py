@@ -1271,6 +1271,283 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
 
 
 # ==============================================================================
+# MODE 3C: AUTOMATED ONLINE TRACTION (MU) ESTIMATOR EVALUATION (WEBOTS 3D)
+# ==============================================================================
+def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
+    """
+    Runs 3D Webots physics tests for OnlineTractionEstimator on track_racing.wbt:
+      1. clean_tire_pace: High clean-silicone tire friction (0.95) — zero false decay.
+      2. dusty_degrading_adaptive: Clean (0.95) -> dusty (0.50) mid-run friction drop,
+         verifying smooth downward adaptation & improved stability vs fixed high mu.
+      3. proximity_recovery_freeze: Verifies f_tof < 0.25 and recovery maneuvers
+         freeze mu_est with zero corruption.
+    """
+    out_path = os.environ.get("TRAC_EVAL_OUT", "")
+    req_scenarios = [
+        s.strip().lower()
+        for s in os.environ.get("TRAC_EVAL_SCENARIOS", "all").split(",")
+        if s.strip()
+    ]
+    all_names = ["clean_tire_pace", "dusty_degrading_adaptive", "proximity_recovery_freeze"]
+    selected = all_names if ("all" in req_scenarios or not req_scenarios) else [
+        n for n in all_names if n in req_scenarios
+    ]
+
+    traj_csv = find_trajectory_csv()
+    obs_engine = ReverseObstacleEngine(traj_csv, speed_mps=0.0)
+    obs_manager = MovingObstacleManager(
+        robot=robot,
+        engine=obs_engine,
+        obstacle_names=MOVING_OBSTACLE_NAMES,
+        elevation_z=MOVING_OBSTACLE_Z_ELEVATION,
+        speed_mps=0.0,
+        direction=1,
+    )
+    track_tracker = WebotsTrackProgressTracker(traj_csv)
+    track_left_wall, track_right_wall = load_track_walls(None)
+
+    start_pos = [0.0, 0.0, 0.0275]
+    start_rot = [0.0, 0.0, 1.0, -1.5707953071795862]
+
+    # Discover WorldInfo -> contactProperties for material1=="tire" (tire-to-floor)
+    tire_friction_field = None
+    if vehicle.is_supervisor and hasattr(robot, "getRoot"):
+        try:
+            root = robot.getRoot()
+            children = root.getField("children")
+            for i in range(children.getCount()):
+                node = children.getMFNode(i)
+                if node and node.getTypeName() == "WorldInfo":
+                    cp_list = node.getField("contactProperties")
+                    for j in range(cp_list.getCount()):
+                        cp = cp_list.getMFNode(j)
+                        if not cp:
+                            continue
+                        m1 = cp.getField("material1").getSFString()
+                        m2 = cp.getField("material2").getSFString()
+                        if m1 == "tire" and m2 in ("default", ""):
+                            tire_friction_field = cp.getField("coulombFriction")
+                            break
+                    break
+        except Exception as e:
+            print(f"[TractionEval] Warning: Could not locate tire ContactProperties: {e}", flush=True)
+
+    def _set_tire_mu(mu_val: float) -> bool:
+        if tire_friction_field is None:
+            return False
+        try:
+            if tire_friction_field.getCount() > 0:
+                tire_friction_field.setMFFloat(0, float(mu_val))
+            else:
+                tire_friction_field.insertMFFloat(0, float(mu_val))
+            return True
+        except Exception as e:
+            print(f"[TractionEval] Warning: set tire friction failed: {e}", flush=True)
+            return False
+
+    def _park_opponents():
+        if obs_manager.is_physical_robots:
+            obs_manager.set_paused(True)
+            for idx_o, opp in enumerate(obs_manager.opponent_robots):
+                try:
+                    t_f = opp.getField("translation")
+                    if t_f:
+                        t_f.setSFVec3f([8.0 + idx_o * 1.2, 8.0, 0.05])
+                    opp.setVelocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                    opp.resetPhysics()
+                except Exception:
+                    pass
+        else:
+            obs_manager.set_paused(True)
+
+    def _reset_trial(tire_mu: float, est_enabled: bool, shadow_mode: bool = False, mu_clean: float = 0.92):
+        _set_tire_mu(tire_mu)
+        vehicle.reset(start_pos=start_pos, start_rot=start_rot)
+        _park_opponents()
+        te = vehicle.brain.traction_estimator
+        te.enabled = bool(est_enabled)
+        te.shadow_mode = bool(shadow_mode)
+        vehicle.brain.reset_traction_estimator(mu_clean=mu_clean)
+        if not est_enabled:
+            vehicle.brain.set_dynamic_mu(mu_clean)
+        vehicle.mu_val = float(vehicle.brain.mu_val)
+        if hasattr(robot, "simulationResetPhysics"):
+            robot.simulationResetPhysics()
+        for m in vehicle.motors.values():
+            if m:
+                m.setPosition(float("inf"))
+                m.setVelocity(0.0)
+        for s in vehicle.servos.values():
+            if s:
+                s.setPosition(0.0)
+        for _ in range(10):
+            robot.step(STEP_MS_INT)
+        vehicle.fusion.reset()
+        vehicle.ediff.reset()
+        vehicle.pose_tracker.reset(start_pos[0], start_pos[1], 0.0)
+        vehicle.v_est = 0.0
+        track_tracker.reset(start_pos[:2])
+
+    def _run_drive_loop(
+        duration_s: float,
+        drop_time_s: Optional[float] = None,
+        drop_mu: float = 0.50,
+    ) -> Dict[str, Any]:
+        sim_t = 0.0
+        dropped = False
+        crashed = False
+        crash_reason = "none"
+        slip_frames = 0
+        near_wall_frames = 0
+        recovery_frames = 0
+        freeze_violations = 0
+        speeds = []
+        corner_speeds_late = []
+        mu_trace = []
+        prev_mu_est = float(vehicle.brain.traction_estimator.mu_est)
+
+        steps = int(round(duration_s / DT))
+        for _ in range(steps):
+            if robot.step(STEP_MS_INT) == -1:
+                break
+            sim_t += DT
+            if drop_time_s is not None and (not dropped) and sim_t >= drop_time_s:
+                _set_tire_mu(drop_mu)
+                dropped = True
+                print(f"[TractionEval] Dropped Webots tire friction -> {drop_mu:.2f} at t={sim_t:.2f}s", flush=True)
+
+            telem, planner_ran = vehicle.step(dt=DT, full_telemetry=False)
+            gx, gy, _ = vehicle.get_ground_truth_pose()
+            track_tracker.update([gx, gy])
+
+            v_cur = float(vehicle.get_ground_truth_velocity())
+            if sim_t >= 0.5:
+                speeds.append(v_cur)
+                if planner_ran:
+                    trac = telem.get("traction") or vehicle.brain.last_traction_res
+                    mu_cur = float(trac.get("mu_est", vehicle.brain.mu_val))
+                    f_tof_cur = float(telem.get("f_tof", 2.4))
+                    rec_cur = str(telem.get("recovery_state", "NORMAL_DRIVE")).upper()
+                    is_rec = rec_cur not in ("NORMAL_DRIVE", "DRIVE", "STUCKRECOVERYSTATE.NORMAL_DRIVE")
+                    if is_rec:
+                        recovery_frames += 1
+                    if (f_tof_cur < 0.25 or is_rec) and abs(mu_cur - prev_mu_est) > 1e-6:
+                        freeze_violations += 1
+                    prev_mu_est = mu_cur
+                    mu_trace.append(mu_cur)
+                    if abs(float(vehicle.cached_target_steer)) > 0.20 and (drop_time_s is None or sim_t > drop_time_s + 4.0):
+                        corner_speeds_late.append(v_cur)
+
+            if str(telem.get("slip_state", "NORMAL")) != "NORMAL":
+                slip_frames += 1
+
+            if len(track_left_wall) > 0 and len(track_right_wall) > 0:
+                min_dl_sq = float(np.min((track_left_wall[:, 0] - gx) ** 2 + (track_left_wall[:, 1] - gy) ** 2))
+                min_dr_sq = float(np.min((track_right_wall[:, 0] - gx) ** 2 + (track_right_wall[:, 1] - gy) ** 2))
+                wall_d = math.sqrt(min(min_dl_sq, min_dr_sq))
+                if wall_d < 0.08:
+                    near_wall_frames += 1
+                if wall_d < 0.045:
+                    crashed = True
+                    crash_reason = "wall_collision"
+                    break
+
+            if abs(vehicle.fusion.roll_deg) > 70.0 or abs(vehicle.fusion.pitch_deg) > 70.0:
+                crashed = True
+                crash_reason = "flipped"
+                break
+            if track_tracker.off_track:
+                crashed = True
+                crash_reason = "off_track"
+                break
+
+        return {
+            "duration_s": round(sim_t, 2),
+            "distance_m": round(float(track_tracker.total_progress_m), 2),
+            "laps": int(track_tracker.current_lap),
+            "mean_speed_mps": round(float(np.mean(speeds)) if speeds else 0.0, 3),
+            "late_corner_speed_mps": round(float(np.mean(corner_speeds_late)) if corner_speeds_late else 0.0, 3),
+            "mu_start": round(mu_trace[0], 4) if mu_trace else 0.92,
+            "mu_min": round(min(mu_trace), 4) if mu_trace else 0.92,
+            "mu_end": round(mu_trace[-1], 4) if mu_trace else 0.92,
+            "updates_down": int(vehicle.brain.traction_estimator.updates_down),
+            "updates_up": int(vehicle.brain.traction_estimator.updates_up),
+            "slip_frames": int(slip_frames),
+            "near_wall_frames": int(near_wall_frames),
+            "recovery_frames": int(recovery_frames),
+            "freeze_violations": int(freeze_violations),
+            "crashed": bool(crashed),
+            "crash_reason": crash_reason,
+        }
+
+    results = []
+
+    if "clean_tire_pace" in selected:
+        _reset_trial(tire_mu=0.95, est_enabled=True, shadow_mode=False, mu_clean=0.92)
+        m = _run_drive_loop(duration_s=18.0)
+        passed = (
+            (not m["crashed"])
+            and m["mu_end"] >= 0.84
+            and m["distance_m"] >= 25.0
+            and m["freeze_violations"] == 0
+        )
+        res = {"name": "clean_tire_pace", "passed": passed, **m}
+        results.append(res)
+        print(f"[TractionEval] {'PASS' if passed else 'FAIL'} clean_tire_pace: {res}", flush=True)
+
+    if "dusty_degrading_adaptive" in selected:
+        _reset_trial(tire_mu=0.95, est_enabled=False, shadow_mode=False, mu_clean=0.95)
+        m_fixed = _run_drive_loop(duration_s=22.0, drop_time_s=4.0, drop_mu=0.50)
+
+        _reset_trial(tire_mu=0.95, est_enabled=True, shadow_mode=False, mu_clean=0.92)
+        m_adapt = _run_drive_loop(duration_s=22.0, drop_time_s=4.0, drop_mu=0.50)
+
+        adapted_down = (m_adapt["mu_end"] <= 0.78) and (m_adapt["updates_down"] >= 5)
+        safer_or_clean = (not m_adapt["crashed"]) and (
+            m_fixed["crashed"]
+            or m_adapt["slip_frames"] <= m_fixed["slip_frames"]
+            or m_adapt["late_corner_speed_mps"] <= m_fixed["late_corner_speed_mps"] + 0.05
+        )
+        passed = adapted_down and safer_or_clean and (m_adapt["freeze_violations"] == 0)
+        res = {
+            "name": "dusty_degrading_adaptive",
+            "passed": passed,
+            "adaptive": m_adapt,
+            "fixed_high_mu": m_fixed,
+        }
+        results.append(res)
+        print(f"[TractionEval] {'PASS' if passed else 'FAIL'} dusty_degrading_adaptive: {res}", flush=True)
+
+    if "proximity_recovery_freeze" in selected:
+        # Place the robot facing close to a wall to trigger f_tof < 0.25 and recovery
+        _reset_trial(tire_mu=0.80, est_enabled=True, shadow_mode=False, mu_clean=0.92)
+        if vehicle._rot_field:
+            vehicle._rot_field.setSFRotation([0.0, 0.0, 1.0, 0.0])  # Face directly into track wall
+        m_prox = _run_drive_loop(duration_s=5.0)
+        passed = (
+            m_prox["freeze_violations"] == 0
+            and abs(m_prox["mu_end"] - 0.92) <= 0.03
+        )
+        res = {"name": "proximity_recovery_freeze", "passed": passed, **m_prox}
+        results.append(res)
+        print(f"[TractionEval] {'PASS' if passed else 'FAIL'} proximity_recovery_freeze: {res}", flush=True)
+
+    payload = {
+        "world": "track_racing",
+        "tire_contact_controlled": tire_friction_field is not None,
+        "results": results,
+        "all_passed": all(r["passed"] for r in results) if results else False,
+    }
+    if out_path:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+
+    if hasattr(robot, "simulationQuit"):
+        robot.simulationQuit(0 if payload["all_passed"] else 1)
+
+
+# ==============================================================================
 # MODE 3: GA OPTIMIZER HEADLESS EVALUATION WORKER
 # ==============================================================================
 def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
@@ -1831,6 +2108,8 @@ def main():
         run_ga_worker(robot, vehicle)
     elif mode in ("wrong_way_eval", "aww_eval"):
         run_wrong_way_eval(robot, vehicle)
+    elif mode in ("traction_eval", "mu_eval"):
+        run_traction_eval(robot, vehicle)
     elif mode in ("fast_drive", "pure_drive", "realtime_drive", "fast_preview"):
         run_fast_champion_drive(robot, vehicle)
     elif mode in ("preview", "champion_preview", "replay"):

@@ -39,6 +39,7 @@ try:
     from .anti_wrong_way_watchdog import AntiWrongWayWatchdog
     from .ramp_detector import RampDetector
     from .track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
+    from .traction_estimator import OnlineTractionEstimator
 except ImportError:
     from pose_tracker import PoseTracker, wrap_to_pi
     from cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
@@ -48,6 +49,7 @@ except ImportError:
     from anti_wrong_way_watchdog import AntiWrongWayWatchdog
     from ramp_detector import RampDetector
     from track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
+    from traction_estimator import OnlineTractionEstimator
 
 try:
     from .planner_config import (
@@ -106,6 +108,17 @@ try:
         SHIELD_REV_DIST_M,
         SHIELD_ALT_ARBITRATION,
         SHIELD_REV_CONFIRM_FRAMES,
+        TRACTION_EST_ENABLED,
+        TRACTION_EST_SHADOW_MODE,
+        TRACTION_EST_MU_CLEAN,
+        TRACTION_EST_MU_MIN,
+        TRACTION_EST_MU_MAX,
+        TRACTION_EST_MAX_DOWN_RATE,
+        TRACTION_EST_MAX_UP_RATE,
+        TRACTION_EST_DOWN_CONFIRM_S,
+        TRACTION_EST_UP_CONFIRM_S,
+        TRACTION_EST_DOWN_MARGIN,
+        TRACTION_EST_UP_MARGIN,
     )
 except ImportError:
     from planner_config import (
@@ -164,6 +177,17 @@ except ImportError:
         SHIELD_REV_DIST_M,
         SHIELD_ALT_ARBITRATION,
         SHIELD_REV_CONFIRM_FRAMES,
+        TRACTION_EST_ENABLED,
+        TRACTION_EST_SHADOW_MODE,
+        TRACTION_EST_MU_CLEAN,
+        TRACTION_EST_MU_MIN,
+        TRACTION_EST_MU_MAX,
+        TRACTION_EST_MAX_DOWN_RATE,
+        TRACTION_EST_MAX_UP_RATE,
+        TRACTION_EST_DOWN_CONFIRM_S,
+        TRACTION_EST_UP_CONFIRM_S,
+        TRACTION_EST_DOWN_MARGIN,
+        TRACTION_EST_UP_MARGIN,
     )
 
 MIN_TOF_PHYSICAL_M = 0.030  # 30 mm minimum floor matching physical VL53L8CX blind zone
@@ -222,6 +246,20 @@ class AutonomousBrain:
             enabled=(not self.disable_alt_solver),
         )
         self.last_flow_query = TrackFlowQuery()
+        self.traction_estimator = OnlineTractionEstimator(
+            enabled=TRACTION_EST_ENABLED,
+            shadow_mode=TRACTION_EST_SHADOW_MODE,
+            mu_clean=TRACTION_EST_MU_CLEAN,
+            mu_min=TRACTION_EST_MU_MIN,
+            mu_max=TRACTION_EST_MU_MAX,
+            max_down_rate=TRACTION_EST_MAX_DOWN_RATE,
+            max_up_rate=TRACTION_EST_MAX_UP_RATE,
+            down_confirm_s=TRACTION_EST_DOWN_CONFIRM_S,
+            up_confirm_s=TRACTION_EST_UP_CONFIRM_S,
+            down_margin=TRACTION_EST_DOWN_MARGIN,
+            up_margin=TRACTION_EST_UP_MARGIN,
+        )
+        self.last_traction_res: Dict[str, Any] = self.traction_estimator.get_telemetry_dict()
 
         # 3. Dynamic Tuning Parameters
         self.base_mu = MPC_MU_FRICTION
@@ -263,6 +301,8 @@ class AutonomousBrain:
             if best_genes:
                 print(f"[AutonomousBrain] Auto-loaded best genome from {best_path}", flush=True)
                 self.configure(best_genes)
+            elif self.traction_estimator.enabled and not self.traction_estimator.shadow_mode:
+                self.set_dynamic_mu(self.traction_estimator.mu_est)
 
     def configure(self, genes: Dict[str, Any]) -> None:
         """Applies dynamic tuning parameters or genome weights."""
@@ -408,6 +448,42 @@ class AutonomousBrain:
             mu_friction=self.mu_val,
         )
 
+        # Configure Online Traction (mu) Estimator
+        def _parse_bool(val: Any, default: bool) -> bool:
+            if val is None:
+                return default
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, (int, float)):
+                return bool(int(val))
+            return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+        self.traction_estimator = OnlineTractionEstimator(
+            enabled=_parse_bool(genes.get("traction_est_enabled"), TRACTION_EST_ENABLED),
+            shadow_mode=_parse_bool(genes.get("traction_est_shadow_mode"), TRACTION_EST_SHADOW_MODE),
+            mu_clean=float(genes.get("traction_mu_clean", TRACTION_EST_MU_CLEAN)),
+            mu_min=float(genes.get("traction_mu_min", TRACTION_EST_MU_MIN)),
+            mu_max=float(genes.get("traction_mu_max", TRACTION_EST_MU_MAX)),
+            max_down_rate=float(genes.get("traction_max_down_rate", TRACTION_EST_MAX_DOWN_RATE)),
+            max_up_rate=float(genes.get("traction_max_up_rate", TRACTION_EST_MAX_UP_RATE)),
+            down_confirm_s=float(genes.get("traction_down_confirm_s", TRACTION_EST_DOWN_CONFIRM_S)),
+            up_confirm_s=float(genes.get("traction_up_confirm_s", TRACTION_EST_UP_CONFIRM_S)),
+            down_margin=float(genes.get("traction_down_margin", TRACTION_EST_DOWN_MARGIN)),
+            up_margin=float(genes.get("traction_up_margin", TRACTION_EST_UP_MARGIN)),
+        )
+        self.last_traction_res = self.traction_estimator.get_telemetry_dict()
+        if self.traction_estimator.enabled and not self.traction_estimator.shadow_mode:
+            self.set_dynamic_mu(self.traction_estimator.mu_est)
+
+    def reset_traction_estimator(self, mu_clean: Optional[float] = None) -> None:
+        """Resets online traction estimator to clean-tire grip (called on heat start / reset)."""
+        self.traction_estimator.reset(mu_clean=mu_clean)
+        self.last_traction_res = self.traction_estimator.get_telemetry_dict()
+        if self.traction_estimator.enabled and not self.traction_estimator.shadow_mode:
+            self.set_dynamic_mu(self.traction_estimator.mu_est)
+        else:
+            self.set_dynamic_mu(self.base_mu)
+
     def set_dynamic_mu(self, new_mu: float) -> None:
         """Dynamically updates the effective tire-road friction coefficient."""
         self.mu_val = float(new_mu)
@@ -447,6 +523,7 @@ class AutonomousBrain:
         self._post_recovery_grace_s = 0.0
         self.mode_desc = "SL_MPC"
         self.cached_f_tof = TOF_MAX_RANGE_M
+        self.reset_traction_estimator()
 
     def step(
         self,
@@ -461,6 +538,9 @@ class AutonomousBrain:
         pitch_rad: float = 0.0,
         roll_rad: float = 0.0,
         imu_yaw_rad: Optional[float] = None,
+        accel_fwd: Optional[float] = None,
+        accel_lat: Optional[float] = None,
+        slip_state: Optional[str] = None,
     ) -> Tuple[float, float, Dict[str, Any]]:
         """
         Executes one full autonomous perception and trajectory optimization step (typically @ 60 Hz).
@@ -483,6 +563,7 @@ class AutonomousBrain:
         """
         t_start = time.perf_counter()
         self.step_counter += 1
+        prev_steer_cmd = self.cached_target_steer
 
         # 1. Perception Pre-Processing & 30mm Blind-Zone Clamping (In-Place Mutation)
         # Note: values <= 0.0 represent offline/missing sensors and are preserved as 0.0
@@ -872,6 +953,31 @@ class AutonomousBrain:
             if "RAMP" not in self.mode_desc:
                 self.mode_desc = f"RAMP_{self.mode_desc}"
 
+        # 10b2. Online Tire-Friction (mu) Estimation (60 Hz)
+        # Uses pre-gyro commanded steer from the executed interval (prev_steer_cmd),
+        # gravity-removed planar acceleration, and strict freeze gates.
+        is_shield_for_trac = bool(_shield_cur.get("active", False) or _shield_cur.get("reverse_suggested", False))
+        trac_res = self.traction_estimator.update(
+            v_est=v_est,
+            steer_cmd_rad=prev_steer_cmd,
+            gyro_z_rad_s=gyro_z_rad_s,
+            accel_fwd=accel_fwd,
+            accel_lat=accel_lat,
+            slip_state=slip_state,
+            f_tof_m=f_tof,
+            shield_active=is_shield_for_trac,
+            recovery_state=str(getattr(self.recovery_manager.state, "name", self.recovery_manager.state)),
+            is_on_ramp=bool(ramp_res["is_on_ramp"]),
+            pitch_deg=math.degrees(pitch_rad),
+            roll_deg=math.degrees(roll_rad),
+            dt=dt,
+        )
+        self.last_traction_res = trac_res
+        if self.traction_estimator.enabled and not self.traction_estimator.shadow_mode:
+            new_mu = float(self.traction_estimator.mu_est)
+            if abs(new_mu - self.mu_val) > 1e-4:
+                self.set_dynamic_mu(new_mu)
+
         # 10c. Unified Dynamic Speed Rate Limiter (Smooth takeoff, no 0 -> 400 RPM step shock)
         if is_recovering:
             # Directional physical resync: only pull toward v_est when the robot has already slowed past the command
@@ -880,7 +986,7 @@ class AutonomousBrain:
                 self.rate_limited_speed = max(target_v, v_est)
             elif target_v > self.rate_limited_speed and v_est > self.rate_limited_speed:
                 self.rate_limited_speed = min(target_v, v_est)
-            d_limit = 1.35 * min(BRAKE_DECEL_MAX, BRAKE_DECEL_RATIO * self.mu_val * GRAVITY_G)
+            d_limit = 1.35 * min(12.0, BRAKE_DECEL_RATIO * self.mu_val * GRAVITY_G)
             speed_err = target_v - self.rate_limited_speed
             max_dv = d_limit * dt
             if abs(speed_err) <= max_dv:
@@ -892,8 +998,8 @@ class AutonomousBrain:
             v_curr = v_est
 
             # Loose 60 Hz guardrail clamp; 400 Hz ESP32 electronic_diff governs physical traction ramp
-            a_limit = 2.2 * min(ACCEL_FWD_MAX, ACCEL_FWD_RATIO * self.mu_val * GRAVITY_G)
-            d_limit = 1.5 * min(BRAKE_DECEL_MAX, BRAKE_DECEL_RATIO * self.mu_val * GRAVITY_G)
+            a_limit = 2.2 * min(12.0, ACCEL_FWD_RATIO * self.mu_val * GRAVITY_G)
+            d_limit = 1.5 * min(12.0, BRAKE_DECEL_RATIO * self.mu_val * GRAVITY_G)
 
             # Cap forward/reverse command lead above physical speed without pinning at +0.14 when v_est < 0
             v_curr_fwd = max(0.0, v_curr)
@@ -1030,6 +1136,10 @@ class AutonomousBrain:
                 "pitch_deg": float(ramp_res["pitch_deg"]),
                 "roll_deg": float(ramp_res["roll_deg"]),
                 "track_flow": self.track_flow.get_telemetry_dict(),
+                "mu_est": float(trac_res["mu_est"]),
+                "mu_obs": float(trac_res["mu_obs"]),
+                "effective_mu": round(float(self.mu_val), 4),
+                "traction": trac_res,
             }
         else:
             telemetry = {
@@ -1070,6 +1180,10 @@ class AutonomousBrain:
                 "roll_deg": float(ramp_res["roll_deg"]),
                 "track_flow_locked": bool(flow_q.locked),
                 "track_flow_conf": round(float(flow_q.confidence), 3),
+                "mu_est": float(trac_res["mu_est"]),
+                "mu_obs": float(trac_res["mu_obs"]),
+                "effective_mu": round(float(self.mu_val), 4),
+                "traction": trac_res,
             }
 
         return (target_speed, self.active_steer, telemetry)

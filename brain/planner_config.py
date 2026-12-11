@@ -306,6 +306,23 @@ RAMP_HOLD_TIME_S: float = 0.30          # Hold latch duration (s) across ramp ap
 
 
 # ==============================================================================
+# 8b. ONLINE TIRE-FRICTION (MU) ESTIMATOR
+# ==============================================================================
+
+TRACTION_EST_ENABLED: bool = True
+TRACTION_EST_SHADOW_MODE: bool = os.environ.get("TRACTION_EST_SHADOW_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+TRACTION_EST_MU_CLEAN: float = 0.92          # Starting clean-silicone grip estimate per heat
+TRACTION_EST_MU_MIN: float = 0.35            # Lower bound on dusty floor grip estimate
+TRACTION_EST_MU_MAX: float = 1.05            # Upper bound on clean tire grip estimate
+TRACTION_EST_MAX_DOWN_RATE: float = 0.12     # Max downward decay rate (mu/s) during confirmed saturation
+TRACTION_EST_MAX_UP_RATE: float = 0.03       # Max upward floor correction rate (mu/s) during clean high-g cornering
+TRACTION_EST_DOWN_CONFIRM_S: float = 0.10    # Continuous confirmed saturation duration before decay (s)
+TRACTION_EST_UP_CONFIRM_S: float = 0.15      # Continuous clean high-g duration before upward nudge (s)
+TRACTION_EST_DOWN_MARGIN: float = 0.03       # Deadband below mu_est before decaying
+TRACTION_EST_UP_MARGIN: float = 0.04         # Deadband above mu_est before nudging upward
+
+
+# ==============================================================================
 # 9. BEST GENOME AUTO-LOADING (SHARED BY PI 4, BRAIN & WEBOTS PLANNERS)
 # ==============================================================================
 
@@ -425,6 +442,13 @@ def _apply_best_genome_overrides() -> None:
         "recovery_steer_angle_rad": ("RECOVERY_STEER_ANGLE_RAD", float),
         "recovery_clearance_exit_m": ("RECOVERY_CLEARANCE_EXIT_M", float),
         "recovery_arc_lookahead_m": ("RECOVERY_ARC_LOOKAHEAD_M", float),
+        "traction_est_enabled": ("TRACTION_EST_ENABLED", lambda v: bool(int(v)) if isinstance(v, (int, float)) else bool(v)),
+        "traction_est_shadow_mode": ("TRACTION_EST_SHADOW_MODE", lambda v: bool(int(v)) if isinstance(v, (int, float)) else bool(v)),
+        "traction_mu_clean": ("TRACTION_EST_MU_CLEAN", float),
+        "traction_mu_min": ("TRACTION_EST_MU_MIN", float),
+        "traction_mu_max": ("TRACTION_EST_MU_MAX", float),
+        "traction_max_down_rate": ("TRACTION_EST_MAX_DOWN_RATE", float),
+        "traction_max_up_rate": ("TRACTION_EST_MAX_UP_RATE", float),
     }
 
     g = globals()

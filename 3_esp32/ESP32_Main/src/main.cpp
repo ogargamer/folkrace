@@ -135,6 +135,7 @@ static std::atomic<int64_t> s_last_binary_cmd_us{0};
 static std::atomic<int64_t> s_last_cli_drive_us{0};
 static std::atomic<uint32_t> s_stm32_pending_ops{0};
 static std::atomic<bool> s_clear_wheel_isolation{false};
+static std::atomic<float> s_road_mu{DEFAULT_ROAD_MU};
 static float s_pending_pid_kp = 0.1f;
 static float s_pending_pid_ki = 1.5f;
 static bool s_pending_dfu_front = true;
@@ -579,8 +580,8 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     // 3. Execute 4WD/3WD/2WD Electronic Differential, Axle Envelopes & Rear TV
     ElectronicDiffOutputs diff =
         s_ediff.update(target_v, target_steer, gyro_z, CONTROL_LOOP_DT_S,
-                       DEFAULT_ROAD_MU, s_last_v_est, gyro_seq, gyro_ts_us,
-                       wheel_mask);
+                       s_road_mu.load(std::memory_order_relaxed), s_last_v_est,
+                       gyro_seq, gyro_ts_us, wheel_mask);
 
     // 4. Command Single Steering Servo on LEDC PWM (GPIO 21 @ 333 Hz)
     float servo_pulse_cmd =
@@ -857,10 +858,11 @@ static void handleAsciiCommand(const char *raw_line) {
             : (c.slip_state == SLIP_UNDERSTEER ? "UNDERSTEER" : "NORMAL"),
         c.slip_ratio, c.yaw_error, c.is_countersteering ? "YES" : "NO");
     Serial.printf(
-        " Traction Ctrl: GYRO=%d TV=%d FENV=%d OS_MU=%.2f | TV(Kp=%.2f Kd=%.3f Vff=%.2f) | dOmegaTV=%+.2f rad/s dVff=%+.2f V\n",
+        " Traction Ctrl: GYRO=%d TV=%d FENV=%d MU=%.2f OS_MU=%.2f | TV(Kp=%.2f Kd=%.3f Vff=%.2f) | dOmegaTV=%+.2f rad/s dVff=%+.2f V\n",
         s_ediff.isGyroAssistEnabled() ? 1 : 0,
         s_ediff.isRearTVEnabled() ? 1 : 0,
         s_ediff.isFrontEnvelopeEnabled() ? 1 : 0,
+        s_road_mu.load(std::memory_order_relaxed),
         s_ediff.getOversteerMuCap(),
         s_ediff.getTvKpPsi(),
         s_ediff.getTvKdPsi(),
@@ -1049,6 +1051,7 @@ static void handleAsciiCommand(const char *raw_line) {
     s_fake_data_active = false;
     s_drive_stopped = true;
     s_clear_wheel_isolation.store(true, std::memory_order_release);
+    s_road_mu.store(DEFAULT_ROAD_MU, std::memory_order_relaxed);
     s_ediff.reset();
     s_fusion.reset();
     s_servo.setPulseUs(fmaxf(
@@ -1102,6 +1105,12 @@ static void handleAsciiCommand(const char *raw_line) {
     if (mu_os >= 0.40f && mu_os <= 2.50f) {
       s_ediff.setOversteerMuCap(mu_os);
       Serial.printf(">>> Oversteer Mu Cap: %.2f\n", s_ediff.getOversteerMuCap());
+    }
+  } else if (line.startsWith("MU ") || line.startsWith("mu ")) {
+    float mu_val = line.substring(3).toFloat();
+    if (mu_val >= 0.30f && mu_val <= 1.30f) {
+      s_road_mu.store(mu_val, std::memory_order_relaxed);
+      Serial.printf(">>> Road Mu Updated: %.3f\n", mu_val);
     }
   }
 }

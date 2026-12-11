@@ -1,0 +1,356 @@
+"""
+================================================================================
+  FOLKRACE ONLINE TIRE-FRICTION (MU) ESTIMATOR
+================================================================================
+  Lightweight 60 Hz online grip estimator running inside AutonomousBrain.
+  Starts each heat at clean-silicone grip (mu_clean ~ 0.92) and adapts smoothly
+  downward when sustained lateral/combined tire saturation is confirmed, with
+  slow upward floor correction during clean high-g cornering.
+
+  Design Principles:
+    - Uses low-pass filtered planar acceleration hypot(a_fwd_f, a_lat_f) from
+      gravity-removed IMU linear acceleration (never v * gyro_z, which inflates
+      during oversteer, and never lateral-only, which misfires under combined
+      braking + cornering).
+    - Sign-invariant to lateral accelerometer convention (works identically on
+      ESP32 BNO086 +Left and Webots Accelerometer +Right).
+    - Immune to 3WD torque limits and motor back-EMF limits: straight-line
+      acceleration shortfall never triggers downward mu decay.
+    - Hard freeze gates protect against wall rubs (f_tof < 0.25 m), shield
+      swerves, recovery maneuvers, ramps/tilts, low speed, and steering flicks.
+    - Supports shadow mode (estimate + log without modifying planner mu).
+================================================================================
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, Optional
+
+try:
+    from .planner_config import (
+        GRAVITY_G,
+        WHEELBASE,
+        TRACTION_EST_ENABLED,
+        TRACTION_EST_SHADOW_MODE,
+        TRACTION_EST_MU_CLEAN,
+        TRACTION_EST_MU_MIN,
+        TRACTION_EST_MU_MAX,
+        TRACTION_EST_MAX_DOWN_RATE,
+        TRACTION_EST_MAX_UP_RATE,
+        TRACTION_EST_DOWN_CONFIRM_S,
+        TRACTION_EST_UP_CONFIRM_S,
+        TRACTION_EST_DOWN_MARGIN,
+        TRACTION_EST_UP_MARGIN,
+    )
+except ImportError:
+    from planner_config import (
+        GRAVITY_G,
+        WHEELBASE,
+        TRACTION_EST_ENABLED,
+        TRACTION_EST_SHADOW_MODE,
+        TRACTION_EST_MU_CLEAN,
+        TRACTION_EST_MU_MIN,
+        TRACTION_EST_MU_MAX,
+        TRACTION_EST_MAX_DOWN_RATE,
+        TRACTION_EST_MAX_UP_RATE,
+        TRACTION_EST_DOWN_CONFIRM_S,
+        TRACTION_EST_UP_CONFIRM_S,
+        TRACTION_EST_DOWN_MARGIN,
+        TRACTION_EST_UP_MARGIN,
+    )
+
+
+# Match ESP32 electronic_diff.cpp yaw-reference dynamics
+YAW_REF_TAU_S = 0.055          # 55 ms chassis + servo yaw buildup lag (kGyroYawRefTauS)
+YAW_REF_UNWIND_TAU_S = 0.020   # 20 ms fast unwind when straightening (kGyroYawRefUnwindTauS)
+ACCEL_LPF_TAU_S = 0.045        # ~3.5 Hz 1st-order LPF on planar linear acceleration
+GYRO_LPF_TAU_S = 0.025         # ~6.4 Hz light LPF on gyro_z to reject single-tick spikes
+
+# Freeze-gate thresholds
+FREEZE_MIN_F_TOF_M = 0.25
+FREEZE_MAX_PITCH_DEG = 5.0
+FREEZE_MAX_ROLL_DEG = 10.0
+FREEZE_MIN_SPEED_MPS = 1.00
+FREEZE_MAX_STEER_RATE_RAD_S = 2.00
+
+# Saturation & plausibility thresholds
+MIN_PLANAR_ACCEL_MPS2 = 1.00   # >= ~0.10 g floor rejects offline/zeroed IMU or airborne spin
+US_MIN_STEER_RAD = 0.08        # ~4.6 deg min steering demand (matches electronic_diff.cpp; catches high-speed dusty push)
+US_MIN_OMEGA_KIN_RAD_S = 1.20  # min expected yaw rate (prevents straight-line 3WD false trips)
+US_DEFICIT_ABS_RAD_S = 0.80    # min absolute yaw-rate deficit (rad/s)
+US_DEFICIT_REL_FRAC = 0.38     # min relative yaw-rate deficit (above normal ~15-30% clean tire slip compliance)
+OS_EXCESS_ABS_RAD_S = 0.95     # fallback oversteer yaw excess threshold (matches ediff)
+OS_EXCESS_REL_FRAC = 0.40      # fallback oversteer relative threshold
+UP_MIN_STEER_RAD = 0.08        # min steering angle for upward floor correction
+UP_MIN_GYRO_RAD_S = 0.80       # min yaw rate for upward floor correction
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return lo if val < lo else (hi if val > hi else val)
+
+
+class OnlineTractionEstimator:
+    """
+    60 Hz online tire-friction (mu_est) estimator with freeze gates,
+    asymmetric rate-capped adaptation, and shadow-mode support.
+    """
+
+    def __init__(
+        self,
+        enabled: bool = TRACTION_EST_ENABLED,
+        shadow_mode: bool = TRACTION_EST_SHADOW_MODE,
+        mu_clean: float = TRACTION_EST_MU_CLEAN,
+        mu_min: float = TRACTION_EST_MU_MIN,
+        mu_max: float = TRACTION_EST_MU_MAX,
+        max_down_rate: float = TRACTION_EST_MAX_DOWN_RATE,
+        max_up_rate: float = TRACTION_EST_MAX_UP_RATE,
+        down_confirm_s: float = TRACTION_EST_DOWN_CONFIRM_S,
+        up_confirm_s: float = TRACTION_EST_UP_CONFIRM_S,
+        down_margin: float = TRACTION_EST_DOWN_MARGIN,
+        up_margin: float = TRACTION_EST_UP_MARGIN,
+        down_tau_s: float = 1.20,
+        up_tau_s: float = 2.00,
+        wheelbase_m: float = WHEELBASE,
+        gravity_g: float = GRAVITY_G,
+    ):
+        self.enabled: bool = bool(enabled)
+        self.shadow_mode: bool = bool(shadow_mode)
+        self.mu_min: float = max(0.20, float(mu_min))
+        self.mu_max: float = max(self.mu_min + 0.05, float(mu_max))
+        self.mu_clean: float = _clamp(float(mu_clean), self.mu_min, self.mu_max)
+
+        self.max_down_rate: float = max(0.005, float(max_down_rate))
+        self.max_up_rate: float = max(0.002, float(max_up_rate))
+        self.down_confirm_s: float = max(0.01, float(down_confirm_s))
+        self.up_confirm_s: float = max(0.02, float(up_confirm_s))
+        self.down_margin: float = max(0.0, float(down_margin))
+        self.up_margin: float = max(0.0, float(up_margin))
+        self.down_tau_s: float = max(0.10, float(down_tau_s))
+        self.up_tau_s: float = max(0.10, float(up_tau_s))
+        self.wheelbase_m: float = max(0.05, float(wheelbase_m))
+        self.gravity_g: float = max(1.0, float(gravity_g))
+
+        self.reset()
+
+    def reset(self, mu_clean: Optional[float] = None) -> None:
+        """Resets mu_est to clean-tire baseline and clears all filters and timers (heat start)."""
+        if mu_clean is not None:
+            self.mu_clean = _clamp(float(mu_clean), self.mu_min, self.mu_max)
+        self.mu_est: float = self.mu_clean
+        self.mu_obs: float = self.mu_clean
+        self.a_fwd_f: float = 0.0
+        self.a_lat_f: float = 0.0
+        self.a_planar: float = 0.0
+        self.gyro_z_f: float = 0.0
+        self.omega_kin_lag: float = 0.0
+        self._prev_steer_cmd: Optional[float] = None
+        self._accel_init: bool = False
+        self._sat_timer_s: float = 0.0
+        self._up_timer_s: float = 0.0
+        self.sat_state: str = "NONE"
+        self.frozen: bool = True
+        self.freeze_reason: str = "init"
+        self.updates_down: int = 0
+        self.updates_up: int = 0
+        self._last_telemetry: Dict[str, Any] = self.get_telemetry_dict()
+
+    def get_telemetry_dict(self) -> Dict[str, Any]:
+        """Returns compact telemetry dictionary for HUD, debug_recorder, and unit tests."""
+        return {
+            "enabled": bool(self.enabled),
+            "shadow_mode": bool(self.shadow_mode),
+            "mu_est": round(float(self.mu_est), 4),
+            "mu_obs": round(float(self.mu_obs), 4),
+            "mu_clean": round(float(self.mu_clean), 3),
+            "a_planar": round(float(self.a_planar), 3),
+            "a_fwd_f": round(float(self.a_fwd_f), 3),
+            "a_lat_f": round(float(self.a_lat_f), 3),
+            "omega_kin_lag": round(float(self.omega_kin_lag), 3),
+            "gyro_z_f": round(float(self.gyro_z_f), 3),
+            "sat_state": self.sat_state,
+            "sat_timer_ms": round(self._sat_timer_s * 1000.0, 1),
+            "up_timer_ms": round(self._up_timer_s * 1000.0, 1),
+            "frozen": bool(self.frozen),
+            "freeze_reason": self.freeze_reason,
+            "updates_down": int(self.updates_down),
+            "updates_up": int(self.updates_up),
+        }
+
+    def update(
+        self,
+        v_est: float,
+        steer_cmd_rad: float,
+        gyro_z_rad_s: float,
+        accel_fwd: Optional[float],
+        accel_lat: Optional[float],
+        slip_state: Optional[str] = None,
+        f_tof_m: float = 2.40,
+        shield_active: bool = False,
+        recovery_state: str = "NORMAL_DRIVE",
+        is_on_ramp: bool = False,
+        pitch_deg: float = 0.0,
+        roll_deg: float = 0.0,
+        dt: float = 1.0 / 60.0,
+    ) -> Dict[str, Any]:
+        """
+        Executes one 60 Hz traction estimation step.
+
+        Always updates signal LPFs so states remain continuous across freeze
+        windows, then checks freeze gates before updating mu_est.
+        """
+        safe_dt = float(dt) if (dt is not None and math.isfinite(dt) and dt > 1e-5) else (1.0 / 60.0)
+        safe_dt = min(safe_dt, 0.10)
+
+        v_val = float(v_est) if math.isfinite(v_est) else 0.0
+        steer_val = float(steer_cmd_rad) if math.isfinite(steer_cmd_rad) else 0.0
+        gyro_val = float(gyro_z_rad_s) if math.isfinite(gyro_z_rad_s) else 0.0
+
+        # 1. Steering transient rate
+        if self._prev_steer_cmd is None:
+            steer_rate = 0.0
+        else:
+            steer_rate = abs(steer_val - self._prev_steer_cmd) / safe_dt
+        self._prev_steer_cmd = steer_val
+
+        # 2. Lagged kinematic yaw rate matching electronic_diff.cpp (55 ms buildup / 20 ms unwind)
+        omega_kin = (v_val * math.tan(steer_val)) / self.wheelbase_m
+        is_unwinding = (abs(omega_kin) < abs(self.omega_kin_lag)) or (omega_kin * self.omega_kin_lag < 0.0)
+        tau_yaw = YAW_REF_UNWIND_TAU_S if is_unwinding else YAW_REF_TAU_S
+        alpha_yaw = safe_dt / (tau_yaw + safe_dt)
+        self.omega_kin_lag += alpha_yaw * (omega_kin - self.omega_kin_lag)
+
+        # 3. Lightly filtered gyro_z
+        alpha_gyro = safe_dt / (GYRO_LPF_TAU_S + safe_dt)
+        self.gyro_z_f += alpha_gyro * (gyro_val - self.gyro_z_f)
+
+        # 4. Low-pass filtered planar linear acceleration (never v * gyro_z, never lat-only)
+        has_valid_accel = (
+            accel_fwd is not None
+            and accel_lat is not None
+            and math.isfinite(accel_fwd)
+            and math.isfinite(accel_lat)
+        )
+        if has_valid_accel:
+            af = float(accel_fwd)
+            al = float(accel_lat)
+            if not self._accel_init:
+                self.a_fwd_f = af
+                self.a_lat_f = al
+                self._accel_init = True
+            else:
+                alpha_a = safe_dt / (ACCEL_LPF_TAU_S + safe_dt)
+                self.a_fwd_f += alpha_a * (af - self.a_fwd_f)
+                self.a_lat_f += alpha_a * (al - self.a_lat_f)
+            self.a_planar = math.hypot(self.a_fwd_f, self.a_lat_f)
+            self.mu_obs = _clamp(self.a_planar / self.gravity_g, self.mu_min, self.mu_max)
+
+        if not self.enabled:
+            self._sat_timer_s = 0.0
+            self._up_timer_s = 0.0
+            self.sat_state = "DISABLED"
+            self.frozen = True
+            self.freeze_reason = "disabled"
+            self._last_telemetry = self.get_telemetry_dict()
+            return self._last_telemetry
+
+        # 5. Freeze Gates
+        rec_upper = str(recovery_state or "NORMAL_DRIVE").upper()
+        is_normal_drive = rec_upper in ("NORMAL_DRIVE", "DRIVE", "STUCKRECOVERYSTATE.NORMAL_DRIVE")
+
+        freeze_reason = ""
+        if not has_valid_accel:
+            freeze_reason = "no_accel"
+        elif float(f_tof_m) < FREEZE_MIN_F_TOF_M:
+            freeze_reason = "close_tof"
+        elif bool(shield_active):
+            freeze_reason = "shield"
+        elif not is_normal_drive:
+            freeze_reason = "recovery"
+        elif bool(is_on_ramp) or abs(float(pitch_deg)) >= FREEZE_MAX_PITCH_DEG or abs(float(roll_deg)) >= FREEZE_MAX_ROLL_DEG:
+            freeze_reason = "ramp_tilt"
+        elif v_val < FREEZE_MIN_SPEED_MPS:
+            freeze_reason = "low_speed"
+        elif steer_rate > FREEZE_MAX_STEER_RATE_RAD_S:
+            freeze_reason = "steer_transient"
+
+        if freeze_reason:
+            self._sat_timer_s = 0.0
+            self._up_timer_s = 0.0
+            self.sat_state = "NONE"
+            self.frozen = True
+            self.freeze_reason = freeze_reason
+            self._last_telemetry = self.get_telemetry_dict()
+            return self._last_telemetry
+
+        self.frozen = False
+        self.freeze_reason = ""
+
+        # 6. Saturation Classification (Oversteer & Understeer)
+        slip_upper = str(slip_state or "NORMAL").upper()
+        slip_is_oversteer = any(k in slip_upper for k in ("OVERSTEER", "SPIN"))
+        slip_is_understeer = ("UNDERSTEER" in slip_upper)
+        slip_is_normal = (not slip_is_oversteer) and (not slip_is_understeer)
+
+        # Fallback kinematic oversteer check (when slip_state is unavailable or lagging)
+        if self.omega_kin_lag > 0.10:
+            excess_yaw = max(0.0, self.gyro_z_f - self.omega_kin_lag) if self.gyro_z_f >= 0.0 else abs(self.gyro_z_f)
+        elif self.omega_kin_lag < -0.10:
+            excess_yaw = max(0.0, self.omega_kin_lag - self.gyro_z_f) if self.gyro_z_f <= 0.0 else abs(self.gyro_z_f)
+        else:
+            excess_yaw = abs(self.gyro_z_f)
+        os_thresh = max(OS_EXCESS_ABS_RAD_S, OS_EXCESS_REL_FRAC * abs(self.omega_kin_lag))
+        kin_oversteer = (excess_yaw > os_thresh) and (abs(self.gyro_z_f) > 1.35)
+        is_oversteer = slip_is_oversteer or kin_oversteer
+
+        # Understeer deficit check (gated on meaningful steering + expected yaw so 3WD/back-EMF cannot trip)
+        is_understeer = False
+        if (not is_oversteer) and abs(steer_val) >= US_MIN_STEER_RAD and abs(self.omega_kin_lag) >= US_MIN_OMEGA_KIN_RAD_S:
+            turn_sign = 1.0 if self.omega_kin_lag >= 0.0 else -1.0
+            us_deficit = (self.omega_kin_lag - self.gyro_z_f) * turn_sign
+            us_thresh = max(US_DEFICIT_ABS_RAD_S, US_DEFICIT_REL_FRAC * abs(self.omega_kin_lag))
+            if us_deficit >= us_thresh:
+                is_understeer = True
+
+        # 7. Asymmetric Adaptation
+        plausible_accel = (self.a_planar >= MIN_PLANAR_ACCEL_MPS2)
+
+        if (is_oversteer or is_understeer) and plausible_accel and (self.mu_obs < self.mu_est - self.down_margin):
+            self.sat_state = "OVERSTEER" if is_oversteer else "UNDERSTEER"
+            self._sat_timer_s += safe_dt
+            self._up_timer_s = 0.0
+            if self._sat_timer_s >= self.down_confirm_s:
+                gap = self.mu_est - self.mu_obs
+                raw_drop = (safe_dt / self.down_tau_s) * gap
+                max_drop = self.max_down_rate * safe_dt
+                step_drop = min(gap, min(raw_drop, max_drop))
+                if step_drop > 0.0:
+                    self.mu_est = _clamp(self.mu_est - step_drop, self.mu_min, self.mu_max)
+                    self.updates_down += 1
+        elif (
+            (not is_oversteer)
+            and (not is_understeer)
+            and slip_is_normal
+            and abs(steer_val) >= UP_MIN_STEER_RAD
+            and abs(self.gyro_z_f) >= UP_MIN_GYRO_RAD_S
+            and (self.mu_obs > self.mu_est + self.up_margin)
+        ):
+            self.sat_state = "CLEAN_HIGH_G"
+            self._up_timer_s += safe_dt
+            self._sat_timer_s = 0.0
+            if self._up_timer_s >= self.up_confirm_s:
+                gap = self.mu_obs - self.mu_est
+                raw_rise = (safe_dt / self.up_tau_s) * gap
+                max_rise = self.max_up_rate * safe_dt
+                step_rise = min(gap, min(raw_rise, max_rise))
+                if step_rise > 0.0:
+                    self.mu_est = _clamp(self.mu_est + step_rise, self.mu_min, self.mu_max)
+                    self.updates_up += 1
+        else:
+            # Clean cornering within grip, or combined braking+cornering where planar a/g >= mu_est
+            self.sat_state = "SAT_AT_GRIP" if (is_oversteer or is_understeer) else "NONE"
+            self._sat_timer_s = 0.0
+            self._up_timer_s = 0.0
+
+        self._last_telemetry = self.get_telemetry_dict()
+        return self._last_telemetry
