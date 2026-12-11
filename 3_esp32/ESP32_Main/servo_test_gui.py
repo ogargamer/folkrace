@@ -508,6 +508,15 @@ class ServoBenchGUI(QMainWindow):
         self.limit_warn_lbl.setStyleSheet("color: #f59e0b; font-size: 11px;")
         ctrl_layout.addWidget(self.limit_warn_lbl)
 
+        # What the ESP32 pin really emits (edge-timed in firmware), vs. what was commanded.
+        self.hw_lbl = QLabel("Pin readback: waiting for telemetry...")
+        self.hw_lbl.setWordWrap(True)
+        self.hw_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.hw_lbl.setToolTip(
+            "Dial degrees are nominal: the commanded pulse relabelled min=0 / neutral=90 / max=180. "
+            "Nothing measures the horn angle. This line is the pulse the ESP32 pin actually outputs.")
+        ctrl_layout.addWidget(self.hw_lbl)
+
         # Angle Slider + SpinBox
         angle_row = QHBoxLayout()
         angle_lbl = QLabel("Angle:")
@@ -927,6 +936,8 @@ class ServoBenchGUI(QMainWindow):
                 f"{PULSE_MIN_US}-{PULSE_MAX_US} µs. Re-flash with "
                 "'pio run -e esp32s3_servo_test -t upload' to use custom min/max.", "ERROR")
 
+        self.update_pin_readback(data)
+
         if "pulse_us" in data:
             self.current_pulse = data["pulse_us"]
         if "angle" in data:
@@ -936,6 +947,24 @@ class ServoBenchGUI(QMainWindow):
 
         # Sync UI without feedback loop
         self.sync_controls_from_state()
+
+    def update_pin_readback(self, data):
+        if "meas_pulse_us" not in data:
+            self.hw_lbl.setText("Pin readback: not supported by this firmware build (re-flash servo test).")
+            return
+        meas = data.get("meas_pulse_us")
+        per = data.get("meas_period_us")
+        cmd = data.get("pulse_us")
+        if meas is None or per is None:
+            self.hw_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.hw_lbl.setText("Pin readback: no PWM edges (output disabled).")
+            return
+        bad = (cmd is not None and abs(meas - cmd) > 5) or abs(per - 1e6 / SERVO_PWM_FREQ_HZ) > 30
+        color = "#f87171" if bad else "#4ade80"
+        self.hw_lbl.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self.hw_lbl.setText(
+            f"Pin readback: pulse {meas} µs (commanded {cmd}), period {per} µs "
+            f"({1e6 / per:.1f} Hz). Dial degrees are nominal, not measured.")
 
     def append_log(self, text, level="INFO"):
         colors = {

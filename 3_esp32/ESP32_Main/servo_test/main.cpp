@@ -41,6 +41,7 @@
 
 #include <Arduino.h>
 #include "vehicle_params.h"
+#include "esp_timer.h"
 
 // -----------------------------------------------------------------------------
 // Pin and Hardware Configuration (synced from brain/vehicle_config.json)
@@ -74,6 +75,23 @@ const uint32_t PWM_MAX_DUTY = (1UL << PWM_RESOLUTION) - 1; // 16383
 volatile uint16_t currentPulseUs = PULSE_NEUTRAL_US;
 volatile float currentAngleDeg = 90.0f;
 volatile bool isPwmEnabled = true;
+
+// Measured output (edge ISR on the LEDC pin): what the pin REALLY emits, not what was asked for.
+volatile uint32_t edgeRiseUs = 0;
+volatile uint32_t measHighUs = 0;
+volatile uint32_t measPeriodUs = 0;
+volatile uint32_t lastEdgeUs = 0;
+
+void IRAM_ATTR onServoPinEdge() {
+    uint32_t now = (uint32_t)esp_timer_get_time();
+    if (gpio_get_level((gpio_num_t)SERVO_PIN)) {
+        measPeriodUs = now - edgeRiseUs;
+        edgeRiseUs = now;
+    } else {
+        measHighUs = now - edgeRiseUs;
+    }
+    lastEdgeUs = now;
+}
 
 // -----------------------------------------------------------------------------
 // Helper: Map Angle (0-180°) to Pulse Width (min..max µs with neutral at 90°)
@@ -179,6 +197,19 @@ void sendTelemetry() {
     Serial.print(PULSE_NEUTRAL_US);
     Serial.print(",\"max_us\":");
     Serial.print(pulseMaxUs);
+
+    // Hardware readback: the pulse/period seen on the pin.
+    // Only valid while the PWM is running (edges seen within the last 50 ms).
+    uint32_t hi, per, age;
+    noInterrupts();
+    hi = measHighUs; per = measPeriodUs;
+    age = (uint32_t)esp_timer_get_time() - lastEdgeUs;
+    interrupts();
+    bool live = isPwmEnabled && age < 50000;
+    Serial.print(",\"meas_pulse_us\":");
+    if (live) Serial.print(hi); else Serial.print("null");
+    Serial.print(",\"meas_period_us\":");
+    if (live) Serial.print(per); else Serial.print("null");
     Serial.println("}");
 }
 
@@ -276,6 +307,9 @@ void setup() {
     ledcSetup(PWM_CHANNEL, PWM_FREQ_HZ, PWM_RESOLUTION);
     ledcAttachPin(SERVO_PIN, PWM_CHANNEL);
 #endif
+
+    // Edge capture on the LEDC output (core enables pin input for peripheral outputs)
+    attachInterrupt(digitalPinToInterrupt(SERVO_PIN), onServoPinEdge, CHANGE);
 
     // Move to the neutral position immediately
     setPulseWidth(PULSE_NEUTRAL_US);
