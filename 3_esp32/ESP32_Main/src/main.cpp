@@ -131,6 +131,7 @@ enum PendingSTM32Op : uint32_t {
   STM32_OP_SAVE_FLASH = (1u << 2),
   STM32_OP_ENTER_DFU  = (1u << 3),
   STM32_OP_CALIB      = (1u << 4),
+  STM32_OP_CALIB_ALL  = (1u << 5),
 };
 
 static std::atomic<int64_t> s_core0_heartbeat_us{0};
@@ -147,6 +148,7 @@ static bool s_pending_dfu_rear = true;
 static uint8_t s_pending_calib_axle = 0;
 static int s_pending_calib_motor = 1;
 static float s_pending_calib_v = 4.0f;
+static float s_pending_calib_all_v[4] = {4.0f, 4.0f, 4.0f, 4.0f};
 
 static inline float servoPulseToAngle(float pulse_us) {
   float eff_center = SERVO_PULSE_NEUTRAL_US + s_servo_trim_us;
@@ -654,6 +656,12 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     if (pending_ops & STM32_OP_CALIB) {
       s_stm32Link.startCalibration(s_pending_calib_axle, s_pending_calib_motor, s_pending_calib_v);
     }
+    if (pending_ops & STM32_OP_CALIB_ALL) {
+      s_stm32Link.startCalibrationAll(s_pending_calib_all_v[0],
+                                      s_pending_calib_all_v[1],
+                                      s_pending_calib_all_v[2],
+                                      s_pending_calib_all_v[3]);
+    }
     if (pending_ops & STM32_OP_ENTER_DFU) {
       s_stm32Link.emergencyStop();
       s_stm32Link.enterDFU(s_pending_dfu_front, s_pending_dfu_rear);
@@ -667,7 +675,7 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       s_stm32Link.emergencyStop();
       s_prev_diff_valid = false;
     } else if (s_drive_stopped || cmd_timeout_trip) {
-      if (!(pending_ops & (STM32_OP_CALIB | STM32_OP_ENTER_DFU))) {
+      if (!(pending_ops & (STM32_OP_CALIB | STM32_OP_CALIB_ALL | STM32_OP_ENTER_DFU))) {
         s_stm32Link.disableDrivers();
       }
       s_prev_diff_valid = false;
@@ -943,8 +951,29 @@ static void handleAsciiCommand(const char *raw_line) {
         (c.wheel_health_mask & WHEEL_BIT_RR) ? 1 : 0,
         c.isolated_wheel_mask,
         c.ramp_active ? "LIMIT(2.5m/s)" : "OFF");
+    auto formatCalibStatus = [](const STM32Channel &ch, char *buf, size_t n) {
+      uint8_t raw = ch.getCalibProgress();
+      if (ch.isCalibActive()) {
+        int m = (raw & 0x80U) ? 2 : 1;
+        unsigned pct = (unsigned)(raw & 0x7FU);
+        snprintf(buf, n, "ACTIVE(M%d %u%%)", m, pct);
+      } else if (raw & 0x80U) {
+        static const char *kRes[] = {"IDLE", "OK", "FAIL", "ABORT"};
+        unsigned r1 = raw & 0x03U;
+        unsigned r2 = (raw >> 2) & 0x03U;
+        bool swp = (raw & 0x10U) != 0U;
+        bool sav = (raw & 0x20U) != 0U;
+        snprintf(buf, n, "M1:%s M2:%s %s%s", kRes[r1], kRes[r2],
+                 swp ? "SWAP" : "NORM", sav ? " SAVED" : "");
+      } else {
+        snprintf(buf, n, "%u%%", (unsigned)raw);
+      }
+    };
+    char f_cal_str[40], r_cal_str[40];
+    formatCalibStatus(s_stm32Link.getFront(), f_cal_str, sizeof(f_cal_str));
+    formatCalibStatus(s_stm32Link.getRear(), r_cal_str, sizeof(r_cal_str));
     Serial.printf(" STM32 Front (FL/FR): %s | Actual RPM: %+.1f / %+.1f | "
-                  "Pkts: %u (Err: %u) | En: %d/%d | Enc: %d/%d | Flt: %d/%d | Prog: %u%%\n",
+                  "Pkts: %u (Err: %u) | En: %d/%d | Enc: %d/%d | Flt: %d/%d | Calib: %s\n",
                   s_stm32Link.isFrontConnected() ? "ONLINE" : "OFFLINE",
                   s_stm32Link.getFL_RPM(), s_stm32Link.getFR_RPM(),
                   s_stm32Link.getFront().getValidPacketCount(),
@@ -955,9 +984,9 @@ static void handleAsciiCommand(const char *raw_line) {
                   s_stm32Link.getFront().isEnc2Ok(),
                   s_stm32Link.getFront().isM1Fault(),
                   s_stm32Link.getFront().isM2Fault(),
-                  s_stm32Link.getFront().getCalibProgress());
+                  f_cal_str);
     Serial.printf(" STM32 Rear  (RL/RR): %s | Actual RPM: %+.1f / %+.1f | "
-                  "Pkts: %u (Err: %u) | En: %d/%d | Enc: %d/%d | Flt: %d/%d | Prog: %u%%\n",
+                  "Pkts: %u (Err: %u) | En: %d/%d | Enc: %d/%d | Flt: %d/%d | Calib: %s\n",
                   s_stm32Link.isRearConnected() ? "ONLINE" : "OFFLINE",
                   s_stm32Link.getRL_RPM(), s_stm32Link.getRR_RPM(),
                   s_stm32Link.getRear().getValidPacketCount(),
@@ -968,7 +997,7 @@ static void handleAsciiCommand(const char *raw_line) {
                   s_stm32Link.getRear().isEnc2Ok(),
                   s_stm32Link.getRear().isM1Fault(),
                   s_stm32Link.getRear().isM2Fault(),
-                  s_stm32Link.getRear().getCalibProgress());
+                  r_cal_str);
     Serial.println(
         F("========================================================\n"));
   } else if (line.equalsIgnoreCase("ESTOP") || line.equalsIgnoreCase("STOP") ||
@@ -1016,16 +1045,51 @@ static void handleAsciiCommand(const char *raw_line) {
     s_pending_dfu_rear = true;
     s_stm32_pending_ops.fetch_or(STM32_OP_ENTER_DFU, std::memory_order_release);
     Serial.println(F(">>> 🔄 DFU BOOTLOADER REBOOT DISPATCHED TO ALL STM32s."));
+  } else if (line.equalsIgnoreCase("CALIB_ALL") ||
+             line.startsWith("CALIB_ALL ") || line.startsWith("calib_all ")) {
+    float v_fl = 4.0f, v_fr = 4.0f, v_rl = 4.0f, v_rr = 4.0f;
+    if (line.length() > 9) {
+      int n = sscanf(line.c_str() + 9, "%f %f %f %f", &v_fl, &v_fr, &v_rl, &v_rr);
+      if (n == 1) {
+        v_fr = v_rl = v_rr = v_fl;
+      } else if (n == 2) {
+        v_rl = v_fl;
+        v_rr = v_fr;
+      } else if (n < 1) {
+        v_fl = v_fr = v_rl = v_rr = 4.0f;
+      }
+    }
+    auto clampCalV = [](float v) { return fmaxf(1.5f, fminf(8.0f, v)); };
+    s_manual_v = 0.0f;
+    s_manual_override = false;
+    s_cli_override_active = false;
+    s_fake_data_active = false;
+    s_estop_latched = false;
+    s_drive_stopped = true;
+    s_pending_calib_all_v[0] = clampCalV(v_fl);
+    s_pending_calib_all_v[1] = clampCalV(v_fr);
+    s_pending_calib_all_v[2] = clampCalV(v_rl);
+    s_pending_calib_all_v[3] = clampCalV(v_rr);
+    s_stm32_pending_ops.fetch_or(STM32_OP_CALIB_ALL, std::memory_order_release);
+    Serial.printf(">>> Calibrate All Dispatched (M1->M2 per STM32, auto pair): FL=%.1fV FR=%.1fV RL=%.1fV RR=%.1fV\n",
+                  s_pending_calib_all_v[0], s_pending_calib_all_v[1],
+                  s_pending_calib_all_v[2], s_pending_calib_all_v[3]);
   } else if (line.startsWith("CALIB ") || line.startsWith("calib ")) {
     int axle = 0, motor = 1;
     float v = 4.0f;
     sscanf(line.c_str() + 6, "%d %d %f", &axle, &motor, &v);
+    s_manual_v = 0.0f;
+    s_manual_override = false;
+    s_cli_override_active = false;
+    s_fake_data_active = false;
+    s_estop_latched = false;
+    s_drive_stopped = true;
     s_pending_calib_axle = (uint8_t)axle;
     s_pending_calib_motor = motor;
-    s_pending_calib_v = v;
+    s_pending_calib_v = fmaxf(1.5f, fminf(8.0f, v));
     s_stm32_pending_ops.fetch_or(STM32_OP_CALIB, std::memory_order_release);
     Serial.printf(">>> Calibration Dispatched: Axle %d, Motor %d @ %.1fV\n",
-                  axle, motor, v);
+                  axle, motor, s_pending_calib_v);
   } else if (line.startsWith("V ") || line.startsWith("v ")) {
     s_manual_v = line.substring(2).toFloat();
     bool nonzero = (fabsf(s_manual_v) > 0.001f);
@@ -1478,6 +1542,32 @@ static void ioTask(void *pvParameters) {
       pkt.checksum = mcu_calc_checksum((const uint8_t *)&pkt, sizeof(pkt) - 1);
       if (s_piSerial.availableForWrite() >= (int)sizeof(pkt)) {
         s_piSerial.write((const uint8_t *)&pkt, sizeof(pkt));
+      }
+    }
+
+    // 6b. Compact STM32 Status & Calibration Telemetry JSON to Pi 4 (on change <= 5 Hz, or 1 Hz heartbeat)
+    static uint32_t s_last_stm32_json_ms = 0;
+    static uint64_t s_last_stm32_sig = 0xFFFFFFFFFFFFFFFFULL;
+    {
+      uint8_t f_on = s_stm32Link.isFrontConnected() ? 1U : 0U;
+      uint8_t f_st = s_stm32Link.getFront().getStatusFlags();
+      uint8_t f_pr = s_stm32Link.getFront().getCalibProgress();
+      uint8_t r_on = s_stm32Link.isRearConnected() ? 1U : 0U;
+      uint8_t r_st = s_stm32Link.getRear().getStatusFlags();
+      uint8_t r_pr = s_stm32Link.getRear().getCalibProgress();
+      uint64_t sig = ((uint64_t)f_on << 40) | ((uint64_t)f_st << 32) | ((uint64_t)f_pr << 24) |
+                     ((uint64_t)r_on << 16) | ((uint64_t)r_st << 8)  | ((uint64_t)r_pr);
+      bool changed = (sig != s_last_stm32_sig);
+      bool due_change = changed && ((now - s_last_stm32_json_ms) >= 200U);
+      bool due_hb = (now - s_last_stm32_json_ms) >= 1000U;
+      if ((due_change || due_hb) && (s_piSerial.availableForWrite() >= 96)) {
+        s_last_stm32_json_ms = now;
+        s_last_stm32_sig = sig;
+        s_piSerial.printf(
+            "{\"stm32_telem\":1,\"f_on\":%u,\"f_st\":%u,\"f_pr\":%u,"
+            "\"r_on\":%u,\"r_st\":%u,\"r_pr\":%u}\n",
+            (unsigned)f_on, (unsigned)f_st, (unsigned)f_pr,
+            (unsigned)r_on, (unsigned)r_st, (unsigned)r_pr);
       }
     }
 

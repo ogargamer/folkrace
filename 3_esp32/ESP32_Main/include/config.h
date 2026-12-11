@@ -78,6 +78,7 @@ enum STM32CommandMode : uint8_t {
     STM32_CMD_DISABLE_M2 = 0x05, // Disable ONLY Motor 2 (Hi-Z, leave M1 running)
     STM32_CMD_CALIB_M1   = 0x10, // Start Motor 1 Calibration (param1=align_voltage)
     STM32_CMD_CALIB_M2   = 0x11, // Start Motor 2 Calibration (param1=align_voltage)
+    STM32_CMD_CALIB_ALL  = 0x12, // Start Sequential M1->M2 Calibration + Auto-Save (param1=v1, param2=v2)
     STM32_CMD_SET_PID    = 0x20, // Set velocity PID (param1=Kp, param2=Ki)
     STM32_CMD_SAVE_FLASH = 0x30, // Save active calibration & gains to STM32 Flash
     STM32_CMD_ENTER_DFU  = 0xDF  // Reboot into ROM DFU bootloader

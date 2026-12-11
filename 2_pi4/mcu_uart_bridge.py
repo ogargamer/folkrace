@@ -378,6 +378,61 @@ def resolve_serial_ports(
     return resolved_main, resolved_tof
 
 
+def _decode_stm32_axle_telem(online: bool, st: int, raw_pr: int) -> Dict[str, Any]:
+    res_names = ("IDLE", "OK", "FAILED", "ABORTED")
+    m1_en = bool(online and (st & (1 << 0)))
+    m2_en = bool(online and (st & (1 << 1)))
+    calib_active = bool(online and (st & (1 << 2)))
+    stall_warn = bool(online and (st & (1 << 3)))
+    m1_fault = bool(online and (st & (1 << 4)))
+    enc1_ok = bool(online and (st & (1 << 5)))
+    enc2_ok = bool(online and (st & (1 << 6)))
+    m2_fault = bool(online and (st & (1 << 7)))
+
+    active_motor = 0
+    progress_pct = 0
+    m1_res = "IDLE"
+    m2_res = "IDLE"
+    encoders_swapped = False
+    flash_saved = False
+    pair_conflict = False
+    has_structured_idle = False
+
+    if online:
+        if calib_active:
+            active_motor = 2 if (raw_pr & 0x80) else 1
+            progress_pct = min(100, raw_pr & 0x7F)
+        elif raw_pr & 0x80:
+            has_structured_idle = True
+            m1_res = res_names[raw_pr & 0x03]
+            m2_res = res_names[(raw_pr >> 2) & 0x03]
+            encoders_swapped = bool(raw_pr & 0x10)
+            flash_saved = bool(raw_pr & 0x20)
+            pair_conflict = bool(raw_pr & 0x40)
+
+    return {
+        "online": bool(online),
+        "m1_enabled": m1_en,
+        "m2_enabled": m2_en,
+        "calib_active": calib_active,
+        "active_motor": active_motor,
+        "calib_progress": progress_pct,
+        "stall_warning": stall_warn,
+        "m1_fault": m1_fault,
+        "m2_fault": m2_fault,
+        "enc1_ok": enc1_ok,
+        "enc2_ok": enc2_ok,
+        "m1_calib_res": m1_res,
+        "m2_calib_res": m2_res,
+        "encoders_swapped": encoders_swapped,
+        "m1_spi": 2 if encoders_swapped else 1,
+        "m2_spi": 1 if encoders_swapped else 2,
+        "flash_saved": flash_saved,
+        "pair_conflict": pair_conflict,
+        "has_structured_idle": has_structured_idle,
+    }
+
+
 class MCU_UART_Bridge:
     def __init__(
         self,
@@ -424,6 +479,8 @@ class MCU_UART_Bridge:
         self.latest_esp_servo_center_us: Optional[float] = None
         self.latest_esp_servo_trim_us: Optional[float] = None
         self.latest_esp_servo_cal: Optional[Dict[str, Any]] = None
+        self.latest_stm32_telem: Optional[Dict[str, Any]] = None
+        self._prev_stm32_calib_active: Dict[str, bool] = {"front": False, "rear": False}
         self.latest_tof_ranges = [0.0] * 16
         self.latest_tof_ranges_raw = [0.0] * 16
         self.latest_tof_target0_mm = [0] * 16
@@ -479,6 +536,8 @@ class MCU_UART_Bridge:
                 self.latest_esp_servo_center_us = None
                 self.latest_esp_servo_trim_us = None
                 self.latest_esp_servo_cal = None
+                self.latest_stm32_telem = None
+                self._prev_stm32_calib_active = {"front": False, "rear": False}
 
     @property
     def main_port(self) -> Optional[str]:
@@ -830,6 +889,49 @@ class MCU_UART_Bridge:
         with self.lock:
             if msg_type == "TEXT":
                 text = str(pkt)
+                if text.startswith("{") and '"stm32_telem":1' in text:
+                    try:
+                        obj = json.loads(text)
+                        if isinstance(obj, dict) and obj.get("stm32_telem") == 1:
+                            front = _decode_stm32_axle_telem(
+                                bool(obj.get("f_on", 0)),
+                                int(obj.get("f_st", 0)),
+                                int(obj.get("f_pr", 0)),
+                            )
+                            rear = _decode_stm32_axle_telem(
+                                bool(obj.get("r_on", 0)),
+                                int(obj.get("r_st", 0)),
+                                int(obj.get("r_pr", 0)),
+                            )
+                            self.latest_stm32_telem = {"front": front, "rear": rear}
+                            for key, label, w1, w2, axle in (
+                                ("front", "STM32 Front", "FL", "FR", front),
+                                ("rear", "STM32 Rear", "RL", "RR", rear),
+                            ):
+                                was_act = self._prev_stm32_calib_active.get(key, False)
+                                is_act = axle["calib_active"]
+                                self._prev_stm32_calib_active[key] = is_act
+                                if was_act and not is_act and axle["online"]:
+                                    pair_str = (
+                                        "SWAPPED (M1->SPI2, M2->SPI1)"
+                                        if axle["encoders_swapped"]
+                                        else "NORMAL (M1->SPI1, M2->SPI2)"
+                                    )
+                                    flash_str = "SAVED" if axle["flash_saved"] else "NOT SAVED"
+                                    conflict_str = " | PAIR CONFLICT!" if axle["pair_conflict"] else ""
+                                    summary = (
+                                        f">>> [{label}] Calibration complete: "
+                                        f"{w1}={axle['m1_calib_res']}, {w2}={axle['m2_calib_res']} | "
+                                        f"Pairing: {pair_str} | Flash: {flash_str}{conflict_str}"
+                                    )
+                                    self.latest_mcu_msg = summary
+                                    self.mcu_log.append(summary)
+                                    if len(self.mcu_log) > 50:
+                                        self.mcu_log = self.mcu_log[-50:]
+                                    print(f"[MCU Main Text] {summary}")
+                            return True
+                    except Exception:
+                        pass
                 self.latest_mcu_msg = text
                 self.mcu_log.append(text)
                 if len(self.mcu_log) > 50:
@@ -959,6 +1061,11 @@ class MCU_UART_Bridge:
             if main_fresh and self.latest_esp_servo_cal is not None:
                 telemetry["esp_servo_cal"] = dict(self.latest_esp_servo_cal)
                 telemetry["esp_servo_cal_supported"] = True
+            if main_fresh and self.latest_stm32_telem is not None:
+                telemetry["stm32_telem"] = {
+                    "front": dict(self.latest_stm32_telem["front"]),
+                    "rear": dict(self.latest_stm32_telem["rear"]),
+                }
 
             debug_telemetry = None
             if send_debug:

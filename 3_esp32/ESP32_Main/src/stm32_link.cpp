@@ -237,6 +237,11 @@ void STM32DualLink::startCalibration(uint8_t axle, int motor_id, float align_vol
     }
 }
 
+void STM32DualLink::startCalibrationAll(float v_fl, float v_fr, float v_rl, float v_rr) {
+    front_.startCalibrationAll(v_fl, v_fr);
+    rear_.startCalibrationAll(v_rl, v_rr);
+}
+
 bool STM32DualLink::update() {
     bool f_ok = front_.update();
     bool r_ok = rear_.update();

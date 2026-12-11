@@ -567,7 +567,7 @@ def build_live_binary_packet(pkt: Dict[str, Any]) -> bytes:
         "last_action": pkt.get("last_action") or "",
         "last_cmd_sent": pkt.get("last_cmd_sent") or "",
     }
-    for tk in ("tof_target0_mm", "tof_target1_mm", "tof_target0_status", "tof_target1_status"):
+    for tk in ("tof_target0_mm", "tof_target1_mm", "tof_target0_status", "tof_target1_status", "stm32_telem"):
         if tk in pkt:
             meta[tk] = pkt[tk]
     meta_bytes = json.dumps(meta).encode("utf-8")
@@ -774,6 +774,13 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 motor = int(data.get("motor", 1))
                 voltage = float(data.get("voltage", 4.0))
                 cmd_str = f"CALIB {axle} {motor} {voltage:.1f}\n"
+            elif action == "calib_all":
+                base_v = float(data.get("voltage", 4.0))
+                v_fl = float(data.get("v_fl", base_v))
+                v_fr = float(data.get("v_fr", base_v))
+                v_rl = float(data.get("v_rl", base_v))
+                v_rr = float(data.get("v_rr", base_v))
+                cmd_str = f"CALIB_ALL {v_fl:.1f} {v_fr:.1f} {v_rl:.1f} {v_rr:.1f}\n"
             elif action == "save":
                 cmd_str = "SAVE\n"
             elif action == "dfu":
@@ -1414,6 +1421,7 @@ def udp_listener_worker():
                 "esp_servo_trim_us",
                 "esp_servo_cal",
                 "esp_servo_cal_supported",
+                "stm32_telem",
             )
 
             with STATE.lock:
@@ -1448,6 +1456,10 @@ def udp_listener_worker():
                 for tk in tof_diag_keys:
                     if tk in pkt:
                         tof_diag_cache[tk] = pkt[tk]
+                if isinstance(pkt.get("stm32_telem"), dict):
+                    STATE._latest_stm32_telem = dict(pkt["stm32_telem"])
+                elif not pkt.get("mcu_main_connected", True) and not is_planner:
+                    STATE._latest_stm32_telem = None
 
                 planner_active = (now - STATE.last_planner_pkt_time <= 1.0)
                 if is_planner:
@@ -1455,6 +1467,9 @@ def udp_listener_worker():
                         for tk, tv in tof_diag_cache.items():
                             if tk not in pkt:
                                 pkt[tk] = tv
+                    latest_stm32 = getattr(STATE, "_latest_stm32_telem", None)
+                    if latest_stm32 is not None and "stm32_telem" not in pkt:
+                        pkt["stm32_telem"] = latest_stm32
                     STATE.latest_pkt = dict(pkt)
                     STATE.last_planner_pkt_time = now
                     planner_active = True

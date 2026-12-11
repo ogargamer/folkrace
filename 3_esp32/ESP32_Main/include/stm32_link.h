@@ -41,6 +41,9 @@ public:
     void startCalibration(int motor_id, float align_voltage = 4.0f) {
         sendPacket(motor_id == 1 ? STM32_CMD_CALIB_M1 : STM32_CMD_CALIB_M2, align_voltage, 0.0f);
     }
+    void startCalibrationAll(float v1 = 4.0f, float v2 = 4.0f) {
+        sendPacket(STM32_CMD_CALIB_ALL, v1, v2);
+    }
     void saveFlash() { sendPacket(STM32_CMD_SAVE_FLASH); }
     void enterDFU() { sendPacket(STM32_CMD_ENTER_DFU); }
 
@@ -112,6 +115,8 @@ public:
     void saveFlash();
     void enterDFU(bool front = true, bool rear = true);
     void startCalibration(uint8_t axle, int motor_id, float align_voltage = 4.0f);
+    void startCalibrationAll(float v_fl = 4.0f, float v_fr = 4.0f,
+                             float v_rl = 4.0f, float v_rr = 4.0f);
 
     bool update();
 
