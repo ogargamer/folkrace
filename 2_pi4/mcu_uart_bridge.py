@@ -77,6 +77,7 @@ FRONT_TOF_STALE_S = 0.08       # 80ms without a front-ToF frame: planner brakes 
 FRONT_TOF_REBOOT_S = 0.40      # 400ms front-ToF stall before auto-rebooting ESP32_ToF
 TOF_BOOT_GRACE_S = 3.0         # 3.0s grace period after connect for VL53L8CX firmware upload
 TOF_REBOOT_COOLDOWN_S = 5.0    # Minimum seconds between automatic ESP32_ToF reboots
+TOF_BOOT_REBOOT_TRIES = 2      # Reboots spent on a single front sensor that never came up (then drive degraded)
 
 
 class BinaryStreamParser:
@@ -479,6 +480,7 @@ class MCU_UART_Bridge:
         self.reconnect_gen = 0  # bumped per reset request so BOTH links always see it
         self.tof_reconnect_gen = 0  # bumped to reboot ONLY ESP32_ToF without resetting ESP32_Main
         self._last_tof_reboot_ts = 0.0
+        self._boot_reboot_tries = 0
         self.discovery_lock = threading.Lock()
 
         self.udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -524,13 +526,27 @@ class MCU_UART_Bridge:
         return (t_now - t_rx) <= LINK_TIMEOUT_S
 
     def _are_front_tofs_fresh(self, now: Optional[float] = None, max_age_s: float = LINK_TIMEOUT_S) -> bool:
-        """True only when ALL critical front ToF sensors (2 & 4) have reported within max_age_s."""
+        """True while AT LEAST ONE critical front ToF sensor (2 or 4) has reported within max_age_s.
+
+        One front sensor is enough to keep driving, slowly (the brain caps the speed). Only when both
+        are gone does the car stop.
+        """
+        return self._front_tofs_online(now, max_age_s) > 0
+
+    def _front_tofs_online(self, now: Optional[float] = None, max_age_s: float = LINK_TIMEOUT_S) -> int:
+        """Number of critical front ToF sensors (2 & 4) that have reported within max_age_s."""
         t_now = time.monotonic() if now is None else now
+        online = 0
         for sid in CRITICAL_TOF_SENSORS:
             t_rx = self.last_tof_sensor_rx.get(sid, 0.0)
-            if t_rx <= 0.0 or (t_now - t_rx) > max_age_s:
-                return False
-        return True
+            if t_rx > 0.0 and (t_now - t_rx) <= max_age_s:
+                online += 1
+        return online
+
+    @staticmethod
+    def _tof_sensor_timeout_s(sid: int) -> float:
+        """A front sensor's slots are zeroed as soon as its frames are late, side sensors get the link timeout."""
+        return FRONT_TOF_STALE_S if sid in CRITICAL_TOF_SENSORS else LINK_TIMEOUT_S
 
     def trigger_tof_reboot(self, reason: str = "Front ToF failure") -> bool:
         """Pulses EN on ESP32_ToF only (with cooldown) without disrupting ESP32_Main."""
@@ -700,7 +716,7 @@ class MCU_UART_Bridge:
                     self.send_to_main_mcu(data)
 
                 if latest_motion_cmd is not None:
-                    # Safety interlock: never drive without a fresh ToF link AND both critical front ToFs
+                    # Safety interlock: never drive without a fresh ToF link AND at least one critical front ToF
                     if not self._is_link_fresh("ESP32_ToF") or not self._are_front_tofs_fresh():
                         latest_motion_cmd = encode_motion_command(0.0, 0.0, 0, 0)
                     self.send_to_main_mcu(latest_motion_cmd)
@@ -855,16 +871,22 @@ class MCU_UART_Bridge:
                         self._clear_link_state(label)
                         self._dispatch_telemetry(now, force_planner=True)
 
-                    # Per-ToF front sensor watchdog: if either front ToF (2 or 4) stalls/never boots,
-                    # zero its slots immediately and auto-reboot ESP32_ToF (respecting boot grace & cooldown).
+                    # Per-ToF front sensor watchdog. One dead front sensor is not worth a hub restart: the
+                    # car keeps driving slowly on the other one while ESP32_ToF reloads it in the background.
+                    # The hub is restarted only when BOTH front sensors are gone, or (a few tries) when one
+                    # never came up after boot.
                     if is_tof and self.link_active.get(label, False):
                         front_missing = [
                             sid for sid in CRITICAL_TOF_SENSORS
                             if (self.last_tof_sensor_rx.get(sid, 0.0) <= 0.0 and (now - connect_time) > TOF_BOOT_GRACE_S)
                             or (self.last_tof_sensor_rx.get(sid, 0.0) > 0.0 and (now - self.last_tof_sensor_rx.get(sid, 0.0)) > FRONT_TOF_REBOOT_S)
                         ]
-                        if front_missing:
+                        never_booted = [sid for sid in front_missing if self.last_tof_sensor_rx.get(sid, 0.0) <= 0.0]
+                        if len(front_missing) >= len(CRITICAL_TOF_SENSORS):
                             self.trigger_tof_reboot(reason=f"Front ToF {front_missing} offline/stalled")
+                        elif never_booted and self._boot_reboot_tries < TOF_BOOT_REBOOT_TRIES:
+                            if self.trigger_tof_reboot(reason=f"Front ToF {never_booted} did not start"):
+                                self._boot_reboot_tries += 1
 
                     # Watchdog: Silence detection (1.2 seconds with no valid telemetry packets)
                     if now - last_pkt_time > RECONNECT_SILENCE_S:
@@ -1004,10 +1026,10 @@ class MCU_UART_Bridge:
                     if t1_st is not None and i < len(t1_st):
                         self.latest_tof_target1_status[slot] = t1_st[i]
 
-                # Zero out any individual ToF sensor whose packets have gone stale (> LINK_TIMEOUT_S)
+                # Zero out any individual ToF sensor whose packets have gone stale
                 for sid, s_slots in SENSOR_CHANNEL_SLOTS.items():
                     t_sid = self.last_tof_sensor_rx.get(sid, 0.0)
-                    if t_sid <= 0.0 or (now_rx - t_sid) > LINK_TIMEOUT_S:
+                    if t_sid <= 0.0 or (now_rx - t_sid) > self._tof_sensor_timeout_s(sid):
                         for s_idx in s_slots:
                             self.latest_tof_ranges_raw[s_idx] = 0.0
                             self.latest_tof_target0_mm[s_idx] = 0
@@ -1042,10 +1064,10 @@ class MCU_UART_Bridge:
             telemetry = dict(self.latest_chassis) if main_fresh else {}
             telemetry["timestamp"] = time.time()
             if tof_fresh:
-                # Zero any individual sensor slots that have gone stale (> LINK_TIMEOUT_S)
+                # Zero any individual sensor slots that have gone stale
                 for sid, s_slots in SENSOR_CHANNEL_SLOTS.items():
                     t_sid = self.last_tof_sensor_rx.get(sid, 0.0)
-                    if t_sid <= 0.0 or (now - t_sid) > LINK_TIMEOUT_S:
+                    if t_sid <= 0.0 or (now - t_sid) > self._tof_sensor_timeout_s(sid):
                         for s_idx in s_slots:
                             self.latest_tof_ranges_raw[s_idx] = 0.0
                             self.latest_tof_ranges[s_idx] = 0.0
@@ -1064,7 +1086,8 @@ class MCU_UART_Bridge:
                 t1_mm_list = [0] * 16
                 t0_st_list = [255] * 16
                 t1_st_list = [255] * 16
-            f_tof_raw_val = round(float(min(tof_raw)), 3) if tof_fresh and tof_raw else 0.0
+            tof_live = [v for v in tof_raw if v > 0.0]  # offline sensors read 0.0 and must not count as "touching"
+            f_tof_raw_val = round(float(min(tof_live)), 3) if tof_fresh and tof_live else 0.0
             telemetry["tof_ranges"] = tof_raw
             telemetry["tof_ranges_raw"] = tof_raw
             telemetry["tof_target0_mm"] = t0_mm_list
@@ -1084,7 +1107,7 @@ class MCU_UART_Bridge:
                 str(sid): (
                     tof_fresh
                     and self.last_tof_sensor_rx.get(sid, 0.0) > 0.0
-                    and (now - self.last_tof_sensor_rx.get(sid, 0.0)) <= LINK_TIMEOUT_S
+                    and (now - self.last_tof_sensor_rx.get(sid, 0.0)) <= self._tof_sensor_timeout_s(sid)
                 )
                 for sid in SENSOR_CHANNEL_SLOTS
             }

@@ -2,12 +2,12 @@
 """
 ToF failsafe test: runs the real Pi planner loop against simulated sensor telemetry and
 checks the motion commands it sends to the ESP32.
-  1. A lost side sensor never stops the car
+  1. A lost side sensor never stops the car; one lost front sensor limits the speed, both stop it
   2. Late front-ToF frames brake at once, holding the steering, and clear on a fresh frame
   3. A full ToF hub restart brakes, switches the motors off and resumes by itself
   4. Pressing Stop during the restart cancels the automatic resume
   5. A hub that stays offline disarms the planner
-  6. The bridge reports stale front sensors, and ignores side sensors
+  6. The bridge needs only one fresh front sensor, brakes when both are late, and ignores side sensors
 Uses UDP port 9877 (fixed in the runner), so it cannot run next to a live MCU bridge.
 """
 
@@ -127,6 +127,26 @@ def test_runner(rig: Rig) -> None:
         assert motion[-1][0] > 0.3, f"side sensor loss stopped the car: {motion[-1]}"
     print("  [1] side sensor loss keeps driving: PASS")
 
+    # 1b. Front sensor policy on an open straight (v_est fixed at 1.5 m/s)
+    from brain.planner_config import MPC_V_CRUISE_MIN as vmin
+    OPEN = [2.40] * 16
+    def zones(sensor_slots):
+        return [0.0 if i in sensor_slots else r for i, r in enumerate(OPEN)]
+    rig.run(0.8, OPEN)
+    healthy = max(m[0] for m in rig.run(0.8, OPEN)[0])
+    assert healthy > 1.5 * vmin + 0.05, f"healthy open straight should exceed the side limit: {healthy}"
+    for dead in (range(0, 4), range(8, 12)):          # one front sensor offline
+        rig.run(0.8, zones(dead))
+        sp = [m[0] for m in rig.run(0.6, zones(dead))[0]]
+        assert max(sp) <= vmin + 1e-3 and sp[-1] > 0.3, f"one front sensor offline must cruise at the minimum: {max(sp)}"
+    rig.run(0.8, zones(range(4, 8)))
+    sp = [m[0] for m in rig.run(0.6, zones(range(4, 8)))[0]]
+    assert max(sp) <= 1.5 * vmin + 1e-3 and sp[-1] > 0.3, f"side sensor offline limit: {max(sp)}"
+    motion, _ = rig.run(0.8, zones(list(range(0, 4)) + list(range(8, 12))))  # both front sensors offline
+    assert motion[-1][0] == 0.0, f"both front sensors offline must stop: {motion[-1]}"
+    rig.run(0.8, OPEN)
+    print("  [1b] front sensor policy (one front: cruise min, side: 1.5x, both front: stop): PASS")
+
     # 2. Late front frames
     steer = drive(rig)[1]
     motion, text = rig.run(0.2, stale=True)
@@ -178,12 +198,22 @@ def test_bridge() -> None:
     br = b.MCU_UART_Bridge.__new__(b.MCU_UART_Bridge)
     now = 100.0
     br.last_tof_sensor_rx = {1: 0.0, 2: now - 0.03, 3: 0.0, 4: now - 0.03}
-    assert br._are_front_tofs_fresh(now, b.FRONT_TOF_STALE_S), "dead side sensors must not count"
+    assert br._front_tofs_online(now, b.FRONT_TOF_STALE_S) == 2, "dead side sensors must not count"
+    # One front sensor late or gone: the other keeps the car driving (the brain limits the speed)
     br.last_tof_sensor_rx[4] = now - 0.10
-    assert not br._are_front_tofs_fresh(now, b.FRONT_TOF_STALE_S), "100 ms old front frame is stale"
-    assert br._are_front_tofs_fresh(now), "but not yet offline"
+    assert br._front_tofs_online(now, b.FRONT_TOF_STALE_S) == 1
+    assert br._are_front_tofs_fresh(now, b.FRONT_TOF_STALE_S), "one fresh front sensor is enough to drive"
     br.last_tof_sensor_rx[4] = now - 0.30
+    assert br._front_tofs_online(now) == 1 and br._are_front_tofs_fresh(now)
+    # Both front sensors late: brake; both gone: failsafe
+    br.last_tof_sensor_rx[2] = now - 0.10
+    assert not br._are_front_tofs_fresh(now, b.FRONT_TOF_STALE_S), "both front frames late -> brake"
+    assert br._are_front_tofs_fresh(now), "but not yet offline"
+    br.last_tof_sensor_rx[2] = now - 0.30
     assert not br._are_front_tofs_fresh(now)
+    # Front sensors drop out of the ranges quickly, side sensors keep the longer link timeout
+    assert br._tof_sensor_timeout_s(2) == b.FRONT_TOF_STALE_S and br._tof_sensor_timeout_s(4) == b.FRONT_TOF_STALE_S
+    assert br._tof_sensor_timeout_s(1) == b.LINK_TIMEOUT_S and br._tof_sensor_timeout_s(3) == b.LINK_TIMEOUT_S
     print("  [6] bridge front-sensor freshness: PASS")
 
 

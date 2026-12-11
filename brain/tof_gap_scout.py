@@ -424,9 +424,13 @@ class ToFGapScout:
                 signed_def = 0.0
                 sum_r = 0.0
                 n_valid = 0
-                for s_name, sx, cos_h, max_r_s in _RIG_X0_COS:
+                for k, (s_name, sx, cos_h, max_r_s) in enumerate(_RIG_X0_COS):
                     raw_val = tof_readings.get(s_name, max_r_s)
                     if raw_val is None or raw_val <= 0.0 or math.isnan(raw_val) or math.isinf(raw_val):
+                        continue
+                    # Mirror partner offline: skip this beam too so the surviving side cannot dominate the balance
+                    mirror_val = tof_readings.get(_RIG_X0_COS[(k + 8) % 16][0], max_r_s)
+                    if mirror_val is None or mirror_val <= 0.0 or math.isnan(mirror_val) or math.isinf(mirror_val):
                         continue
                     r_clamped = min(max_r_s, max(0.001, float(raw_val)))
                     x_end = sx + r_clamped * cos_h

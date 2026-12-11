@@ -108,6 +108,10 @@ public:
   std::vector<uint8_t> raw_hazard;
   std::vector<uint8_t> hazard_mask;
   std::vector<uint8_t> unknown_mask;
+  // Cells inside an offline sensor's cone that no live sensor observed. Unknown
+  // is not free: the gap scout stops rays here instead of calling it open space.
+  std::vector<uint8_t> blind_mask;
+  bool blind_active = false;
   std::vector<uint8_t> persistence_count;
   std::vector<int> kernel_dx;
   std::vector<int> kernel_dy;
@@ -155,6 +159,7 @@ public:
     raw_hazard.resize(total_cells, 0);
     hazard_mask.resize(total_cells, 0);
     unknown_mask.resize(total_cells, 1);
+    blind_mask.resize(total_cells, 0);
     persistence_count.resize(total_cells, 0);
 
     // Precompute fast Sigmoid LUT (2048 entries across [-10.0f, +10.0f])
@@ -389,6 +394,29 @@ public:
         }
       }
     }
+    // Blind space: cells of an offline sensor's cone that no live sensor saw
+    // (log-odds still untouched). Neighbouring cones that overlap are known.
+    bool any_dead = false;
+    for (int s_idx = 0; s_idx < 16; ++s_idx) {
+      if (ranges_16[s_idx] <= 0.0f || std::isnan(ranges_16[s_idx])) {
+        any_dead = true;
+        break;
+      }
+    }
+    if (any_dead || blind_active) {
+      std::fill(blind_mask.begin(), blind_mask.end(), 0);
+      if (any_dead) {
+        for (int s_idx = 0; s_idx < 16; ++s_idx) {
+          if (!(ranges_16[s_idx] <= 0.0f || std::isnan(ranges_16[s_idx])))
+            continue;
+          for (const auto &cell : sensor_cones[s_idx]) {
+            if (std::abs(log_odds[cell.cell_idx]) < 0.5f)
+              blind_mask[cell.cell_idx] = 1;
+          }
+        }
+      }
+      blind_active = any_dead;
+    }
     auto t_step2b = std::chrono::high_resolution_clock::now();
 
     // Step 3: Fast Sigmoid Probability Map, Confirmed Obstacle Threshold &
@@ -564,6 +592,7 @@ public:
     constexpr float GAP_MIN_LOOKAHEAD_M = 0.20f;
     constexpr float GAP_MAX_LOOKAHEAD_M = 2.30f;
     constexpr float GAP_MIN_WIDTH_M = 0.0f;
+    constexpr float BLIND_PROBE_M = 0.25f;
 
     float max_r = std::min(max_lookahead_m, GAP_MAX_LOOKAHEAD_M);
     float step_ds = std::max(res * 0.8f, 0.012f);
@@ -648,6 +677,10 @@ public:
       const auto &ray = pod_rays[r_idx];
       float clear_dist = max_r;
       bool hit_obs = false;
+      bool hit_blind = false;
+      // Unknown space is not free: a ray may probe BLIND_PROBE_M into the blind
+      // cone of an offline sensor and no further.
+      int blind_stop_step = n_steps + 1;
 
       float cf = ray.col0 + ray.dcol;
       float rf = ray.row0 + ray.drow;
@@ -667,6 +700,17 @@ public:
           hit_obs = true;
           break;
         }
+        if (blind_active && blind_mask[row * width + col] > 0) {
+          if (!hit_blind) {
+            hit_blind = true;
+            blind_stop_step =
+                s + static_cast<int>(BLIND_PROBE_M / step_ds);
+          }
+          if (s >= blind_stop_step) {
+            clear_dist = s * step_ds;
+            break;
+          }
+        }
       }
 
       float eff_dist =
@@ -683,7 +727,7 @@ public:
       float steer_equiv = -rel_angle;
       float aperture_m =
           std::max(GAP_MIN_WIDTH_M, std::min(1.20f, total_dist * 0.30f));
-      bool is_clear = (!hit_obs);
+      bool is_clear = (!hit_obs) && (!hit_blind);
 
       candidates[n_cand++] = {tx,          ty,        total_dist, aperture_m,
                               steer_equiv, rel_angle, is_clear};
@@ -793,6 +837,11 @@ public:
       for (int k = 0; k < 16; ++k) {
         float rk = ranges_16[k];
         if (rk <= 0.0f || std::isnan(rk))
+          continue;
+        // Mirror partner offline: skip this beam too, otherwise the surviving
+        // side dominates the balance and pushes the car toward the blind side.
+        float rk_mirror = ranges_16[(k + 8) & 15];
+        if (rk_mirror <= 0.0f || std::isnan(rk_mirror))
           continue;
         float max_rk = SENSOR_RIG[k].max_range;
         float rc = std::min(max_rk, std::max(SENSOR_RIG[k].min_range, rk));
@@ -1036,6 +1085,8 @@ COSTMAP_API void costmap_clear(void *handle) {
   std::fill(cm->raw_hazard.begin(), cm->raw_hazard.end(), 0);
   std::fill(cm->hazard_mask.begin(), cm->hazard_mask.end(), 0);
   std::fill(cm->unknown_mask.begin(), cm->unknown_mask.end(), 1);
+  std::fill(cm->blind_mask.begin(), cm->blind_mask.end(), 0);
+  cm->blind_active = false;
   std::fill(cm->persistence_count.begin(), cm->persistence_count.end(), 0);
 }
 
@@ -1063,6 +1114,15 @@ COSTMAP_API void costmap_get_unknown_mask(void *handle,
     return;
   auto *cm = static_cast<SmartHybridCostmapFront *>(handle);
   std::memcpy(out_unknown_mask, cm->unknown_mask.data(),
+              cm->total_cells * sizeof(uint8_t));
+}
+
+COSTMAP_API void costmap_get_blind_mask(void *handle,
+                                        uint8_t *out_blind_mask) {
+  if (!handle || !out_blind_mask)
+    return;
+  auto *cm = static_cast<SmartHybridCostmapFront *>(handle);
+  std::memcpy(out_blind_mask, cm->blind_mask.data(),
               cm->total_cells * sizeof(uint8_t));
 }
 

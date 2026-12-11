@@ -12,8 +12,8 @@ description: SSH connection, command execution, and code deployment for Raspberr
 - **Remote Target**: `/home/admin/folkrace/`
 
 ## Connection Guidelines
-- Use a short timeout (`-o ConnectTimeout=2`) when checking Pi availability.
-- If the Pi does not respond or times out, **stop immediately**: do NOT retry in a loop and do NOT scan the subnet. Inform the user right away that the Pi is unreachable (e.g. insufficient USB power/brownout, power off, or network loss).
+- Follow `.agents/rules/pi_connectivity.md`: resolve the host with Pi4 Debug Studio's `resolve_ssh_host()` (`1_launchers/4_pi4_debug_studio.py`) and use the returned `admin@<ip>` / `robot` target for every command below instead of the hardcoded `robot` alias. Deploy with its `sync_pi_stack()` and `restart_remote_service()`.
+- If it returns `None`, **stop immediately**: do NOT retry in a loop and do NOT run your own scans. Tell the user the Pi is unreachable (e.g. still booting, brownout, power off, or network loss) and ask how to proceed.
 
 ## Quick Commands
 - **Run command**: `ssh robot "<command>"`

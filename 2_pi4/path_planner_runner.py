@@ -254,6 +254,7 @@ def run_path_planner():
     live_tof_list: List[float] = [0.0] * 16
     has_live_sensor_feed = False
     front_tof_stale = False
+    last_tof_health_reason = "OK"
     tof_lost_at: Optional[float] = None  # monotonic time of a ToF-only outage while driving
     motors_disabled = False              # drivers were switched off during that outage
     last_sensor_time = 0.0
@@ -521,6 +522,13 @@ def run_path_planner():
                 maybe_sync_esp_mu(force=False)
                 steer_cmd_deg = math.degrees(steer_cmd_rad)
                 run_mode_val = 1
+                th = brain_telem.get("tof_health") or {}
+                th_reason = str(th.get("reason", "OK"))
+                if th_reason != last_tof_health_reason:
+                    cap = th.get("speed_cap_mps")
+                    print(f"[Planner Core 1] ToF sensors: {th_reason}"
+                          + (f" — speed limited to {cap:.2f} m/s" if cap is not None else " — back to normal"))
+                    last_tof_health_reason = th_reason
             else:
                 tof_only_loss = mcu_main_now and axles_ok and not has_live_sensor_feed
                 if planner_running and was_driving_links_ok:

@@ -38,6 +38,7 @@ try:
     from .stuck_recovery_manager import StuckRecoveryManager, StuckRecoveryState
     from .anti_wrong_way_watchdog import AntiWrongWayWatchdog
     from .ramp_detector import RampDetector
+    from .tof_health import ToFHealthMonitor
     from .track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from .traction_estimator import OnlineTractionEstimator
 except ImportError:
@@ -48,6 +49,7 @@ except ImportError:
     from stuck_recovery_manager import StuckRecoveryManager, StuckRecoveryState
     from anti_wrong_way_watchdog import AntiWrongWayWatchdog
     from ramp_detector import RampDetector
+    from tof_health import ToFHealthMonitor
     from track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from traction_estimator import OnlineTractionEstimator
 
@@ -230,6 +232,8 @@ class AutonomousBrain:
         self.watchdog = AntiWrongWayWatchdog()
         self.watchdog.seed_initial_breadcrumbs(0.0, 0.0, 0.0)
         self.ramp_detector = RampDetector()
+        self.tof_health_monitor = ToFHealthMonitor()
+        self.last_tof_health = None
         self.flow_outer_setup_bias = float(FLOW_OUTER_SETUP_BIAS)
         self.flow_apex_bias = float(FLOW_APEX_BIAS)
         self.flow_gap_bias = float(FLOW_GAP_BIAS)
@@ -503,6 +507,8 @@ class AutonomousBrain:
         self.recovery_manager.reset()
         self.watchdog.reset(seed_pose=start_pose)
         self.ramp_detector.reset()
+        self.tof_health_monitor.reset()
+        self.last_tof_health = None
         self.track_flow.reset()
         self.last_flow_query = TrackFlowQuery()
         if hasattr(self.costmap, "set_track_flow"):
@@ -566,23 +572,22 @@ class AutonomousBrain:
         prev_steer_cmd = self.cached_target_steer
 
         # 1. Perception Pre-Processing & 30mm Blind-Zone Clamping (In-Place Mutation)
-        # Note: values <= 0.0 represent offline/missing sensors and are preserved as 0.0
-        # so the costmap leaves their rays as unknown space rather than a 30mm obstacle.
-        clean_tofs = self._clean_tofs
+        # Values <= 0.0 mean an offline sensor. The health monitor holds side sensors briefly across
+        # blips and zeroes sensors that look blind; the costmap leaves zeroed rays as blind space that
+        # the gap scout will not treat as open.
         if isinstance(tof_readings, (list, tuple)):
-            for i, name in enumerate(SENSOR_NAMES):
-                val = float(tof_readings[i]) if i < len(tof_readings) else TOF_MAX_RANGE_M
-                if val <= 0.0 or math.isnan(val):
-                    clean_tofs[name] = 0.0
-                else:
-                    clean_tofs[name] = max(MIN_TOF_PHYSICAL_M, min(TOF_MAX_RANGE_M, val))
+            raw16 = [float(tof_readings[i]) if i < len(tof_readings) else TOF_MAX_RANGE_M for i in range(16)]
         else:
-            for name in SENSOR_NAMES:
-                val = float(tof_readings.get(name, TOF_MAX_RANGE_M))
-                if val <= 0.0 or math.isnan(val):
-                    clean_tofs[name] = 0.0
-                else:
-                    clean_tofs[name] = max(MIN_TOF_PHYSICAL_M, min(TOF_MAX_RANGE_M, val))
+            raw16 = [float(tof_readings.get(name, TOF_MAX_RANGE_M)) for name in SENSOR_NAMES]
+        tof_health = self.tof_health_monitor.update(raw16, v_est, dt, self.v_cruise_min)
+        self.last_tof_health = tof_health
+        clean_tofs = self._clean_tofs
+        for i, name in enumerate(SENSOR_NAMES):
+            val = tof_health.ranges[i]
+            if val <= 0.0 or math.isnan(val):
+                clean_tofs[name] = 0.0
+            else:
+                clean_tofs[name] = max(MIN_TOF_PHYSICAL_M, min(TOF_MAX_RANGE_M, val))
 
         # At 12.0 deg outwards, ch 1 (left_15.4deg: -0.75..+10.5 deg) and ch 9 (right_15.4deg: -10.5..+0.75 deg)
         # are the center-crossing straight-ahead zones (ch 0/8 point outwards at +/-6.4 deg).
@@ -953,6 +958,15 @@ class AutonomousBrain:
             if "RAMP" not in self.mode_desc:
                 self.mode_desc = f"RAMP_{self.mode_desc}"
 
+        # 10b1. ToF degradation governor: missing sensors cap the speed (0 = both front sensors offline).
+        # Only forward speed is capped, except a full front outage which also stops recovery reversing.
+        cap = tof_health.speed_cap_mps
+        if cap is not None:
+            if cap <= 0.0:
+                target_speed = 0.0
+            elif target_speed > cap:
+                target_speed = cap
+
         # 10b2. Online Tire-Friction (mu) Estimation (60 Hz)
         # Uses pre-gyro commanded steer from the executed interval (prev_steer_cmd),
         # gravity-removed planar acceleration, and strict freeze gates.
@@ -1095,6 +1109,7 @@ class AutonomousBrain:
                 "planner": "SL_MPC",
                 "status": plan_res.get("status", "OK"),
                 "v_cmd": round(float(target_speed), 2),
+                "tof_health": tof_health.to_dict(),
                 "v_tgt": round(float(raw_target_speed), 2),
                 "v_est": round(float(v_est), 2),
                 "steer_cmd_deg": round(math.degrees(self.active_steer), 1),
@@ -1155,6 +1170,7 @@ class AutonomousBrain:
                 "planner": "SL_MPC",
                 "status": plan_res.get("status", "OK"),
                 "v_cmd": round(float(target_speed), 2),
+                "tof_health": tof_health.to_dict(),
                 "v_tgt": round(float(raw_target_speed), 2),
                 "v_est": round(float(v_est), 2),
                 "steer_cmd_deg": round(math.degrees(self.active_steer), 1),

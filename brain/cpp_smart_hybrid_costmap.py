@@ -86,6 +86,10 @@ if hasattr(_lib, "costmap_get_unknown_mask"):
     _lib.costmap_get_unknown_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
     _lib.costmap_get_unknown_mask.restype = None
 
+if hasattr(_lib, "costmap_get_blind_mask"):
+    _lib.costmap_get_blind_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+    _lib.costmap_get_blind_mask.restype = None
+
 if hasattr(_lib, "costmap_get_perf"):
     _lib.costmap_get_perf.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
     _lib.costmap_get_perf.restype = None
@@ -268,6 +272,13 @@ class CppSmartHybridCostmap:
                 ctypes.c_float(float(flow_gap_bias)),
                 ctypes.c_float(float(flow_signal_dir)),
             )
+
+    def get_blind_mask(self) -> np.ndarray:
+        """Cells inside an offline sensor's cone that no live sensor observed (1 = blind)."""
+        out = np.zeros((self.height, self.width), dtype=np.uint8)
+        if hasattr(_lib, "costmap_get_blind_mask"):
+            _lib.costmap_get_blind_mask(self._handle, out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+        return out
 
     def update(self, readings: any, current_steer_rad: float = 0.0) -> Tuple[np.ndarray, np.ndarray, float]:
         """Convenience method accepting either list/array of 16 ranges or dict."""
