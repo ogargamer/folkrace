@@ -20,6 +20,9 @@ from auto_servo_center import BASE_SERVO_NEUTRAL_US, AutoServoCenterCalibrator  
 from auto_steering_cal import (  # noqa: E402
     AutoSteeringCalibrator,
     ACKERMANN_PERCENT,
+    BASE_SERVO_MAX_US,
+    BASE_SERVO_MIN_US,
+    BASE_SERVO_NEUTRAL_US,
     RPM_TO_MPS,
     LINKAGE_SHAPE,
     STEERING_LINKAGE_LEFT,
@@ -104,8 +107,8 @@ class SimulatedSteeringVehicle:
         self.bwd_travel_m = 0.0
         self.last_leg_dir = 0
         self.override_pkt: Dict[str, Any] = {}
-        self.esp_left_span_us = 271.0
-        self.esp_right_span_us = 271.0
+        self.esp_left_span_us = BASE_SERVO_NEUTRAL_US - BASE_SERVO_MIN_US
+        self.esp_right_span_us = BASE_SERVO_MAX_US - BASE_SERVO_NEUTRAL_US
 
     def physical_pwm_us(self) -> float:
         if self.raw_abs_mode:
@@ -391,8 +394,8 @@ class TestAutoSteeringCal(unittest.TestCase):
     def test_legacy_normalization_and_center_shift_preserves_angles(self) -> None:
         legacy = normalize_servo_calibration({"servo_center_us": 1520.0})
         self.assertEqual(legacy["servo_center_us"], 1520.0)
-        self.assertEqual(legacy["servo_min_us"], 1249.0)
-        self.assertEqual(legacy["servo_max_us"], 1791.0)
+        self.assertAlmostEqual(legacy["servo_min_us"], BASE_SERVO_MIN_US + 10.0, places=3)
+        self.assertAlmostEqual(legacy["servo_max_us"], BASE_SERVO_MAX_US + 10.0, places=3)
         self.assertFalse(legacy["calibrated"])
 
         # Suppose calibrated asymmetric endpoints
@@ -724,8 +727,8 @@ class TestAutoSteeringCal(unittest.TestCase):
                 state = debug_server.DebugServerState()
                 self.assertEqual(state.get_servo_center_us(), 1515.0)
                 cal0 = state.get_servo_calibration()
-                self.assertEqual(cal0["servo_min_us"], 1244.0)
-                self.assertEqual(cal0["servo_max_us"], 1786.0)
+                self.assertAlmostEqual(cal0["servo_min_us"], BASE_SERVO_MIN_US + 5.0, places=3)
+                self.assertAlmostEqual(cal0["servo_max_us"], BASE_SERVO_MAX_US + 5.0, places=3)
 
                 # Save a calibrated min/max profile
                 cal_saved = state.save_servo_calibration(

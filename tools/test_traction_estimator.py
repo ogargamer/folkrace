@@ -55,12 +55,17 @@ def _open_tofs(dist_m: float = 2.40) -> Dict[str, float]:
     return {name: float(dist_m) for name in SENSOR_NAMES}
 
 
+def make_estimator(**kw) -> OnlineTractionEstimator:
+    """Estimator with a low floor, so tests check convergence on dust rather than the configured TRACTION_EST_MU_MIN."""
+    return OnlineTractionEstimator(**{"mu_min": 0.35, **kw})
+
+
 # ------------------------------------------------------------------------------
 # TEST 1: Clean High-Grip Cornering (Zero False Downward Drift)
 # ------------------------------------------------------------------------------
 def test_1_clean_high_grip_cornering() -> None:
     print("[Test 1] Clean high-grip cornering (zero false downward drift)...")
-    est = OnlineTractionEstimator(mu_clean=0.92, shadow_mode=False)
+    est = make_estimator(mu_clean=0.92, shadow_mode=False)
     rng = np.random.default_rng(42)
 
     v = 2.10
@@ -97,7 +102,7 @@ def test_1_clean_high_grip_cornering() -> None:
 # ------------------------------------------------------------------------------
 def test_2_combined_braking_cornering_clean() -> None:
     print("[Test 2] Combined heavy braking + cornering on clean tires (no false decay)...")
-    est = OnlineTractionEstimator(mu_clean=0.92, shadow_mode=False)
+    est = make_estimator(mu_clean=0.92, shadow_mode=False)
 
     # Car brakes hard at -7.5 m/s^2 while turning in (a_lat = 5.5 m/s^2 -> planar = 9.30 m/s^2 = 0.948g)
     # Even if front tires push (large understeer yaw deficit), planar friction is ~0.95g >= mu_est!
@@ -128,7 +133,7 @@ def test_2_combined_braking_cornering_clean() -> None:
 def test_3_sustained_understeer_and_rate_cap() -> None:
     print("[Test 3] Sustained understeer saturation -> smooth convergence & rate cap...")
     max_down_rate = 0.08
-    est = OnlineTractionEstimator(
+    est = make_estimator(
         mu_clean=0.92,
         max_down_rate=max_down_rate,
         down_confirm_s=0.10,
@@ -192,7 +197,7 @@ def test_3_sustained_understeer_and_rate_cap() -> None:
 # ------------------------------------------------------------------------------
 def test_4_sustained_oversteer_planar_not_v_gyro() -> None:
     print("[Test 4] Sustained oversteer -> uses planar accel, not inflated v * gyro_z...")
-    est = OnlineTractionEstimator(mu_clean=0.92, max_down_rate=0.08, shadow_mode=False)
+    est = make_estimator(mu_clean=0.92, max_down_rate=0.08, shadow_mode=False)
 
     # Rear breaks loose into a spin: gyro_z = 8.0 rad/s at v = 2.5 m/s -> v * gyro_z = 20.0 m/s^2 (2.04g!)
     # True planar tire force on dusty floor is only 0.48g (a_fwd = -1.5, a_lat = 4.46 -> hypot = 4.71 m/s^2 = 0.48g)
@@ -229,7 +234,7 @@ def test_4_sustained_oversteer_planar_not_v_gyro() -> None:
 def test_5_upward_floor_correction() -> None:
     print("[Test 5] Clean cornering exceeding artificially low mu_est -> upward correction...")
     max_up_rate = 0.03
-    est = OnlineTractionEstimator(
+    est = make_estimator(
         mu_clean=0.55,
         max_up_rate=max_up_rate,
         up_confirm_s=0.15,
@@ -307,7 +312,7 @@ def test_6_all_freeze_gates_and_3wd_immunity() -> None:
     ]
 
     for label, override in gate_cases:
-        est = OnlineTractionEstimator(mu_clean=0.92, shadow_mode=False)
+        est = make_estimator(mu_clean=0.92, shadow_mode=False)
         kw = dict(dusty_kwargs, **override)
         for _ in range(30):  # 0.50 s
             res = est.update(**kw)
@@ -317,7 +322,7 @@ def test_6_all_freeze_gates_and_3wd_immunity() -> None:
         )
 
     # Steering flick transient gate: |d(steer)/dt| > 2.0 rad/s
-    est = OnlineTractionEstimator(mu_clean=0.92, shadow_mode=False)
+    est = make_estimator(mu_clean=0.92, shadow_mode=False)
     for i in range(30):
         # Oscillate +/- 0.10 rad every tick -> 0.20 / (1/60) = 12 rad/s >> 2.0 rad/s
         s_val = 0.35 if (i % 2 == 0) else 0.25
@@ -327,13 +332,13 @@ def test_6_all_freeze_gates_and_3wd_immunity() -> None:
     assert math.isclose(est.mu_est, 0.92, abs_tol=1e-9), "Steering flick leaked mu_est update"
 
     # Zeroed / offline IMU accel=(0,0) plausibility floor
-    est_zero = OnlineTractionEstimator(mu_clean=0.92, shadow_mode=False)
+    est_zero = make_estimator(mu_clean=0.92, shadow_mode=False)
     for _ in range(30):
         est_zero.update(**dict(dusty_kwargs, accel_fwd=0.0, accel_lat=0.0))
     assert math.isclose(est_zero.mu_est, 0.92, abs_tol=1e-9), "Zeroed accel leaked mu_est update"
 
     # 3WD torque limit / motor back-EMF straight-line shortfall (steer ~ 0, low a_fwd = 2.0 m/s^2)
-    est_3wd = OnlineTractionEstimator(mu_clean=0.92, shadow_mode=False)
+    est_3wd = make_estimator(mu_clean=0.92, shadow_mode=False)
     for _ in range(120):
         est_3wd.update(
             v_est=3.20,
@@ -352,7 +357,7 @@ def test_6_all_freeze_gates_and_3wd_immunity() -> None:
     # Speed-dependent steering-cap parity: at high speed (v=3.5 m/s, mu=0.80), electronic_diff
     # caps driver_steer_rad to atan(1.25*0.80*g*L/v^2) + 0.16 ~= 0.266 rad. Raw MPC steer=0.48 rad
     # must NOT falsely trigger understeer when gyro_z tracks the capped steer cleanly.
-    est_cap = OnlineTractionEstimator(mu_clean=0.80, shadow_mode=False)
+    est_cap = make_estimator(mu_clean=0.80, shadow_mode=False)
     v_hi = 3.50
     delta_grip = math.atan((1.25 * 0.80 * GRAVITY_G * WHEELBASE) / (v_hi * v_hi))
     steer_capped = min(MAX_STEERING_RAD, delta_grip + 0.16)
@@ -901,7 +906,7 @@ def replay_flight_db(db_spec: str, mu_clean: float = 0.92) -> int:
 
     db_path = resolve_db_path(db_spec)
     sess = FlightSession(db_path)
-    est = OnlineTractionEstimator(mu_clean=mu_clean, shadow_mode=True)
+    est = make_estimator(mu_clean=mu_clean, shadow_mode=True)
     frz_cnt: Counter = Counter()
     sat_cnt: Counter = Counter()
     mu_min_seen = mu_clean

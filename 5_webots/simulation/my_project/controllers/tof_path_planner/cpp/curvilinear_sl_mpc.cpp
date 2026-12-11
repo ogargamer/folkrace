@@ -18,6 +18,12 @@
 // ==============================================================================
 // VEHICLE & SOLVER CONSTANTS (Synced from vehicle_config.json via sl_mpc_vehicle_params.hpp)
 // ==============================================================================
+// kFfTrackTauS in 3_esp32/ESP32_Main/src/electronic_diff.cpp
+static constexpr double ESP32_SPEED_FF_TAU_S = 0.12;
+// kFfDecelMaxMps2 in the same file: the car cannot brake harder than this, whatever the grip
+static constexpr double ESP32_MAX_BRAKE_MPS2 = 7.85;
+// Braking the speed profile may rely on (margin for motor and wheel lag)
+static constexpr double PLANNED_MAX_BRAKE_MPS2 = 0.90 * ESP32_MAX_BRAKE_MPS2;
 static constexpr double PI_CONST = 3.14159265358979323846;
 static constexpr double WHEELBASE_CONST = SL_MPC_WHEELBASE_M;
 static constexpr double VEHICLE_MASS_CONST = SL_MPC_VEHICLE_MASS_KG;
@@ -1381,6 +1387,7 @@ public:
         0.35 * mu_friction * GRAVITY_G_CONST,
         eff_brake_mu * GRAVITY_G_CONST * std::cos(eff_pitch) +
             GRAVITY_G_CONST * std::sin(eff_pitch));
+    a_decel = std::min(a_decel, PLANNED_MAX_BRAKE_MPS2);
 
     // Preferred bypass side
     double pref_side =
@@ -1764,7 +1771,8 @@ public:
     // Motor Force bounds
     int row_motor = row_slack_slip + N;
     for (int k = 0; k < N; ++k) {
-      l_arr[row_motor + k] = -max_Fx;
+      l_arr[row_motor + k] =
+          -std::min(max_Fx, ESP32_MAX_BRAKE_MPS2 * VEHICLE_MASS_CONST);
       u_arr[row_motor + k] = max_Fx;
     }
 
@@ -1865,7 +1873,8 @@ public:
       // Optimal forward speed command
       double fx_0 = solver.solution->x[(N + 1) * nx + 0];
       double cmd_speed;
-      if (fx_0 < -0.15 && (v_ref <= v_bar + 0.10 || fx_0 < -0.50)) {
+      const bool is_braking = fx_0 < -0.15 && (v_ref <= v_bar + 0.10 || fx_0 < -0.50);
+      if (is_braking) {
         cmd_speed = std::max(
             v_cruise_min,
             std::min(v_cruise_max,
@@ -1887,6 +1896,15 @@ public:
       run_shield_rollout_and_cascade(cmd_steer, cmd_speed, xg, v_bar, delta_0,
                                      true, mpc_x_2, mpc_y_2, mpc_psi_2, mpc_v_2,
                                      mpc_delta_2, x0, y0, psi0);
+
+      // The ESP32 turns speed error into braking force as a_x = v_err / tau, so a
+      // one-step target (v - a*dt) only asks for ~14% of the planned deceleration.
+      // Shield evasions keep their own absolute speed targets.
+      if (is_braking && !shield_active) {
+        cmd_speed = std::max(
+            v_cruise_min,
+            std::min(cmd_speed, v_bar + (fx_0 / VEHICLE_MASS_CONST) * ESP32_SPEED_FF_TAU_S));
+      }
 
       *out_cmd_steer_rad = cmd_steer;
       *out_cmd_speed_mps = cmd_speed;

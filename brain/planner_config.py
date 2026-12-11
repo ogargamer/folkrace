@@ -246,7 +246,7 @@ SHIELD_REV_CONFIRM_FRAMES: int = 2                            # Consecutive reve
 
 # 6.1 Recovery Kinematics & Speed Limits
 RECOVERY_STEER_ANGLE_RAD: float = MAX_STEERING_RAD     # radians (~32.22 deg) steering lock during reverse arc
-RECOVERY_REVERSE_SPEED_MPS: float = V_MIN_CRUISE       # m/s dynamic cornering speed floor (~1.33 m/s)
+RECOVERY_REVERSE_SPEED_MPS: float = min(V_MIN_CRUISE, 1.28)  # m/s; capped because the car has no rear sensors
 RECOVERY_CORRECTIVE_180_SPEED_MPS: float = V_MIN_CRUISE  # m/s full traction-circle U-turn speed (~1.33 m/s)
 RECOVERY_SERVO_SLEW_RAD_S: float = SERVO_MAX_SPEED_RAD_S  # rad/s centering slew rate (15.4 rad/s at 8.4V)
 RECOVERY_ARC_LOOKAHEAD_M: float = 0.146                # meters length of kinematic escape arcs projected on costmap

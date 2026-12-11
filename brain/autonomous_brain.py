@@ -430,7 +430,7 @@ class AutonomousBrain:
 
         rec_steer = min(MAX_STEERING_RAD, float(genes.get("recovery_steer_angle_rad", RECOVERY_STEER_ANGLE_RAD)))
         r_min_turn = WHEELBASE / max(0.01, math.tan(abs(rec_steer)))
-        rec_speed = float(math.sqrt(max(0.01, self.mu_val * 9.81 * r_min_turn)))
+        rec_speed = min(RECOVERY_REVERSE_SPEED_MPS, float(math.sqrt(max(0.01, self.mu_val * 9.81 * r_min_turn))))
         if "recovery_reverse_speed" in genes:
             rec_speed = float(genes["recovery_reverse_speed"])
         rec_fwd_speed = float(math.sqrt(max(0.01, 0.90 * self.mu_val * 9.81 * r_min_turn)))
@@ -1011,6 +1011,11 @@ class AutonomousBrain:
             else:
                 if self.rate_limited_speed < (v_curr_rev - 0.85):
                     self.rate_limited_speed = v_curr_rev - 0.85
+
+            # Braking starts from the real speed: drop the launch lead (up to +0.85 m/s) at once
+            # instead of spending several frames ramping it down while still driving forward.
+            if max(0.0, target_v) < v_curr < self.rate_limited_speed:
+                self.rate_limited_speed = v_curr
 
             speed_err = target_v - self.rate_limited_speed
             is_accel = (self.rate_limited_speed >= 0.0 and speed_err > 0.0) or (self.rate_limited_speed <= 0.0 and speed_err < 0.0)

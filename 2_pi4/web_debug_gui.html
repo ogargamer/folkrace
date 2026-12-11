@@ -1439,12 +1439,12 @@
               <span>Ackermann Steering Angle:</span>
               <span id="steerSliderVal" style="font-weight:700;color:var(--accent-gold);">0.0°</span>
             </div>
-            <input type="range" id="steerSlider" class="bench-slider" min="-32.2" max="32.2" step="0.5" value="0.0"
+            <input type="range" id="steerSlider" class="bench-slider" min="-20.6" max="20.6" step="0.1" value="0.0"
               oninput="onSteerInput(this.value)">
             <div class="preset-row">
-              <button class="btn-preset" onclick="setSteer(32.2)">◀ Hard Left (+32.2°)</button>
+              <button class="btn-preset" onclick="setSteer(20.6)">◀ Hard Left (+20.6°)</button>
               <button class="btn-preset" onclick="setSteer(0.0)">Center (0°)</button>
-              <button class="btn-preset" onclick="setSteer(-32.2)">Hard Right (-32.2°) ▶</button>
+              <button class="btn-preset" onclick="setSteer(-20.6)">Hard Right (-20.6°) ▶</button>
             </div>
 
             <!-- Live Servo Neutral Trim (±60 µs) -->
@@ -1770,7 +1770,7 @@
 
     // Precompute Kinematic Reverse Backup Escape Arcs matching planner_gui.py
     const WHEELBASE_M = 0.1325;
-    const MAX_STEER_RAD = 0.562285;
+    const MAX_STEER_RAD = 0.359538;  // max_steering_rad in brain/vehicle_config.json
     const R_MIN_TURN = WHEELBASE_M / Math.max(1e-3, Math.tan(MAX_STEER_RAD));
     const ORIGIN_Y = 0.0;
     const BUMPER_Y = 0.095;

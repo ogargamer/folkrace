@@ -73,6 +73,7 @@ UDP_CMD_PORT = 9877
 UART_BAUD = 921600
 LINK_TIMEOUT_S = 0.25          # 250ms link-loss failsafe (matches ESP32-STM32 250ms timeout)
 RECONNECT_SILENCE_S = 1.2      # 1.2s total silence before tearing down & re-probing USB port
+FRONT_TOF_STALE_S = 0.08       # 80ms without a front-ToF frame: planner brakes (normal worst gap ~38ms)
 FRONT_TOF_REBOOT_S = 0.40      # 400ms front-ToF stall before auto-rebooting ESP32_ToF
 TOF_BOOT_GRACE_S = 3.0         # 3.0s grace period after connect for VL53L8CX firmware upload
 TOF_REBOOT_COOLDOWN_S = 5.0    # Minimum seconds between automatic ESP32_ToF reboots
@@ -522,12 +523,12 @@ class MCU_UART_Bridge:
         t_now = time.monotonic() if now is None else now
         return (t_now - t_rx) <= LINK_TIMEOUT_S
 
-    def _are_front_tofs_fresh(self, now: Optional[float] = None) -> bool:
-        """True only when ALL critical front ToF sensors (2 & 4) have reported within LINK_TIMEOUT_S."""
+    def _are_front_tofs_fresh(self, now: Optional[float] = None, max_age_s: float = LINK_TIMEOUT_S) -> bool:
+        """True only when ALL critical front ToF sensors (2 & 4) have reported within max_age_s."""
         t_now = time.monotonic() if now is None else now
         for sid in CRITICAL_TOF_SENSORS:
             t_rx = self.last_tof_sensor_rx.get(sid, 0.0)
-            if t_rx <= 0.0 or (t_now - t_rx) > LINK_TIMEOUT_S:
+            if t_rx <= 0.0 or (t_now - t_rx) > max_age_s:
                 return False
         return True
 
@@ -1077,6 +1078,8 @@ class MCU_UART_Bridge:
             telemetry["mcu_main_connected"] = main_fresh
             telemetry["mcu_tof_connected"] = tof_fresh
             telemetry["tof_front_ok"] = front_tofs_ok
+            # Early warning ahead of tof_front_ok: the planner brakes on this one
+            telemetry["tof_front_stale"] = not (tof_fresh and self._are_front_tofs_fresh(now, FRONT_TOF_STALE_S))
             telemetry["tof_sensor_online"] = {
                 str(sid): (
                     tof_fresh

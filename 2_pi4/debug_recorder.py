@@ -483,8 +483,8 @@ class TelemetryFlightRecorder:
 
         # 1. Traction / Slip
         slip_str = str(telemetry.get("slip_state") or "").upper()
-        slip_ratio = float(telemetry.get("slip_ratio") or 0.0)
-        if any(x in slip_str for x in ("OVERSTEER", "UNDERSTEER", "SPIN")) or abs(slip_ratio) > 0.35:
+        # slip_ratio saturates in ordinary cornering, so only the ESP32's debounced slip_state counts
+        if any(x in slip_str for x in ("OVERSTEER", "UNDERSTEER", "SPIN")):
             flags |= AnomalyFlag.SLIP
 
         # 2. Emergency stop or recovery state

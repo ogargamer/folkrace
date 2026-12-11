@@ -284,6 +284,9 @@ def reconstruct_flog_to_db(
                     pitch_rad=math.radians(f["pitch_deg"]),
                     roll_rad=math.radians(f["roll_deg"]),
                     imu_yaw_rad=imu_yaw,
+                    accel_fwd=f["accel_fwd"],
+                    accel_lat=f["accel_lat"],
+                    slip_state=f["slip_state"],
                 )
                 replay_steer_deg = math.degrees(replay_steer_rad)
                 dv = abs(float(replay_v_cmd) - float(f["v_cmd"]))

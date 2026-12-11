@@ -67,10 +67,12 @@ from brain.planner_config import (
     MAX_STEERING_RAD,
 )
 
+STEER_HOLD_MIN_MPS = 0.30     # Below this speed a ToF failsafe brake centers the steering
 TARGET_HZ = 60.0
 DT_STEP = 1.0 / TARGET_HZ
 IDLE_DT_STEP = 0.1             # 10 Hz idle loop when stopped & no browser HUD attached
 LINK_TIMEOUT_S = 0.25  # 250ms link-loss failsafe (matches MCU bridge & ESP32-STM32)
+TOF_RESUME_MAX_S = 20.0  # Resume by itself if the ToF hub is back within this time; otherwise disarm
 BRAKE_DURATION_S = 2.0  # Active braking hold duration before disabling motor drivers
 HUD_TELEM_DECIMATION = 4     # 15 Hz live HUD stream only while browser client is attached
 HEARTBEAT_DECIMATION = 30    # 2 Hz lean status heartbeat when no live browser client is attached
@@ -92,6 +94,36 @@ def create_nonblocking_udp_socket() -> socket.socket:
         pass
     return sock
 
+
+
+def stopped_telemetry(mode: str, status: str, recovery_state: str, steer_cmd_deg: float = 0.0) -> Dict[str, Any]:
+    """Planner telemetry for frames where the brain is not stepped (stopped, braking or sensors offline)."""
+    return {
+        "mode": mode,
+        "status": status,
+        "recovery_state": recovery_state,
+        "v_cmd": 0.0,
+        "v_tgt": 0.0,
+        "steer_cmd_deg": steer_cmd_deg,
+        "plan_ms": 0.0,
+        "map_ms": 0.0,
+        "scout_ms": 0.0,
+        "osqp_iters": 0,
+        "osqp_iters_alt": 0,
+        "iters_prim": 0,
+        "iters_alt": 0,
+        "winner_id": 0,
+        "is_wrong_way": False,
+        "is_on_ramp": False,
+        "step_ms": 0.0,
+        "best_line": [],
+        "candidate_lines": [],
+        "guide_line": [],
+        "corridor_left": [],
+        "corridor_right": [],
+        "targets": [],
+        "shield": {},
+    }
 
 
 def run_path_planner():
@@ -221,6 +253,9 @@ def run_path_planner():
 
     live_tof_list: List[float] = [0.0] * 16
     has_live_sensor_feed = False
+    front_tof_stale = False
+    tof_lost_at: Optional[float] = None  # monotonic time of a ToF-only outage while driving
+    motors_disabled = False              # drivers were switched off during that outage
     last_sensor_time = 0.0
     last_mcu_time = 0.0
     last_mcu_pkt: Optional[Dict[str, Any]] = None
@@ -380,6 +415,8 @@ def run_path_planner():
                 has_live_sensor_feed = False
                 live_tof_list = [0.0] * 16
 
+            front_tof_stale = bool(last_tof_pkt and last_tof_pkt.get("tof_front_stale", False))
+
             # Ingest MCU feedback (prefer latest frame, fallback to last valid hardware frame within LINK_TIMEOUT_S)
             active_mcu = latest_mcu_pkt or (last_mcu_pkt if (now_mono - last_mcu_time <= LINK_TIMEOUT_S) else None)
             has_imu_yaw = False
@@ -444,7 +481,25 @@ def run_path_planner():
             hud_attached = (now_mono < hud_active_until)
             need_full_telem = hud_attached and (step_counter % HUD_TELEM_DECIMATION == 0)
             brain_stepped = False
-            if planner_running and driving_links_ok:
+            if planner_running and driving_links_ok and tof_lost_at is not None:
+                # ToF hub finished restarting: pick the run back up
+                print(f"[Planner Core 1] ✅ ToF hub back after {now_mono - tof_lost_at:.1f}s — resuming.")
+                tof_lost_at = None
+                brake_until = 0.0
+                if motors_disabled:
+                    motors_disabled = False
+                    dispatch_start_hw()
+                    maybe_sync_esp_mu(force=True)
+            if planner_running and driving_links_ok and front_tof_stale:
+                # Front ToF frames late (80-250 ms): never drive on old distances. Brake with the
+                # current steering; resumes on the next fresh frame, or escalates to the failsafe below.
+                was_driving_links_ok = True
+                v_cmd = 0.0
+                steer_cmd_deg = math.degrees(steer_cmd_rad)
+                run_mode_val = 1
+                brain.rate_limited_speed = min(brain.rate_limited_speed, max(0.0, v_actual))
+                brain_telem = stopped_telemetry("BRAKING", "TOF_STALE", "DRIVE", steer_cmd_deg)
+            elif planner_running and driving_links_ok:
                 was_driving_links_ok = True
                 brain_stepped = True
                 steer_rad = math.radians(steer_actual_deg)
@@ -467,23 +522,36 @@ def run_path_planner():
                 steer_cmd_deg = math.degrees(steer_cmd_rad)
                 run_mode_val = 1
             else:
+                tof_only_loss = mcu_main_now and axles_ok and not has_live_sensor_feed
                 if planner_running and was_driving_links_ok:
+                    tof_lost_at = now_mono if tof_only_loss else None
+                    motors_disabled = False
                     print(f"[Planner Core 1] ⚠ FAILSAFE: MCU/ToF link lost — braking {BRAKE_DURATION_S:.1f}s before disabling drivers.")
                     if mcu_main_now:
                         brake_until = time.perf_counter() + BRAKE_DURATION_S
                     else:
                         brake_until = 0.0
                         dispatch_stop_hw()
+                elif tof_lost_at is not None and (not planner_running or not (mcu_main_now and axles_ok)):
+                    tof_lost_at = None  # Stopped by the user, or no longer a ToF-only outage
+                elif tof_lost_at is not None and (now_mono - tof_lost_at) > TOF_RESUME_MAX_S:
+                    print(f"[Planner Core 1] ⏹ ToF hub not back after {TOF_RESUME_MAX_S:.0f}s — disarmed. Press Start to drive again.")
+                    tof_lost_at = None
+                    planner_running = False
                 was_driving_links_ok = False
                 v_cmd = 0.0
-                steer_cmd_rad = 0.0
-                steer_cmd_deg = 0.0
+                # ToF lost mid-corner: keep the last steering while braking instead of
+                # straightening into the wall.
+                if not (tof_lost_at is not None and abs(v_actual) > STEER_HOLD_MIN_MPS):
+                    steer_cmd_rad = 0.0
+                steer_cmd_deg = math.degrees(steer_cmd_rad)
                 if brake_until > 0.0:
                     if time.perf_counter() < brake_until:
                         run_mode_val = 1
                     else:
                         brake_until = 0.0
                         dispatch_stop_hw()
+                        motors_disabled = True
                         run_mode_val = 0
                         print("[Planner Core 1] ⏹ STOPPED (Brake complete, motor drivers disabled, servo centered)")
                 else:
@@ -502,32 +570,9 @@ def run_path_planner():
                     brain.track_flow.mark_manual_pause()
                 mode_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "STANDBY")
                 status_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "OFFLINE")
-                brain_telem = {
-                    "mode": mode_str,
-                    "status": status_str,
-                    "recovery_state": "STANDBY" if not planner_running else "OFFLINE",
-                    "v_cmd": 0.0,
-                    "v_tgt": 0.0,
-                    "steer_cmd_deg": 0.0,
-                    "plan_ms": 0.0,
-                    "map_ms": 0.0,
-                    "scout_ms": 0.0,
-                    "osqp_iters": 0,
-                    "osqp_iters_alt": 0,
-                    "iters_prim": 0,
-                    "iters_alt": 0,
-                    "winner_id": 0,
-                    "is_wrong_way": False,
-                    "is_on_ramp": False,
-                    "step_ms": 0.0,
-                    "best_line": [],
-                    "candidate_lines": [],
-                    "guide_line": [],
-                    "corridor_left": [],
-                    "corridor_right": [],
-                    "targets": [],
-                    "shield": {},
-                }
+                brain_telem = stopped_telemetry(
+                    mode_str, status_str, "STANDBY" if not planner_running else "OFFLINE", steer_cmd_deg
+                )
 
             # 3. Motion Command Uplink: Dispatch binary packet to ESP32 Main via MCU UART Bridge
             cmd_bytes = encode_motion_command(

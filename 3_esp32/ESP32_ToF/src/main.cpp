@@ -41,10 +41,14 @@
 #define CHUNK_SIZE 1024
 
 #define NUM_SENSORS 4
-#define TOF_STALL_TIMEOUT_MS 600
-#define TOF_SOFT_RECOVERY_COOLDOWN_MS 500
-#define TOF_HARD_RECOVERY_COOLDOWN_MS 2000
-#define TOF_HARD_RECOVERY_MAX_COOLDOWN_MS 30000
+// Side sensors (ToF 1 & 3): reloaded by a background task while the rest stream.
+#define TOF_SIDE_STALL_TIMEOUT_MS 200
+// Front sensors (ToF 2 & 4): the car must stop anyway, so restart the whole hub.
+// The Pi brakes and pulses EN first (FRONT_TOF_REBOOT_S = 400 ms); this is the
+// fallback when it does not.
+#define TOF_FRONT_STALL_RESTART_MS 1000
+#define TOF_RECOVERY_COOLDOWN_MS 2000
+#define TOF_RECOVERY_MAX_COOLDOWN_MS 30000
 
 // Set to 1 only when NOT parsing the binary telemetry stream (breaks framing).
 #define TOF_DEBUG_ASCII 0
@@ -74,7 +78,6 @@ struct ToF_Device_Context {
   bool active;      // Currently streaming
   bool first_frame; // Disambiguates initial state from streamcount rollover
   uint8_t last_streamcount;
-  uint8_t soft_fail_streak;
   uint8_t hard_fail_count; // consecutive failed hard recoveries (backoff)
 
   unsigned long frame_count;
@@ -84,6 +87,9 @@ struct ToF_Device_Context {
 
   uint16_t last_valid_dist_mm[4];
   uint8_t error_frame_streak[4];
+
+  // True while recovery_task owns this sensor: loop() must not touch it
+  volatile bool recovering;
 };
 
 SPIClass HardwareSPI(HSPI);
@@ -108,9 +114,9 @@ SPIClass HardwareSPI(HSPI);
    0,                                                                          \
    0,                                                                          \
    0,                                                                          \
-   0,                                                                          \
    {0, 0, 0, 0},                                                               \
-   {0, 0, 0, 0}}
+   {0, 0, 0, 0},                                                               \
+   false}
 
 static inline void reset_zone_hold_state(ToF_Device_Context *ctx) {
   for (int i = 0; i < 4; i++) {
@@ -181,6 +187,20 @@ uint8_t VL53L8CX_WrMulti(VL53L8CX_Platform *p_platform,
                          uint16_t RegisterAddress, uint8_t *p_values,
                          uint32_t size) {
   ToF_Device_Context *ctx = (ToF_Device_Context *)p_platform->handle;
+
+  // Background reload: a 32 KB firmware page would hold the bus for ~90 ms, so
+  // send it as separate address-incremented transactions and let the streaming
+  // sensors read their frames in between.
+  if (ctx->recovering && size > CHUNK_SIZE) {
+    for (uint32_t pos = 0; pos < size; pos += CHUNK_SIZE) {
+      uint32_t chunk = min((uint32_t)CHUNK_SIZE, size - pos);
+      VL53L8CX_WrMulti(p_platform, (uint16_t)(RegisterAddress + pos),
+                       &p_values[pos], chunk);
+      vTaskDelay(1);
+    }
+    return 0;
+  }
+
   uint8_t addr[2] = {(uint8_t)(((RegisterAddress | 0x8000) >> 8) & 0xFF),
                      (uint8_t)(RegisterAddress & 0xFF)};
 
@@ -209,13 +229,13 @@ uint8_t VL53L8CX_WrMulti(VL53L8CX_Platform *p_platform,
 uint8_t VL53L8CX_RdByte(VL53L8CX_Platform *p_platform, uint16_t RegisterAddress,
                         uint8_t *p_value) {
   ToF_Device_Context *ctx = (ToF_Device_Context *)p_platform->handle;
-  switch_miso_pin(ctx->spi, ctx->miso_pin);
 
   uint8_t tx_buf[3] = {(uint8_t)(((RegisterAddress & ~0x8000) >> 8) & 0xFF),
                        (uint8_t)(RegisterAddress & 0xFF), 0x00};
   uint8_t rx_buf[3] = {0};
 
   ctx->spi->beginTransaction(SPISettings(ctx->speed_hz, MSBFIRST, SPI_MODE3));
+  switch_miso_pin(ctx->spi, ctx->miso_pin); // Inside the bus lock: two tasks share it
   digitalWrite(ctx->cs_pin, LOW);
   delayMicroseconds(5);
   ctx->spi->transferBytes(tx_buf, rx_buf, 3);
@@ -231,13 +251,13 @@ uint8_t VL53L8CX_RdMulti(VL53L8CX_Platform *p_platform,
                          uint16_t RegisterAddress, uint8_t *p_values,
                          uint32_t size) {
   ToF_Device_Context *ctx = (ToF_Device_Context *)p_platform->handle;
-  switch_miso_pin(ctx->spi, ctx->miso_pin);
 
   uint8_t addr_buf[2];
   addr_buf[0] = (uint8_t)(((RegisterAddress & ~0x8000) >> 8) & 0xFF);
   addr_buf[1] = (uint8_t)(RegisterAddress & 0xFF);
 
   ctx->spi->beginTransaction(SPISettings(ctx->speed_hz, MSBFIRST, SPI_MODE3));
+  switch_miso_pin(ctx->spi, ctx->miso_pin); // Inside the bus lock: two tasks share it
   digitalWrite(ctx->cs_pin, LOW);
   delayMicroseconds(5);
   ctx->spi->transferBytes(addr_buf, NULL, 2);
@@ -281,8 +301,6 @@ bool init_and_upload_firmware(VL53L8CX_Configuration *p_dev,
   memset(p_dev, 0, sizeof(VL53L8CX_Configuration));
   p_dev->platform.handle = (void *)ctx;
   p_dev->platform.address = 0x29;
-
-  switch_miso_pin(ctx->spi, ctx->miso_pin);
 
   VL53L8CX_WrByte(&(p_dev->platform), 0x7fff, 0x00);
 
@@ -381,89 +399,80 @@ bool init_sensor_with_retries(VL53L8CX_Configuration *p_dev,
   return false;
 }
 
-// Flush stale frames and reset timers on all sensors after a blocking operation
-static void resync_healthy_sensors() {
-  unsigned long t = millis();
-  for (int i = 0; i < NUM_SENSORS; i++) {
-    ToF_Device_Context *c = &ctxs[i];
-    if (!c->enabled)
-      continue;
-    c->last_frame_ms = t;
-    c->last_poll_ms = t;
-
-    // Drain a latched output buffer so INT can toggle again
-    if (c->active && digitalRead(c->int_pin) == LOW) {
-      if (vl53l8cx_get_ranging_data(&devs[i], &results[i]) ==
-          VL53L8CX_STATUS_OK) {
-        c->last_streamcount = devs[i].streamcount;
-        c->first_frame = false;
-      }
-    }
-  }
+// Front-facing sensors the car cannot drive without (mirrors CRITICAL_TOF_SENSORS
+// in 2_pi4/mcu_uart_bridge.py)
+static inline bool is_front_sensor(const ToF_Device_Context *ctx) {
+  return ctx->sensor_id == 2 || ctx->sensor_id == 4;
 }
 
-// Tier 1: fast soft restart (~15 ms, keeps firmware in RAM)
-bool soft_recover_sensor(VL53L8CX_Configuration *p_dev,
-                         ToF_Device_Context *ctx) {
-  TOF_LOG("\n[RECOVERY-SOFT] Attempting fast restart on %s...\n", ctx->name);
-  ctx->speed_hz = SPI_RANGING_SPEED_HZ;
-  switch_miso_pin(ctx->spi, ctx->miso_pin);
+// =========================================================================
+// BACKGROUND SENSOR RECOVERY
+// =========================================================================
+// Reloading a sensor takes ~1 s and a hung one can make the ST driver wait for
+// several seconds. It runs in its own task so loop() keeps streaming the others;
+// the SPI transaction lock arbitrates the shared bus.
 
-  uint8_t isAlive = 0;
-  if (vl53l8cx_is_alive(p_dev, &isAlive) != VL53L8CX_STATUS_OK || !isAlive) {
-    return false;
-  }
+static TaskHandle_t g_recovery_task = nullptr;
+static volatile int g_recovery_idx = -1; // Sensor being recovered (-1 = idle)
 
-  vl53l8cx_stop_ranging(p_dev);
-  delay(3);
-
-  if (vl53l8cx_start_ranging(p_dev) == VL53L8CX_STATUS_OK) {
-    ctx->first_frame = true;
-    reset_zone_hold_state(ctx);
-    ctx->active = true;
-    TOF_LOG("[RECOVERY-SOFT] %s resumed ranging!\n", ctx->name);
-    return true;
-  }
-  return false;
-}
-
-// Tier 2: LPn reset + full firmware upload (~1.5 s)
-bool hard_recover_sensor(VL53L8CX_Configuration *p_dev,
-                         ToF_Device_Context *ctx) {
-  TOF_LOG("\n[RECOVERY-HARD] %s resetting via LPn & reloading FW...\n",
-          ctx->name);
-
-  // Skip stop_ranging when recovering from a boot failure (no valid config)
-  if (ctx->active) {
-    vl53l8cx_stop_ranging(p_dev);
-  }
-  ctx->active = false;
-
+// LPn toggle + full firmware upload (vl53l8cx_init reboots the sensor itself)
+static bool reload_sensor(VL53L8CX_Configuration *p_dev,
+                          ToF_Device_Context *ctx) {
   digitalWrite(ctx->cs_pin, HIGH);
   digitalWrite(ctx->lpn_pin, LOW);
   delay(15);
   digitalWrite(ctx->lpn_pin, HIGH);
   delay(30);
 
-  // Repeat failures: one attempt only, to limit blocking of healthy sensors
-  if (init_sensor_with_retries(p_dev, ctx, ctx->hard_fail_count ? 1 : 2)) {
-    if (vl53l8cx_start_ranging(p_dev) == VL53L8CX_STATUS_OK) {
-      ctx->first_frame = true;
-      reset_zone_hold_state(ctx);
-      ctx->active = true;
-      ctx->soft_fail_streak = 0;
-      ctx->hard_fail_count = 0;
-      TOF_LOG("[RECOVERY-HARD] %s recovered and streaming!\n", ctx->name);
-      return true;
-    }
+  if (init_sensor_with_retries(p_dev, ctx, 1) &&
+      vl53l8cx_start_ranging(p_dev) == VL53L8CX_STATUS_OK) {
+    return true;
   }
-
-  if (ctx->hard_fail_count < 255)
-    ctx->hard_fail_count++;
-  TOF_LOG("[RECOVERY-HARD] %s recovery failed. Will retry after cooldown.\n",
-          ctx->name);
+  digitalWrite(ctx->lpn_pin, LOW); // Keep a faulty sensor quiet until the retry
   return false;
 }
+
+static void recovery_task(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    int i = g_recovery_idx;
+    if (i < 0)
+      continue;
+    ToF_Device_Context *ctx = &ctxs[i];
+
+    bool ok = reload_sensor(&devs[i], ctx);
+    if (ok) {
+      ctx->hard_fail_count = 0;
+    } else if (ctx->hard_fail_count < 255) {
+      ctx->hard_fail_count++;
+    }
+    ctx->first_frame = true;
+    reset_zone_hold_state(ctx);
+    ctx->last_frame_ms = ctx->last_poll_ms = ctx->last_recovery_ms = millis();
+    ctx->active = ok;
+    __sync_synchronize();    // Publish the context before handing it back
+    ctx->recovering = false;
+    g_recovery_idx = -1;
+  }
+}
+
+// Hands a failed sensor to recovery_task. Never blocks.
+static void request_recovery(int i, unsigned long now) {
+  ToF_Device_Context *ctx = &ctxs[i];
+  if (g_recovery_idx >= 0 || g_recovery_task == nullptr)
+    return;
+  uint8_t doublings = min((int)ctx->hard_fail_count, 4);
+  unsigned long cooldown = min((unsigned long)TOF_RECOVERY_COOLDOWN_MS << doublings,
+                               (unsigned long)TOF_RECOVERY_MAX_COOLDOWN_MS);
+  if (now - ctx->last_recovery_ms < cooldown)
+    return;
+  ctx->active = false;
+  ctx->recovering = true;
+  __sync_synchronize();
+  g_recovery_idx = i;
+  xTaskNotifyGive(g_recovery_task);
+}
+
 // =========================================================================
 // SINGLE-TRANSACTION FRAME READ & TELEMETRY
 // =========================================================================
@@ -503,7 +512,6 @@ static inline bool poll_and_read_sensor(VL53L8CX_Configuration *p_dev,
 
   ctx->first_frame = false;
   ctx->last_streamcount = p_dev->streamcount;
-  ctx->soft_fail_streak = 0;
   return true;
 }
 
@@ -705,6 +713,8 @@ void send_binary_telemetry(uint8_t sensor_id, VL53L8CX_ResultsData *p_res,
 // =========================================================================
 
 extern "C" void c_tof_log(const char *msg) {
+  if (g_streaming && !TOF_DEBUG_ASCII)
+    return; // ASCII would corrupt the binary stream during a background reload
   Serial.print(msg);
   Serial.flush();
 }
@@ -781,11 +791,14 @@ void setup() {
     digitalWrite(ctxs[i].cs_pin, HIGH);
     digitalWrite(ctxs[i].lpn_pin, HIGH);
     delay(50);
-    init_ok[i] = init_sensor_with_retries(&devs[i], &ctxs[i], 3);
+    // A faulty side sensor gets one try here, then recovery_task keeps retrying:
+    // it must not delay the front sensors at boot.
+    init_ok[i] = init_sensor_with_retries(&devs[i], &ctxs[i],
+                                          is_front_sensor(&ctxs[i]) ? 3 : 1);
   }
 
   // PHASE 2: start ranging with 4ms phase staggering. A sensor is only
-  // marked active if start_ranging succeeds; others are retried from loop().
+  // marked active if start_ranging succeeds; recovery_task retries the others.
   Serial.println(F("\n[RANGING] Starting ranging sessions..."));
   for (int i = 0; i < NUM_SENSORS; i++) {
     if (!ctxs[i].enabled || !init_ok[i])
@@ -811,6 +824,10 @@ void setup() {
     ctxs[i].last_poll_ms = t;
     ctxs[i].last_recovery_ms = t;
   }
+  // Core 0: loop() and its frame reads stay on core 1
+  xTaskCreatePinnedToCore(recovery_task, "tof_recovery", 8192, nullptr, 1,
+                          &g_recovery_task, 0);
+
   g_streaming = true; // From here on, Serial carries binary packets only
   esp_task_wdt_init(5, true);
   esp_task_wdt_add(nullptr);
@@ -836,7 +853,7 @@ void loop() {
 
   for (int i = 0; i < NUM_SENSORS; i++) {
     ToF_Device_Context *ctx = &ctxs[i];
-    if (!ctx->enabled)
+    if (!ctx->enabled || ctx->recovering)
       continue;
 
     // Fresh timestamp per sensor: earlier sensors may have blocked
@@ -851,14 +868,14 @@ void loop() {
       }
     }
 
-    // Stall detection: fast soft recovery only (hard reset & resync disabled)
-    if (ctx->active && (now - ctx->last_frame_ms > TOF_STALL_TIMEOUT_MS)) {
-      if (now - ctx->last_recovery_ms > TOF_SOFT_RECOVERY_COOLDOWN_MS) {
-        esp_task_wdt_reset();
-        soft_recover_sensor(&devs[i], ctx);
-        esp_task_wdt_reset();
-        ctx->last_recovery_ms = millis();
+    if (!ctx->active) {
+      request_recovery(i, now);
+    } else if (is_front_sensor(ctx)) {
+      if (now - ctx->last_frame_ms > TOF_FRONT_STALL_RESTART_MS) {
+        ESP.restart();
       }
+    } else if (now - ctx->last_frame_ms > TOF_SIDE_STALL_TIMEOUT_MS) {
+      request_recovery(i, now);
     }
   }
 }

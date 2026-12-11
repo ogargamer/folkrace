@@ -287,6 +287,7 @@ class TestSteeringCalVerification(unittest.TestCase):
         with sim.lock:
             sim.cal = normalize_servo_calibration({"servo_center_us": 1382.3})
             sim.trim_us = 1382.3 - 1510.0
+            sim.esp_left_span_us = sim.esp_right_span_us = 271.0  # Endpoints from before this calibration
         st = self._run(sim)
         self.assertEqual(st["phase"], "VERIFY_FAILED", st["message"])
         self.assertFalse(st["verified"])
@@ -317,8 +318,9 @@ class TestSteeringCalVerification(unittest.TestCase):
         self.assertTrue(cal.start(mode="calibrate_endpoints", min_pwm_us=1134.0, max_pwm_us=1630.0)["started"])
         st = _wait_done(cal)
         self.assertEqual(st["phase"], "CALIBRATED", st["message"])
+        # No "verify" entries. (The legacy A dial itself may reach A 180: the measured
+        # 22.0° right lock is past the configured steering limit.)
         self.assertEqual([h["method"] for h in st["history"]], ["measure", "measure"])
-        self.assertNotIn("A 180.0", sim.commands)
 
 
 class TestSteeringFormPersistence(unittest.TestCase):

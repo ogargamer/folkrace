@@ -19,7 +19,7 @@
 // --- Steering Kinematics & Limits ---
 #define VEHICLE_ACKERMANN_PCT       0.30f
 #define VEHICLE_MAX_SERVO_RAD       0.610865f
-#define VEHICLE_MAX_STEER_RAD       0.562285f
+#define VEHICLE_MAX_STEER_RAD       0.359538f
 #define VEHICLE_SERVO_MAX_RATE      22.00f
 #define VEHICLE_MOTOR_DIR           1.0f
 #define VEHICLE_MAX_WHEEL_SPEED     3.84f
@@ -33,8 +33,8 @@
 #define ACCEL_FWD_MAX               9.316f
 #define BRAKE_DECEL_MAX             9.807f
 #define LAT_ACCEL_MAX               9.807f
-#define R_MIN_TURN_M                0.2080f
-#define V_MIN_CRUISE_MPS            1.4281f
+#define R_MIN_TURN_M                0.3487f
+#define V_MIN_CRUISE_MPS            1.8491f
 #define SLIP_GATE_SPEED_MPS         0.30f
 #define SLIP_THRESH_SPIN_RAD_S      0.45f
 
@@ -43,9 +43,9 @@
 #define SERVO_PWM_CHANNEL           0
 #define SERVO_PWM_FREQ_HZ           333
 #define SERVO_PWM_RESOLUTION        14
-#define SERVO_PULSE_MIN_US          1239.0f
+#define SERVO_PULSE_MIN_US          1261.7f
 #define SERVO_PULSE_NEUTRAL_US      1510.0f
-#define SERVO_PULSE_MAX_US          1781.0f
+#define SERVO_PULSE_MAX_US          1741.7f
 
 // --- Control Loop Frequency & Timing ---
 #define CONTROL_LOOP_FREQ_HZ        400

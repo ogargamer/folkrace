@@ -12,6 +12,6 @@ static constexpr double SL_MPC_LF_M = 0.062056;
 static constexpr double SL_MPC_LR_M = 0.068993;
 static constexpr double SL_MPC_TIRE_MU = 1.0000;
 static constexpr double SL_MPC_GRAVITY_G = 9.80665;
-static constexpr double SL_MPC_MAX_STEERING_RAD = 0.562285;
+static constexpr double SL_MPC_MAX_STEERING_RAD = 0.359538;
 static constexpr double SL_MPC_MAX_SERVO_RATE_RAD_S = 22.00;
 static constexpr double SL_MPC_DT_PLANNER_S = 0.016666666667;

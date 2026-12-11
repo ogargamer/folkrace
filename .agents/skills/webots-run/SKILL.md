@@ -27,7 +27,7 @@ Webots on Windows requires an active desktop OpenGL context (`0xC0000005` `STATU
 - **Steering (`cmd_steer_rad`, `steer_deg`) & Yaw (`yaw`, `gyro_z`)**:
   - Positive (`+`) = **Steer Left / CCW**
   - Negative (`-`) = **Steer Right / CW**
-  - Steering limits: ~±32.22° (±0.562 rad) virtual center (35.0° inner / 30.0° outer at 45% Ackermann; 1294 us left, 1565 us center, 1836 us right).
+  - Steering limits: ±20.6° (±0.3595 rad) virtual center, measured on the V2 chassis (`max_steering_rad` in `brain/vehicle_config.json`).
 - **Recovery Steering Rules**:
   - Opening on **Left (`X < 0`)**: forward (`v > 0.1 m/s`) steer `+37.2°` (Left); reverse (`v <= 0.1 m/s`) steer `-37.2°` (Right).
   - Opening on **Right (`X > 0`)**: forward (`v > 0.1 m/s`) steer `-37.2°` (Right); reverse (`v <= 0.1 m/s`) steer `+37.2°` (Left).

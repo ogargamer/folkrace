@@ -19,7 +19,7 @@ VEHICLE_IZ_KG_M2: float = 0.0045
 
 ACKERMANN_PERCENT: float = 0.3
 MAX_SERVO_RAD: float = 0.610865
-MAX_STEERING_RAD: float = 0.562285
+MAX_STEERING_RAD: float = 0.359538
 SERVO_MAX_SPEED_RAD_S: float = 22.0
 
 MOTOR_DIR: float = 1.0
@@ -43,8 +43,8 @@ LAT_ACCEL_RATIO: float = 1.0
 ACCEL_FWD_MAX: float = 9.316317499999998
 BRAKE_DECEL_MAX: float = 9.80665
 LAT_ACCEL_MAX: float = 9.80665
-R_MIN_TURN: float = 0.20796897408016457
-V_MIN_CRUISE: float = 1.4281032664563322
+R_MIN_TURN: float = 0.34865002995812705
+V_MIN_CRUISE: float = 1.8490778286185974
 SLIP_GATE_SPEED_MPS: float = 0.3
 SLIP_THRESH_SPIN_RAD_S: float = 0.45
 
@@ -55,9 +55,9 @@ SERVO_PWM_PIN: int = 21
 SERVO_PWM_CHANNEL: int = 0
 SERVO_PWM_FREQ_HZ: int = 333
 SERVO_PWM_RESOLUTION: int = 14
-SERVO_PULSE_MIN_US: float = 1239.0
+SERVO_PULSE_MIN_US: float = 1261.7
 SERVO_PULSE_NEUTRAL_US: float = 1510.0
-SERVO_PULSE_MAX_US: float = 1781.0
+SERVO_PULSE_MAX_US: float = 1741.7
 
 # ============================================================================== #
 # 4. TIMING & FREQUENCIES                                                        #
