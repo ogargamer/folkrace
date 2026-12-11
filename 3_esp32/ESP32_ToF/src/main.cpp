@@ -4,7 +4,9 @@
 #include "vl53l8cx_buffers.h"
 #include <Arduino.h>
 #include <SPI.h>
+#include <esp32-hal-matrix.h>
 #include <esp_task_wdt.h>
+#include <soc/gpio_sig_map.h>
 
 #define ENABLE_TOF1 1
 #define ENABLE_TOF2 1
@@ -147,15 +149,14 @@ bool init_sensor_with_retries(VL53L8CX_Configuration *p_dev,
 
 static int current_miso_pin = -1;
 
-extern "C" {
-void spiAttachMISO(spi_t *spi, int8_t miso);
-}
-
-static inline void switch_miso_pin(SPIClass *spi, int miso_pin) {
+// Call only between beginTransaction() and endTransaction(). Not spiAttachMISO():
+// it takes the (non-recursive) bus lock the transaction already holds and hangs.
+static inline void switch_miso_pin(int miso_pin) {
   if (miso_pin == current_miso_pin || miso_pin < 0)
     return;
   current_miso_pin = miso_pin;
-  spiAttachMISO(spi->bus(), miso_pin);
+  pinMode(miso_pin, INPUT);
+  pinMatrixInAttach(miso_pin, SPI3_Q_IN_IDX, false);
   gpio_pullup_en((gpio_num_t)miso_pin);
   gpio_pulldown_dis((gpio_num_t)miso_pin);
 }
@@ -235,7 +236,7 @@ uint8_t VL53L8CX_RdByte(VL53L8CX_Platform *p_platform, uint16_t RegisterAddress,
   uint8_t rx_buf[3] = {0};
 
   ctx->spi->beginTransaction(SPISettings(ctx->speed_hz, MSBFIRST, SPI_MODE3));
-  switch_miso_pin(ctx->spi, ctx->miso_pin); // Inside the bus lock: two tasks share it
+  switch_miso_pin(ctx->miso_pin); // Inside the bus lock: two tasks share it
   digitalWrite(ctx->cs_pin, LOW);
   delayMicroseconds(5);
   ctx->spi->transferBytes(tx_buf, rx_buf, 3);
@@ -257,7 +258,7 @@ uint8_t VL53L8CX_RdMulti(VL53L8CX_Platform *p_platform,
   addr_buf[1] = (uint8_t)(RegisterAddress & 0xFF);
 
   ctx->spi->beginTransaction(SPISettings(ctx->speed_hz, MSBFIRST, SPI_MODE3));
-  switch_miso_pin(ctx->spi, ctx->miso_pin); // Inside the bus lock: two tasks share it
+  switch_miso_pin(ctx->miso_pin); // Inside the bus lock: two tasks share it
   digitalWrite(ctx->cs_pin, LOW);
   delayMicroseconds(5);
   ctx->spi->transferBytes(addr_buf, NULL, 2);
@@ -845,6 +846,7 @@ void loop() {
     if (c == 'D' || c == 'd' || c == 'M' || c == 'm') g_packet_mode = TOF_PKT_52;      // Debug mode: 52B multi-target + SPAD
     else if (c == 'T' || c == 't' || c == 'P' || c == 'p') g_packet_mode = TOF_PKT_44; // Pi mode: 44B multi-target (no SPAD)
     else if (c == 'L' || c == 'l' || c == 'N' || c == 'n') g_packet_mode = TOF_PKT_20; // Lean mode: 20B (dist_mm only)
+    else if (c == '1' || c == '3') request_recovery(c - '1', millis()); // Bench test: reload side sensor ToF 1 / 3
     else if (c == 'R' || c == 'r') {
       Serial.flush();
       ESP.restart();
