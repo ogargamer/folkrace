@@ -57,6 +57,57 @@ DEFAULT_WIFI_IPS = ["192.168.20.120", "192.168.20.117"]
 PI_MAC_PREFIXES = ("dc:a6:32", "b8:27:eb", "e4:5f:01", "d8:3a:dd", "2c:cf:67")
 REMOTE_DIR = "/home/admin/folkrace"
 PORT = 8080
+MDNS_NAME = "robot.local"
+LAST_HOST_FILE = os.path.join(os.path.expanduser("~"), ".folkrace_pi_last_host")
+# Pi IPs change between Wi-Fi networks/hotspots: never prompt for unknown host keys
+SSH_OPTS = ["-o", "StrictHostKeyChecking=accept-new"]
+
+
+def load_last_host() -> Optional[str]:
+    """Returns the last IP the debug server was reached on (survives hotspot IP changes between runs)."""
+    try:
+        with open(LAST_HOST_FILE, "r", encoding="utf-8") as f:
+            host = f.read().strip()
+            return host or None
+    except Exception:
+        return None
+
+
+def save_last_host(host: Optional[str]) -> None:
+    if not host or not re.fullmatch(r"[0-9a-fA-F:.]+", host):
+        return
+    try:
+        with open(LAST_HOST_FILE, "w", encoding="utf-8") as f:
+            f.write(host)
+    except Exception:
+        pass
+
+
+def resolve_mdns_ips(name: str = MDNS_NAME) -> List[str]:
+    """
+    Resolves robot.local directly (IPv4 first, then global IPv6).
+    Bypasses ~/.ssh/config, whose 'robot'/'robot.local' entry pins a stale HostName.
+    """
+    v4: List[str] = []
+    v6: List[str] = []
+    try:
+        for family, _, _, _, sockaddr in socket.getaddrinfo(name, 22, proto=socket.IPPROTO_TCP):
+            ip = sockaddr[0]
+            if family == socket.AF_INET and ip not in v4:
+                v4.append(ip)
+            elif family == socket.AF_INET6 and not ip.lower().startswith("fe80") and ip not in v6:
+                v6.append(ip)
+    except Exception:
+        pass
+    return v4 + v6
+
+
+def scp_remote(target: str, path: str) -> str:
+    """Builds an scp remote spec; IPv6 literals need brackets (admin@[2001:..]:/path)."""
+    user, _, addr = target.rpartition("@")
+    if ":" in addr:
+        addr = f"[{addr}]"
+    return f"{user + '@' if user else ''}{addr}:{path}"
 
 
 def get_active_wifi_network() -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -179,28 +230,41 @@ def get_candidate_hosts(preferred_host: Optional[str] = None, subnet_prefix: Opt
     if subnet_prefix is None:
         _, _, subnet_prefix = get_active_wifi_network()
 
+    def _on_subnet(ip: str) -> bool:
+        return subnet_prefix is None or ip.startswith(subnet_prefix)
+
     ordered: List[str] = []
+    last = load_last_host()
+    if last and _on_subnet(last):
+        ordered.append(last)
+
     for ip in discover_arp_pi_ips(subnet_prefix):
         if ip not in ordered:
             ordered.append(ip)
 
-    for ip in DEFAULT_WIFI_IPS:
-        if (subnet_prefix is None or ip.startswith(subnet_prefix)) and ip not in ordered:
+    # mDNS IPv4 only here: the debug server binds 0.0.0.0 (IPv4)
+    for ip in resolve_mdns_ips():
+        if "." in ip and ip not in ordered:
             ordered.append(ip)
 
+    for ip in DEFAULT_WIFI_IPS:
+        if _on_subnet(ip) and ip not in ordered:
+            ordered.append(ip)
+
+    # ~/.ssh/config 'robot' alias pins 192.168.20.120: only meaningful on that network
     if subnet_prefix is None or subnet_prefix == "192.168.20.":
         if "robot" not in ordered:
             ordered.append("robot")
-
-    if "robot.local" not in ordered:
-        ordered.append("robot.local")
     return ordered
 
 
 def format_ssh_target(host: Optional[str]) -> str:
     """Formats a hostname or IP for SSH/SCP (uses 'robot' alias or 'admin@<ip>')."""
-    if not host or host in ("robot", "robot.local", "127.0.0.1"):
+    if not host or host in ("robot", "127.0.0.1"):
         return "robot"
+    if host == MDNS_NAME:
+        resolved = resolve_mdns_ips()
+        return f"admin@{resolved[0]}" if resolved else "robot"
     if "@" in host:
         return host
     return f"admin@{host}"
@@ -242,7 +306,7 @@ def resolve_pi_host(preferred_host: Optional[str] = None, timeout_s: float = 1.0
 
 def check_ssh_connection(host: str = "robot", timeout_s: int = 3) -> bool:
     """Checks if Raspberry Pi is reachable over SSH."""
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout_s}", host, "echo ok"]
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout_s}", *SSH_OPTS, host, "echo ok"]
     try:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout_s + 1, text=True)
         return res.returncode == 0 and "ok" in res.stdout
@@ -250,18 +314,23 @@ def check_ssh_connection(host: str = "robot", timeout_s: int = 3) -> bool:
         return False
 
 
-def resolve_ssh_host(preferred_host: Optional[str] = None, timeout_s: int = 3) -> str:
-    """Finds the first reachable SSH target on the active Wi-Fi (including dynamic hotspot IPs)."""
+def resolve_ssh_host(preferred_host: Optional[str] = None, timeout_s: int = 3) -> Optional[str]:
+    """
+    Finds the first reachable SSH target on the active Wi-Fi (including dynamic hotspot IPs).
+    Returns None when the Pi cannot be reached (e.g. still booting) instead of guessing a stale alias.
+    """
     if preferred_host:
         return format_ssh_target(preferred_host)
 
     _, local_ip, subnet_prefix = get_active_wifi_network()
     candidates = get_candidate_hosts(subnet_prefix=subnet_prefix)
+    # robot.local over IPv6 works even when the hotspot hides the Pi's IPv4 from ARP
+    candidates += [ip for ip in resolve_mdns_ips() if ip not in candidates]
     seen = set()
 
     def _try_hosts(hosts: List[str]) -> Optional[str]:
         for host in hosts:
-            if host in ("127.0.0.1", "robot.local"):
+            if host in ("127.0.0.1", MDNS_NAME):
                 continue
             target = format_ssh_target(host)
             if target in seen:
@@ -284,7 +353,63 @@ def resolve_ssh_host(preferred_host: Optional[str] = None, timeout_s: int = 3) -
         if found:
             return found
 
-    return "robot"
+    return None
+
+
+def require_ssh_host(preferred_host: Optional[str] = None) -> str:
+    target = resolve_ssh_host(preferred_host)
+    if not target:
+        print("[FATAL] Pi 4 not reachable over SSH on the active network (is it powered on / still booting?).")
+        sys.exit(1)
+    return target
+
+
+def wait_for_debug_server(host: str, timeout_s: float) -> Optional[str]:
+    """Polls one host's /api/status until the freshly (re)started server answers."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        base_url = _probe_http_status(host, timeout_s=1.0)
+        if base_url:
+            return base_url
+        time.sleep(1.0)
+    return None
+
+
+def connect_to_pi(preferred_host: Optional[str] = None, wait_s: float = 90.0) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Finds the debug server; if the Pi answers SSH but the server is down, enables + starts
+    the service. Keeps retrying for wait_s so a Pi that is still booting is picked up.
+    """
+    deadline = time.time() + wait_s
+    attempt = 0
+    while True:
+        attempt += 1
+        active_host, base_url = resolve_pi_host(preferred_host)
+        if base_url:
+            return active_host, base_url
+
+        ssh_target = resolve_ssh_host(preferred_host)
+        if ssh_target:
+            print(f"[Warning] Debug server not responding on port {PORT}; Pi reachable via SSH ({ssh_target}).")
+            try:
+                restart_remote_service(ssh_target)
+            except Exception as e:
+                print(f"[Error] Could not auto-start remote service: {e}")
+            ip = ssh_target.rpartition("@")[2]
+            if "." in ip:  # IPv4: poll it directly (server binds IPv4 only)
+                base_url = wait_for_debug_server(ip, timeout_s=20.0)
+                if base_url:
+                    return ip, base_url
+            active_host, base_url = resolve_pi_host(preferred_host, timeout_s=3.0)
+            if base_url:
+                return active_host, base_url
+
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return None, None
+        print(f"[Launcher] Pi 4 not found yet (attempt {attempt}); retrying for {remaining:.0f}s more "
+              f"(booting / joining Wi-Fi?)...")
+        time.sleep(min(3.0, remaining))
 
 
 def query_api_json(base_url: str, endpoint: str, timeout_s: float = 3.0) -> Optional[Dict[str, Any]]:
@@ -303,7 +428,7 @@ def query_api_json(base_url: str, endpoint: str, timeout_s: float = 3.0) -> Opti
 def sync_pi_stack(host: str = "robot"):
     """Synchronizes local 2_pi4 and brain files to the Pi."""
     print(f"[Sync] Preparing remote directory: {REMOTE_DIR} on {host}...")
-    subprocess.run(["ssh", host, f"mkdir -p {REMOTE_DIR}/brain {REMOTE_DIR}/data/recordings"], check=True)
+    subprocess.run(["ssh", *SSH_OPTS, host, f"mkdir -p {REMOTE_DIR}/brain {REMOTE_DIR}/data/recordings"], check=True)
 
     print(f"[Sync] Uploading 2_pi4 subsystem scripts to {host}...")
     files = [
@@ -319,27 +444,28 @@ def sync_pi_stack(host: str = "robot"):
         os.path.join(PI4_DIR, "mcu_telemetry_protocol.py"),
         os.path.join(PI4_DIR, "mcu_uart_bridge.py"),
     ]
-    scp_cmd = ["scp"] + [f for f in files if os.path.exists(f)] + [f"{host}:{REMOTE_DIR}/"]
+    scp_cmd = ["scp", *SSH_OPTS] + [f for f in files if os.path.exists(f)] + [scp_remote(host, f"{REMOTE_DIR}/")]
     subprocess.run(scp_cmd, check=True)
 
     brain_dir = os.path.join(ROOT_DIR, "brain")
     if os.path.exists(brain_dir):
-        subprocess.run(["ssh", host, f"mkdir -p {REMOTE_DIR}/brain && rm -f {REMOTE_DIR}/brain/*.dll"], check=True)
+        subprocess.run(["ssh", *SSH_OPTS, host, f"mkdir -p {REMOTE_DIR}/brain && rm -f {REMOTE_DIR}/brain/*.dll"], check=True)
         brain_files = [
             os.path.join(brain_dir, f)
             for f in os.listdir(brain_dir)
             if os.path.isfile(os.path.join(brain_dir, f)) and not f.endswith((".dll", ".pyc", ".o", ".obj"))
         ]
         if brain_files:
-            subprocess.run(["scp"] + brain_files + [f"{host}:{REMOTE_DIR}/brain/"], check=True)
+            subprocess.run(["scp", *SSH_OPTS] + brain_files + [scp_remote(host, f"{REMOTE_DIR}/brain/")], check=True)
 
     print("[Sync] Files synced successfully.")
 
 
 def restart_remote_service(host: str = "robot"):
-    """Restarts the Folkrace service on the Pi."""
-    print(f"[Remote] Restarting folkrace systemd service on {host}...")
-    cmd = ["ssh", host, "echo l | sudo -S systemctl restart folkrace"]
+    """Restarts the Folkrace service on the Pi (and enables it so it comes back after a Pi reboot)."""
+    print(f"[Remote] Enabling + restarting folkrace systemd service on {host}...")
+    cmd = ["ssh", *SSH_OPTS, host,
+           "echo l | sudo -S -p '' sh -c 'systemctl enable folkrace >/dev/null 2>&1; systemctl restart folkrace'"]
     subprocess.run(cmd, check=True)
     time.sleep(2.0)
     print("[Remote] Service restarted.")
@@ -348,7 +474,7 @@ def restart_remote_service(host: str = "robot"):
 def stop_remote_service(host: str = "robot"):
     """Stops the Folkrace service on the Pi."""
     print(f"[Remote] Stopping folkrace systemd service on {host}...")
-    cmd = ["ssh", host, "echo l | sudo -S systemctl stop folkrace"]
+    cmd = ["ssh", *SSH_OPTS, host, "echo l | sudo -S systemctl stop folkrace"]
     subprocess.run(cmd, check=True)
     print("[Remote] Service stopped.")
 
@@ -863,6 +989,7 @@ def main():
     parser.add_argument("--stop", action="store_true", help="Stop remote folkrace service")
     parser.add_argument("--sync", action="store_true", help="Sync latest code to Pi 4")
     parser.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--wait", type=float, default=90.0, help="Seconds to keep retrying while the Pi boots / joins Wi-Fi (default 90)")
     args = parser.parse_args()
 
     print("=" * 75)
@@ -871,14 +998,14 @@ def main():
 
     # 1. Handle code sync if requested
     if args.sync:
-        ssh_target = resolve_ssh_host(args.host)
+        ssh_target = require_ssh_host(args.host)
         sync_pi_stack(ssh_target)
 
     # 2. Handle remote restart/stop if requested
     if args.restart:
-        restart_remote_service(resolve_ssh_host(args.host))
+        restart_remote_service(require_ssh_host(args.host))
     if args.stop:
-        stop_remote_service(resolve_ssh_host(args.host))
+        stop_remote_service(require_ssh_host(args.host))
         return
 
     # 2b. Handle offline local --replay before requiring Pi connectivity
@@ -908,25 +1035,16 @@ def main():
     elif wifi_prefix:
         print(f"[Launcher] Active Network: {wifi_prefix}0/24")
     print("[Launcher] Auto-detecting Raspberry Pi 4 debug server...")
-    active_host, base_url = resolve_pi_host(args.host)
+    active_host, base_url = connect_to_pi(args.host, wait_s=args.wait)
 
     if not base_url:
-        print(f"[Warning] Debug server not responding at port {PORT} on candidate hosts.")
-        ssh_target = resolve_ssh_host(args.host)
-        print(f"[Launcher] Attempting to auto-start Folkrace service via SSH on '{ssh_target}'...")
-        try:
-            restart_remote_service(ssh_target)
-            active_host, base_url = resolve_pi_host(args.host, timeout_s=3.0)
-        except Exception as e:
-            print(f"[Error] Could not auto-start remote service: {e}")
-
-    if not base_url:
-        print(f"\n[FATAL] Unable to connect to Pi 4 Debug Server.")
+        print(f"\n[FATAL] Unable to connect to Pi 4 Debug Server (waited {args.wait:.0f}s).")
         print(f"  Please ensure:")
-        print(f"  1. Pi 4 is powered on and connected to local Wi-Fi.")
-        print(f"  2. Service is running: ssh robot 'systemctl status folkrace'")
+        print(f"  1. Pi 4 is powered on and joined the same Wi-Fi/hotspot as this laptop.")
+        print(f"  2. Service is running: ssh admin@<pi-ip> 'systemctl status folkrace'")
         print(f"  3. You can manually specify the IP: python 1_launchers/{os.path.basename(__file__)} --host <pi-ip>")
         sys.exit(1)
+    save_last_host(active_host)
 
     # 4. Query System Status
     status = query_api_json(base_url, "/api/status")
