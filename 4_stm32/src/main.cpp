@@ -104,6 +104,7 @@ enum STM32CommandMode : uint8_t {
     STM32_CMD_CALIB_M1   = 0x10, // Start Motor 1 Calibration (param1=align_voltage)
     STM32_CMD_CALIB_M2   = 0x11, // Start Motor 2 Calibration (param1=align_voltage)
     STM32_CMD_CALIB_ALL  = 0x12, // Start Sequential M1->M2 Calibration + Auto-Save (param1=v1, param2=v2)
+    STM32_CMD_SET_ENC_MAP = 0x13, // Manual encoder mapping (param1: 0 = M1->SPI1/M2->SPI2, 1 = swapped)
     STM32_CMD_SET_PID    = 0x20, // Set velocity PID (param1=Kp, param2=Ki)
     STM32_CMD_SAVE_FLASH = 0x30, // Save active calibration & gains to STM32 Flash
     STM32_CMD_ENTER_DFU  = 0xDF  // Reboot into ROM DFU bootloader
@@ -157,7 +158,7 @@ SPIClass SPI_2(PIN_SPI2_MOSI, PIN_SPI2_MISO, PIN_SPI2_SCK);
 MT6816Sensor enc_spi1(PIN_M1_CS, &SPI, PIN_SPI1_SCK, PIN_SPI1_MISO, PIN_SPI1_MOSI);
 MT6816Sensor enc_spi2(PIN_M2_CS, &SPI_2, PIN_SPI2_SCK, PIN_SPI2_MISO, PIN_SPI2_MOSI);
 
-// Dynamic logical motor -> physical SPI encoder mapping (auto-detected during calibration)
+// Logical motor -> physical SPI encoder mapping (set manually via ENC_SWAP / ESP32 SET_ENC_MAP, saved to flash)
 // false (normal):  M1 -> SPI1 (enc_spi1), M2 -> SPI2 (enc_spi2)
 // true  (swapped): M1 -> SPI2 (enc_spi2), M2 -> SPI1 (enc_spi1)
 volatile bool g_encoders_swapped = false;
@@ -379,13 +380,11 @@ enum PendingEspCalibMode : uint8_t {
 volatile bool m1_calib_active = false;
 volatile bool m2_calib_active = false;
 volatile bool g_calib_all_active = false;
-volatile bool g_calib_detect_dual_spi = false;
 volatile uint8_t live_calib_progress = 0; // 0..100%
 volatile uint8_t g_live_calib_motor = 1;  // 1 or 2 while calibrating
 volatile uint8_t g_last_calib_m1_res = CALIB_RES_IDLE;
 volatile uint8_t g_last_calib_m2_res = CALIB_RES_IDLE;
 volatile bool    g_last_calib_flash_saved = false;
-volatile bool    g_last_calib_pair_conflict = false;
 
 static volatile uint8_t g_pending_esp_calib_mode = PENDING_CALIB_NONE;
 static float g_pending_esp_calib_v1 = CALIB_ALIGN_VOLTAGE;
@@ -402,7 +401,6 @@ static inline uint8_t encodeEspCalibByte() {
     b |= (uint8_t)((g_last_calib_m2_res & 0x03U) << 2);
     if (g_encoders_swapped)         b |= 0x10U;
     if (g_last_calib_flash_saved)   b |= 0x20U;
-    if (g_last_calib_pair_conflict) b |= 0x40U;
     return b;
 }
 
@@ -915,18 +913,7 @@ void focTimerISR() {
     foc_tick_count++;
 
     // 1. Encoder SPI Read Engine
-    if (g_calib_detect_dual_spi) {
-        // Brief dual-SPI probe during motor/encoder pair auto-detection:
-        // Read BOTH physical SPI buses so we detect which encoder actually moves
-        // when the target motor driver is energized.
-        readDualEncodersParallel(enc_spi1, enc_spi2);
-        enc_spi1.update();
-        enc_spi2.update();
-        uint32_t d_tot = DWT->CYCCNT - c0;
-        isr_last_cycles = d_tot;
-        if (d_tot > isr_peak_cycles) isr_peak_cycles = d_tot;
-        return;
-    } else if (m1_calib_active) {
+    if (m1_calib_active) {
         // High-Precision Calibration Isolation for Motor 1:
         // Read ONLY Motor 1's linked encoder SPI bus. The other SPI bus is completely silenced.
         MT6816Sensor *enc = m1_encoder;
@@ -1242,7 +1229,7 @@ void triggerGlobalEmergencyStop() {
     bool was_calibrating = m1_calib_active || m2_calib_active || g_calib_all_active;
     bool already_stopped = g_estop_active && !m1_enabled && !m2_enabled &&
                            !m1_calib_active && !m2_calib_active &&
-                           !g_calib_all_active && !g_calib_detect_dual_spi &&
+                           !g_calib_all_active &&
                            !s_calib_isolation_active;
     if (was_calibrating) {
         if (m1_calib_active) g_last_calib_m1_res = CALIB_RES_ABORTED;
@@ -1257,7 +1244,6 @@ void triggerGlobalEmergencyStop() {
     m1_calib_active = false;
     m2_calib_active = false;
     g_calib_all_active = false;
-    g_calib_detect_dual_spi = false;
     g_pending_esp_calib_mode = PENDING_CALIB_NONE;
     live_calib_progress = 0;
     s_calib_isolation_active = false;
@@ -1807,193 +1793,6 @@ void dumpConfigJSON() {
     Serial.println("]");
     Serial.println("}");
     Serial.println("[CONFIG_END]\n");
-}
-
-// ----------------------------------------------------------------------------
-// Automatic Motor Driver <-> Encoder Pair Detection & Dynamic SPI Linking
-// ----------------------------------------------------------------------------
-static float samplePhysicalEncoderMeanRad(const MT6816Sensor &enc, int samples = 16) {
-    float s_sin = 0.0f, s_cos = 0.0f;
-    for (int i = 0; i < samples; i++) {
-        float a = enc.getRawMechanicalAngle();
-        s_sin += sinf(a);
-        s_cos += cosf(a);
-        delayMicroseconds(100);
-    }
-    return normalizeAngleRad(atan2f(s_sin, s_cos));
-}
-
-struct DualSpiDetectGuard {
-    DualSpiDetectGuard() { g_calib_detect_dual_spi = true; }
-    ~DualSpiDetectGuard() { g_calib_detect_dual_spi = false; }
-};
-
-bool detectAndLinkEncoderPair(int motor_id,
-                              float align_voltage,
-                              int *out_detected_spi = nullptr,
-                              bool *out_stalled = nullptr,
-                              bool *out_pair_conflict = nullptr,
-                              int forbidden_spi = 0) {
-    if (out_detected_spi) *out_detected_spi = 0;
-    if (out_stalled) *out_stalled = false;
-    if (out_pair_conflict) *out_pair_conflict = false;
-
-    BLDCMotor &motor = (motor_id == 1) ? motor1 : motor2;
-    BLDCDriver3PWM &driver = (motor_id == 1) ? driver1 : driver2;
-    float hold_voltage = fminf(align_voltage, CALIB_HOLD_VOLTAGE);
-
-    Serial.print("[PAIR_DETECT_START]:M"); Serial.print(motor_id);
-    Serial.print(":V="); Serial.println(align_voltage, 2);
-
-    bool spi1_healthy = false;
-    bool spi2_healthy = false;
-    float start1 = 0.0f, mid1 = 0.0f, end1 = 0.0f;
-    float start2 = 0.0f, mid2 = 0.0f, end2 = 0.0f;
-
-    {
-        DualSpiDetectGuard dual_guard;
-        enc_spi1.resetErrors();
-        enc_spi2.resetErrors();
-
-        // Allow ~1,200 parallel dual-SPI reads at 20 kHz to settle health flags
-        if (safeDelayWithAbort(60)) {
-            motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-            return false;
-        }
-
-        spi1_healthy = enc_spi1.is_connected && !enc_spi1.last_no_mag &&
-                       enc_spi1.last_parity_ok && (enc_spi1.parity_errors < 50);
-        spi2_healthy = enc_spi2.is_connected && !enc_spi2.last_no_mag &&
-                       enc_spi2.last_parity_ok && (enc_spi2.parity_errors < 50);
-
-        if (!spi1_healthy && !spi2_healthy) {
-            Serial.print("[ERR]:PAIR_NO_ENCODER:M"); Serial.println(motor_id);
-            motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-            if (out_pair_conflict) *out_pair_conflict = true;
-            return false;
-        }
-
-        driver.enable();
-        motor.setPhaseVoltage(align_voltage, 0.0f, _3PI_2);
-        if (safeDelayWithAbort(120)) {
-            motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-            return false;
-        }
-        motor.setPhaseVoltage(hold_voltage, 0.0f, _3PI_2);
-        if (safeDelayWithAbort(200)) {
-            motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-            return false;
-        }
-
-        start1 = samplePhysicalEncoderMeanRad(enc_spi1);
-        start2 = samplePhysicalEncoderMeanRad(enc_spi2);
-
-        // Open-loop forward excitation: +2 electrical revolutions (~65.5 deg mech)
-        const int PROBE_STEPS = 160;
-        for (int step = 0; step <= PROBE_STEPS; step++) {
-            if (checkCalibrationAbort()) {
-                motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-                return false;
-            }
-            float el_ang = _3PI_2 + 2.0f * _2PI * ((float)step / (float)PROBE_STEPS);
-            motor.setPhaseVoltage(align_voltage, 0.0f, el_ang);
-            delayMicroseconds(2000);
-        }
-        motor.setPhaseVoltage(hold_voltage, 0.0f, _3PI_2 + 2.0f * _2PI);
-        if (safeDelayWithAbort(120)) {
-            motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-            return false;
-        }
-
-        mid1 = samplePhysicalEncoderMeanRad(enc_spi1);
-        mid2 = samplePhysicalEncoderMeanRad(enc_spi2);
-
-        // Open-loop return excitation: -2 electrical revolutions back to _3PI_2
-        for (int step = PROBE_STEPS; step >= 0; step--) {
-            if (checkCalibrationAbort()) {
-                motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-                return false;
-            }
-            float el_ang = _3PI_2 + 2.0f * _2PI * ((float)step / (float)PROBE_STEPS);
-            motor.setPhaseVoltage(align_voltage, 0.0f, el_ang);
-            delayMicroseconds(2000);
-        }
-        motor.setPhaseVoltage(hold_voltage, 0.0f, _3PI_2);
-        if (safeDelayWithAbort(120)) {
-            motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-            return false;
-        }
-
-        end1 = samplePhysicalEncoderMeanRad(enc_spi1);
-        end2 = samplePhysicalEncoderMeanRad(enc_spi2);
-        motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-    } // DualSpiDetectGuard exits here -> returns ISR to single-SPI isolation
-
-    float d1_fwd = wrapAngleRad(mid1 - start1);
-    float d1_rev = wrapAngleRad(end1 - mid1);
-    float d2_fwd = wrapAngleRad(mid2 - start2);
-    float d2_rev = wrapAngleRad(end2 - mid2);
-
-    // Require opposite-sign forward & return motion on the coupled encoder
-    float score1 = (spi1_healthy && (d1_fwd * d1_rev < 0.0f))
-                       ? fminf(fabsf(d1_fwd), fabsf(d1_rev))
-                       : 0.0f;
-    float score2 = (spi2_healthy && (d2_fwd * d2_rev < 0.0f))
-                       ? fminf(fabsf(d2_fwd), fabsf(d2_rev))
-                       : 0.0f;
-
-    float min_move_rad = (2.0f * _2PI / (float)MOTOR_POLE_PAIRS) * 0.25f; // ~16.4 deg for 11pp
-    bool moved1 = (score1 >= min_move_rad);
-    bool moved2 = (score2 >= min_move_rad);
-
-    int detected_spi = 0;
-    if (moved1 && (!moved2 || score1 > score2 * 3.0f)) {
-        detected_spi = 1;
-    } else if (moved2 && (!moved1 || score2 > score1 * 3.0f)) {
-        detected_spi = 2;
-    } else if (moved1 && moved2) {
-        Serial.print("[ERR]:PAIR_AMBIGUOUS:M"); Serial.print(motor_id);
-        Serial.print(":SPI1="); Serial.print(score1 * 57.2957795f, 1);
-        Serial.print(":SPI2="); Serial.println(score2 * 57.2957795f, 1);
-        if (out_pair_conflict) *out_pair_conflict = true;
-        return false;
-    } else {
-        Serial.print("[ERR]:PAIR_NO_MOTION:M"); Serial.print(motor_id);
-        Serial.print(":SPI1="); Serial.print(score1 * 57.2957795f, 1);
-        Serial.print(":SPI2="); Serial.println(score2 * 57.2957795f, 1);
-        if (out_stalled) *out_stalled = true;
-        return false;
-    }
-
-    if (forbidden_spi != 0 && detected_spi == forbidden_spi) {
-        Serial.print("[ERR]:PAIR_CONFLICT:M"); Serial.print(motor_id);
-        Serial.print(":CLAIMED_SPI"); Serial.println(detected_spi);
-        if (out_pair_conflict) *out_pair_conflict = true;
-        return false;
-    }
-
-    bool want_swapped = (motor_id == 1) ? (detected_spi == 2) : (detected_spi == 1);
-    if (want_swapped != g_encoders_swapped) {
-        applyEncoderMapping(want_swapped);
-        if (motor_id == 1) {
-            m2_calibrated = false;
-        } else {
-            m1_calibrated = false;
-        }
-    }
-
-    // Re-silence the uncoupled physical SPI encoder and settle single-SPI ISR on linked encoder
-    otherPhysicalEncoder(&motorEncoder(motor_id))->csHigh();
-    motorEncoder(motor_id).resetErrors();
-    motorEncoder(motor_id).clearVelocityBuffer();
-    if (safeDelayWithAbort(20)) return false;
-
-    if (out_detected_spi) *out_detected_spi = detected_spi;
-    Serial.print("[PAIR_LINKED]:M"); Serial.print(motor_id);
-    Serial.print("->SPI"); Serial.print(detected_spi);
-    Serial.print(" ("); Serial.print(want_swapped ? "SWAPPED" : "NORMAL");
-    Serial.print(") deg="); Serial.println(((detected_spi == 1) ? score1 : score2) * 57.2957795f, 1);
-    return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -2669,25 +2468,22 @@ bool runComprehensiveElectricalAlignment(int motor_id, float align_voltage, bool
 }
 
 // ----------------------------------------------------------------------------
-// Master Auto-Calibration Orchestrator (Auto Pair + 128-pt LUT + 11-Pole Zero)
+// Master Calibration Orchestrator (128-pt LUT + 11-Pole Zero) on the current,
+// manually selected motor <-> encoder mapping (ENC_SWAP / SET_ENC_MAP).
 // ----------------------------------------------------------------------------
 bool runMasterCalibrationSequence(int motor_id,
                                   float align_voltage,
-                                  int *out_detected_spi = nullptr,
-                                  int forbidden_spi = 0,
                                   bool update_idle_result = true) {
-    if (out_detected_spi) *out_detected_spi = 0;
     CalibrationIsolationGuard isolation_guard(motor_id);
     BLDCMotor &motor = (motor_id == 1) ? motor1 : motor2;
     BLDCDriver3PWM &driver = (motor_id == 1) ? driver1 : driver2;
     bool prev_enabled = (motor_id == 1) ? m1_enabled : m2_enabled;
 
-    auto setMotorRes = [&](uint8_t res, bool conflict) {
+    auto setMotorRes = [&](uint8_t res) {
         if (!update_idle_result) return;
         if (motor_id == 1) g_last_calib_m1_res = res;
         else g_last_calib_m2_res = res;
         g_last_calib_flash_saved = false;
-        g_last_calib_pair_conflict = conflict;
     };
 
     g_estop_active = false;
@@ -2695,60 +2491,11 @@ bool runMasterCalibrationSequence(int motor_id,
     live_calib_progress = 0;
     sendESP32Feedback();
 
-    // Pass 0: Auto-Detect & Link Coupled Motor Driver <-> SPI Encoder Pair
-    int detected_spi = 0;
-    bool pair_stalled = false;
-    bool pair_conflict = false;
     float effective_voltage = align_voltage;
 
-    bool pair_ok = detectAndLinkEncoderPair(motor_id, effective_voltage,
-                                            &detected_spi, &pair_stalled,
-                                            &pair_conflict, forbidden_spi);
-    if (g_estop_active) {
-        setMotorRes(CALIB_RES_ABORTED, false);
-        triggerGlobalEmergencyStop();
-        return false;
-    }
-
-    if (!pair_ok && pair_stalled && effective_voltage < CALIB_BOOST_VOLTAGE) {
-        Serial.print("[PAIR_BOOST]:M"); Serial.print(motor_id);
-        Serial.print(":V="); Serial.println(CALIB_BOOST_VOLTAGE, 2);
-        if (safeDelayWithAbort(300)) {
-            setMotorRes(CALIB_RES_ABORTED, false);
-            triggerGlobalEmergencyStop();
-            return false;
-        }
-        effective_voltage = CALIB_BOOST_VOLTAGE;
-        pair_ok = detectAndLinkEncoderPair(motor_id, effective_voltage,
-                                           &detected_spi, &pair_stalled,
-                                           &pair_conflict, forbidden_spi);
-        if (g_estop_active) {
-            setMotorRes(CALIB_RES_ABORTED, false);
-            triggerGlobalEmergencyStop();
-            return false;
-        }
-    }
-
-    if (!pair_ok) {
-        motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
-        if (g_estop_active) {
-            setMotorRes(CALIB_RES_ABORTED, false);
-            triggerGlobalEmergencyStop();
-        } else {
-            driver.disable();
-            digitalWrite((motor_id == 1) ? M1_EN : M2_EN, LOW);
-            live_calib_progress = 0;
-            if (pair_conflict) g_last_calib_pair_conflict = true;
-            setMotorRes(CALIB_RES_FAILED, pair_conflict);
-            Serial.print("[CALIB_FAILED]:M"); Serial.print(motor_id);
-            Serial.println(pair_conflict ? ":PAIR_CONFLICT" : ":PAIR_DETECT");
-        }
-        return false;
-    }
-    if (out_detected_spi) *out_detected_spi = detected_spi;
-
-    // Bind reference AFTER pair auto-detection linked the correct physical SPI encoder
     MT6816Sensor &encoder = motorEncoder(motor_id);
+    encoder.resetErrors();
+    encoder.clearVelocityBuffer();
     encoder.clearLUT();
 
     bool calib_stalled = false;
@@ -2757,7 +2504,7 @@ bool runMasterCalibrationSequence(int motor_id,
     bool lut_ok = runSteppedLUTSweepSinglePass(motor_id, effective_voltage, &calib_stalled);
 
     if (g_estop_active) {
-        setMotorRes(CALIB_RES_ABORTED, false);
+        setMotorRes(CALIB_RES_ABORTED);
         triggerGlobalEmergencyStop();
         return false;
     }
@@ -2767,14 +2514,14 @@ bool runMasterCalibrationSequence(int motor_id,
         Serial.print("[CALIB_BOOST]:M"); Serial.print(motor_id);
         Serial.print(":V="); Serial.println(CALIB_BOOST_VOLTAGE, 2);
         if (safeDelayWithAbort(400)) {
-            setMotorRes(CALIB_RES_ABORTED, false);
+            setMotorRes(CALIB_RES_ABORTED);
             triggerGlobalEmergencyStop();
             return false;
         }
         effective_voltage = CALIB_BOOST_VOLTAGE;
         lut_ok = runSteppedLUTSweepSinglePass(motor_id, effective_voltage, &calib_stalled);
         if (g_estop_active) {
-            setMotorRes(CALIB_RES_ABORTED, false);
+            setMotorRes(CALIB_RES_ABORTED);
             triggerGlobalEmergencyStop();
             return false;
         }
@@ -2783,13 +2530,13 @@ bool runMasterCalibrationSequence(int motor_id,
     if (!lut_ok) {
         motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
         if (g_estop_active) {
-            setMotorRes(CALIB_RES_ABORTED, false);
+            setMotorRes(CALIB_RES_ABORTED);
             triggerGlobalEmergencyStop();
         } else {
             driver.disable();
             digitalWrite((motor_id == 1) ? M1_EN : M2_EN, LOW);
             live_calib_progress = 0;
-            setMotorRes(CALIB_RES_FAILED, false);
+            setMotorRes(CALIB_RES_FAILED);
             Serial.print("[CALIB_FAILED]:M"); Serial.print(motor_id);
             Serial.println(calib_stalled ? ":STALL" : ":REJECT");
         }
@@ -2801,7 +2548,7 @@ bool runMasterCalibrationSequence(int motor_id,
     for (int sec = CALIB_COOLDOWN_PAUSE_SEC; sec > 0; sec--) {
         Serial.print("Coil cool-down: "); Serial.print(sec); Serial.println("s remaining...");
         if (safeDelayWithAbort(1000)) {
-            setMotorRes(CALIB_RES_ABORTED, false);
+            setMotorRes(CALIB_RES_ABORTED);
             triggerGlobalEmergencyStop();
             return false;
         }
@@ -2811,7 +2558,7 @@ bool runMasterCalibrationSequence(int motor_id,
     bool align_stalled = false;
     bool align_ok = runComprehensiveElectricalAlignment(motor_id, effective_voltage, &align_stalled);
     if (g_estop_active) {
-        setMotorRes(CALIB_RES_ABORTED, false);
+        setMotorRes(CALIB_RES_ABORTED);
         triggerGlobalEmergencyStop();
         return false;
     }
@@ -2819,13 +2566,13 @@ bool runMasterCalibrationSequence(int motor_id,
     if (!align_ok) {
         motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
         if (g_estop_active) {
-            setMotorRes(CALIB_RES_ABORTED, false);
+            setMotorRes(CALIB_RES_ABORTED);
             triggerGlobalEmergencyStop();
         } else {
             driver.disable();
             digitalWrite((motor_id == 1) ? M1_EN : M2_EN, LOW);
             live_calib_progress = 0;
-            setMotorRes(CALIB_RES_FAILED, false);
+            setMotorRes(CALIB_RES_FAILED);
             Serial.print("[CALIB_FAILED]:M"); Serial.print(motor_id);
             Serial.println(align_stalled ? ":ALIGN_STALL" : ":ALIGN_REJECT");
         }
@@ -2848,7 +2595,7 @@ bool runMasterCalibrationSequence(int motor_id,
         digitalWrite((motor_id == 1) ? M1_EN : M2_EN, LOW);
     }
 
-    setMotorRes(CALIB_RES_OK, false);
+    setMotorRes(CALIB_RES_OK);
     Serial.print("[CALIB_CERTIFIED]:M"); Serial.println(motor_id);
     return true;
 }
@@ -2856,7 +2603,7 @@ bool runMasterCalibrationSequence(int motor_id,
 // ----------------------------------------------------------------------------
 // Sequential Dual-Motor Calibration Orchestrator (M1 -> M2 + Auto Flash Save)
 // Runs strictly one motor at a time on this STM32 so each motor gets full
-// electrical & SPI isolation, auto-links driver/encoder pairs, and persists.
+// electrical & SPI isolation, using the manual encoder mapping, and persists.
 // ----------------------------------------------------------------------------
 bool runDualMotorCalibrationSequence(float v1, float v2) {
     if (v1 <= 0.0f) v1 = CALIB_ALIGN_VOLTAGE;
@@ -2867,7 +2614,6 @@ bool runDualMotorCalibrationSequence(float v1, float v2) {
     g_last_calib_m1_res = CALIB_RES_IDLE;
     g_last_calib_m2_res = CALIB_RES_IDLE;
     g_last_calib_flash_saved = false;
-    g_last_calib_pair_conflict = false;
     g_live_calib_motor = 1;
     live_calib_progress = 0;
     sendESP32Feedback();
@@ -2875,9 +2621,8 @@ bool runDualMotorCalibrationSequence(float v1, float v2) {
     Serial.print("[CALIB_ALL_START]:V1="); Serial.print(v1, 2);
     Serial.print(":V2="); Serial.println(v2, 2);
 
-    // 1. Calibrate Motor 1 (with auto encoder-pair detection)
-    int m1_spi = 0;
-    bool m1_ok = runMasterCalibrationSequence(1, v1, &m1_spi, 0, false);
+    // 1. Calibrate Motor 1
+    bool m1_ok = runMasterCalibrationSequence(1, v1, false);
     if (g_estop_active) {
         g_last_calib_m1_res = CALIB_RES_ABORTED;
         g_last_calib_m2_res = CALIB_RES_ABORTED;
@@ -2899,10 +2644,8 @@ bool runDualMotorCalibrationSequence(float v1, float v2) {
         return false;
     }
 
-    // 2. Calibrate Motor 2 (auto encoder-pair detection, verified distinct from M1's SPI)
-    int m2_spi = 0;
-    int forbidden_spi = m1_ok ? m1_spi : 0;
-    bool m2_ok = runMasterCalibrationSequence(2, v2, &m2_spi, forbidden_spi, false);
+    // 2. Calibrate Motor 2
+    bool m2_ok = runMasterCalibrationSequence(2, v2, false);
     if (g_estop_active) {
         g_last_calib_m2_res = CALIB_RES_ABORTED;
         g_calib_all_active = false;
@@ -2929,6 +2672,27 @@ bool runDualMotorCalibrationSequence(float v1, float v2) {
     Serial.print(":MAP="); Serial.print(g_encoders_swapped ? "SWAPPED(M1=SPI2,M2=SPI1)" : "NORMAL(M1=SPI1,M2=SPI2)");
     Serial.print(":FLASH="); Serial.println(flash_ok ? "SAVED" : "NOT_SAVED");
     return m1_ok && m2_ok;
+}
+
+// ----------------------------------------------------------------------------
+// Manual Motor Driver <-> Encoder Pairing
+// The zero electric angle and sensor direction belong to a specific motor+encoder
+// pair, so changing the mapping marks both motors uncalibrated until Calibrate All
+// runs again (which also saves the new mapping to flash). The LUT stays with its
+// physical encoder object and remains valid.
+// ----------------------------------------------------------------------------
+void setEncoderMappingManual(bool swapped) {
+    if (swapped != g_encoders_swapped) {
+        disableBothDrivers();
+        applyEncoderMapping(swapped);
+        m1_calibrated = false;
+        m2_calibrated = false;
+        g_last_calib_m1_res = CALIB_RES_IDLE;
+        g_last_calib_m2_res = CALIB_RES_IDLE;
+        g_last_calib_flash_saved = false;
+        Serial.println(">>> Encoder mapping changed: recalibrate both motors (Calibrate All saves it to flash)");
+    }
+    Serial.print("[ENC_MAP]:"); Serial.println(g_encoders_swapped ? "SWAPPED(M1=SPI2,M2=SPI1)" : "NORMAL(M1=SPI1,M2=SPI2)");
 }
 
 // ----------------------------------------------------------------------------
@@ -3346,6 +3110,17 @@ void processCommand(const char *cmd) {
     if (strcasecmp(cmd, "R1") == 0 || strcasecmp(cmd, "RESET 1") == 0 || strcasecmp(cmd, "RESET1") == 0) { resetDefaults(1); return; }
     if (strcasecmp(cmd, "R2") == 0 || strcasecmp(cmd, "RESET 2") == 0 || strcasecmp(cmd, "RESET2") == 0) { resetDefaults(2); return; }
     if (strcasecmp(cmd, "R") == 0 || strcasecmp(cmd, "RESET") == 0 || strcasecmp(cmd, "CLR") == 0 || strcasecmp(cmd, "CLEAR") == 0) { resetDefaults(0); return; }
+    // Manual encoder pairing: 'ENC_SWAP 0' (M1->SPI1, M2->SPI2) | 'ENC_SWAP 1' (M1->SPI2, M2->SPI1)
+    if (strncasecmp(cmd, "ENC_SWAP", 8) == 0) {
+        const char *p = skip_ws(cmd + 8);
+        if (*p == '0' || *p == '1') {
+            setEncoderMappingManual(*p == '1');
+        } else {
+            Serial.print("[ENC_MAP]:"); Serial.println(g_encoders_swapped ? "SWAPPED(M1=SPI2,M2=SPI1)" : "NORMAL(M1=SPI1,M2=SPI2)");
+        }
+        return;
+    }
+
     if (strcasecmp(cmd, "RESET_ERRORS") == 0 || strcasecmp(cmd, "CLEAR_ERRORS") == 0 || strcasecmp(cmd, "ENC_RESET") == 0) {
         enc_spi1.resetErrors();
         enc_spi2.resetErrors();
@@ -4311,6 +4086,13 @@ void processESP32Link() {
                         case STM32_CMD_SAVE_FLASH:
                             if (!calib_busy) {
                                 saveConfigToFlash();
+                            }
+                            break;
+
+                        case STM32_CMD_SET_ENC_MAP:
+                            if (!calib_busy) {
+                                have_latest_drive = false;
+                                setEncoderMappingManual(pkt->param1 > 0.5f);
                             }
                             break;
 

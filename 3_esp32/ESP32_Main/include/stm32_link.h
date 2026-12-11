@@ -2,7 +2,21 @@
 #define STM32_LINK_H
 
 #include <Arduino.h>
+#include <atomic>
 #include "config.h"
+
+// Wheel map byte: bit0 = front L/R swapped (FL <- front M2), bit1 = rear L/R swapped
+// (RL <- rear M2), bits 4..7 = STM32 channel 0..3 reversed
+// (channel 0 = front M1, 1 = front M2, 2 = rear M1, 3 = rear M2).
+#define WHEEL_MAP_FRONT_SWAP   (1u << 0)
+#define WHEEL_MAP_REAR_SWAP    (1u << 1)
+#define WHEEL_MAP_CH_REV(ch)   (1u << (4 + (ch)))
+#define WHEEL_MAP_VALID_MASK   (0xF3u)
+#define WHEEL_MAP_DEFAULT                                  \
+    ((uint8_t)(((WHEEL_SIGN_FL < 0.0f) ? WHEEL_MAP_CH_REV(0) : 0u) | \
+               ((WHEEL_SIGN_FR < 0.0f) ? WHEEL_MAP_CH_REV(1) : 0u) | \
+               ((WHEEL_SIGN_RL < 0.0f) ? WHEEL_MAP_CH_REV(2) : 0u) | \
+               ((WHEEL_SIGN_RR < 0.0f) ? WHEEL_MAP_CH_REV(3) : 0u)))
 
 struct STM32WheelCmd {
     float rpm;
@@ -38,6 +52,7 @@ public:
     void disableDrivers() { sendPacket(STM32_CMD_DISABLE); }
     void disableMotor(int motor_id) { sendPacket(motor_id == 1 ? STM32_CMD_DISABLE_M1 : STM32_CMD_DISABLE_M2); }
     void setPID(float kp, float ki) { sendPacket(STM32_CMD_SET_PID, kp, ki); }
+    void setEncoderMap(bool swapped) { sendPacket(STM32_CMD_SET_ENC_MAP, swapped ? 1.0f : 0.0f, 0.0f); }
     void startCalibration(int motor_id, float align_voltage = 4.0f) {
         sendPacket(motor_id == 1 ? STM32_CMD_CALIB_M1 : STM32_CMD_CALIB_M2, align_voltage, 0.0f);
     }
@@ -96,7 +111,20 @@ public:
         int rear_tx  = STM32_2_UART_TX_PIN
     );
 
-    // 400 Hz Synchronized Drive Dispatch
+    // Wheel map (see WHEEL_MAP_* above). Wheel index: 0 = FL, 1 = FR, 2 = RL, 3 = RR.
+    void setWheelMap(uint8_t map) { wheel_map_.store((uint8_t)(map & WHEEL_MAP_VALID_MASK), std::memory_order_release); }
+    uint8_t getWheelMap() const { return wheel_map_.load(std::memory_order_acquire); }
+    int wheelChannel(int wheel) const { return wheelChannel(wheel, getWheelMap()); }
+    static int wheelChannel(int wheel, uint8_t map);
+    float channelSign(int ch) const { return (getWheelMap() & WHEEL_MAP_CH_REV(ch)) ? -1.0f : 1.0f; }
+
+    // Per-wheel view of the mapped STM32 channel (RPM is signed: + = chassis forward)
+    float getWheelRPM(int wheel) const;
+    bool isWheelEnabled(int wheel) const;
+    bool isWheelFault(int wheel) const;
+    bool isWheelEncOk(int wheel) const;
+
+    // 400 Hz Synchronized Drive Dispatch (wheel-frame commands; mapped + signed here)
     void sendDrive(float fl_rpm, float fr_rpm, float rl_rpm, float rr_rpm);
     void sendDriveTorque(const STM32WheelCmd &fl,
                          const STM32WheelCmd &fr,
@@ -117,13 +145,14 @@ public:
     void startCalibration(uint8_t axle, int motor_id, float align_voltage = 4.0f);
     void startCalibrationAll(float v_fl = 4.0f, float v_fr = 4.0f,
                              float v_rl = 4.0f, float v_rr = 4.0f);
+    void setEncoderMap(uint8_t axle, bool swapped); // axle: 1 = front, 2 = rear
 
     bool update();
 
-    float getFL_RPM() const { return front_.getM1RPM(); }
-    float getFR_RPM() const { return front_.getM2RPM(); }
-    float getRL_RPM() const { return rear_.getM1RPM(); }
-    float getRR_RPM() const { return rear_.getM2RPM(); }
+    float getFL_RPM() const { return getWheelRPM(0); }
+    float getFR_RPM() const { return getWheelRPM(1); }
+    float getRL_RPM() const { return getWheelRPM(2); }
+    float getRR_RPM() const { return getWheelRPM(3); }
 
     bool isFrontConnected() const { return front_.isConnected(); }
     bool isRearConnected() const { return rear_.isConnected(); }
@@ -138,6 +167,9 @@ private:
     HardwareSerial serial_rear_;
     STM32Channel front_;
     STM32Channel rear_;
+    std::atomic<uint8_t> wheel_map_{WHEEL_MAP_DEFAULT};
+
+    const STM32Channel &channelAxle(int ch) const { return (ch < 2) ? front_ : rear_; }
 };
 
 #endif // STM32_LINK_H

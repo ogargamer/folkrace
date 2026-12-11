@@ -792,6 +792,21 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 v_rl = float(data.get("v_rl", base_v))
                 v_rr = float(data.get("v_rr", base_v))
                 cmd_str = f"CALIB_ALL {v_fl:.1f} {v_fr:.1f} {v_rl:.1f} {v_rr:.1f}\n"
+            elif action in ("lr_swap", "enc_swap"):
+                axle = str(data.get("axle", "")).upper()[:1]
+                if axle not in ("F", "R"):
+                    self._send_json({"error": "axle must be F or R"}, 400)
+                    return
+                swapped = 1 if data.get("swapped") else 0
+                verb = "LR_SWAP" if action == "lr_swap" else "ENC_SWAP"
+                cmd_str = f"{verb} {axle} {swapped}\n"
+            elif action == "wheel_sign":
+                wheel = str(data.get("wheel", "")).upper()
+                if wheel not in ("FL", "FR", "RL", "RR"):
+                    self._send_json({"error": "wheel must be FL, FR, RL or RR"}, 400)
+                    return
+                sign = -1 if int(data.get("sign", 1)) < 0 else 1
+                cmd_str = f"WSIGN {wheel} {sign}\n"
             elif action == "save":
                 cmd_str = "SAVE\n"
             elif action == "dfu":

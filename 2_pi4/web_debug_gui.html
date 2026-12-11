@@ -534,6 +534,30 @@
     }
 
     /* Master Action Bar */
+    .wheel-map-bar {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      background: var(--card-bg);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      padding: 6px 12px;
+      align-items: center;
+      flex-shrink: 0;
+      font-size: 11px;
+    }
+
+    .wheel-map-axle {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .wheel-map-state {
+      font-family: Consolas, monospace;
+      color: var(--text-secondary);
+    }
+
     .motor-action-bar {
       display: flex;
       gap: 8px;
@@ -1199,7 +1223,7 @@
       <button class="btn-motor-action btn-disarm" onclick="enableMotors(false)">🚫 DISABLE</button>
       <button class="btn-motor-action btn-query" onclick="queryStatus()">📋 QUERY STATUS</button>
       <button class="btn-motor-action btn-calib-all" id="btnCalibAll" onclick="calibrateAllMotors()"
-        title="Command Front and Rear STM32s to calibrate M1 then M2 one by one (one motor per STM at once), auto-detect &amp; link motor/encoder pairs, and save to Flash">🎯 CALIBRATE ALL</button>
+        title="Command Front and Rear STM32s to calibrate M1 then M2 one by one (one motor per STM at once) using the encoder pairing selected below, and save to Flash">🎯 CALIBRATE ALL</button>
       <button class="btn-motor-action btn-save" onclick="saveFlash()">💾 SAVE FLASH</button>
       <button class="btn-motor-action btn-bench" id="btnBenchToggle" onclick="toggleFakeData()">🧪 FAKE DATA:
         OFF</button>
@@ -1212,6 +1236,28 @@
         ready</span>
     </div>
 
+    <!-- Manual Wheel / Motor / Encoder Mapping -->
+    <div class="wheel-map-bar">
+      <span style="font-weight:700;color:var(--text-primary);">WHEEL MAPPING</span>
+      <div class="wheel-map-axle">
+        <span style="color:var(--text-secondary);">Front:</span>
+        <button class="btn-preset" onclick="toggleLrSwap('F')"
+          title="Swap which front STM32 motor (M1/M2) drives the left and right wheel. Saved in ESP32 NVS.">⇄ FL/FR</button>
+        <button class="btn-preset" onclick="toggleEncSwap('F')"
+          title="Swap the front STM32 motor driver &lt;-&gt; encoder pairing. Both front motors must be recalibrated afterwards (Calibrate All saves it).">⇄ Encoders</button>
+        <span class="wheel-map-state" id="wheelMapFront">—</span>
+      </div>
+      <div class="wheel-map-axle">
+        <span style="color:var(--text-secondary);">Rear:</span>
+        <button class="btn-preset" onclick="toggleLrSwap('R')"
+          title="Swap which rear STM32 motor (M1/M2) drives the left and right wheel. Saved in ESP32 NVS.">⇄ RL/RR</button>
+        <button class="btn-preset" onclick="toggleEncSwap('R')"
+          title="Swap the rear STM32 motor driver &lt;-&gt; encoder pairing. Both rear motors must be recalibrated afterwards (Calibrate All saves it).">⇄ Encoders</button>
+        <span class="wheel-map-state" id="wheelMapRear">—</span>
+      </div>
+      <span style="color:var(--text-secondary);margin-left:auto;">Roll forward by hand: every wheel should read +RPM (use ⇅ Dir on a card if not)</span>
+    </div>
+
     <!-- Main Body Split -->
     <div class="motor-body">
       <!-- Left Column: 4-Wheel Motor Grid & Live Oscilloscope -->
@@ -1222,7 +1268,7 @@
           <div class="motor-card" id="cardFL">
             <div class="motor-card-header">
               <span style="color:var(--accent-cyan);">🏎️ FRONT-LEFT (FL)</span>
-              <span style="color:var(--text-secondary);font-size:10px;">Axle 1 (Front) | M1</span>
+              <span id="mFL_hwLabel" style="color:var(--text-secondary);font-size:10px;">Axle 1 (Front) | M1</span>
             </div>
             <div class="motor-rpm-hero">
               <div class="motor-rpm-large"><span id="mFL_rpmAct" style="color:var(--accent-cyan);">0</span> <small
@@ -1237,7 +1283,9 @@
               <div>Stall Warn: <span id="mFL_stall" style="color:var(--text-secondary);">NONE</span></div>
             </div>
             <div class="motor-calib-row">
-              <button class="btn-preset" style="max-width:85px;" onclick="calibrateMotor(1, 1)">Calib M1</button>
+              <button class="btn-preset" style="max-width:85px;" id="mFL_calibBtn" onclick="calibrateWheel('FL')">Calib M1</button>
+              <button class="btn-preset" style="max-width:60px;" id="mFL_dirBtn" onclick="flipWheelDir('FL')"
+                title="Reverse the direction of the motor behind this wheel (saved in ESP32 NVS)">⇅ Dir</button>
               <input id="calibVolt_1_1" type="number" step="0.5" value="4.0"
                 style="width:42px;background:#090c10;border:1px solid #30363d;color:#fff;padding:2px;font-size:10px;border-radius:3px;">
               <span style="font-size:9px;color:var(--text-secondary);">V</span>
@@ -1251,7 +1299,7 @@
           <div class="motor-card" id="cardFR">
             <div class="motor-card-header">
               <span style="color:var(--accent-gold);">🏎️ FRONT-RIGHT (FR)</span>
-              <span style="color:var(--text-secondary);font-size:10px;">Axle 1 (Front) | M2</span>
+              <span id="mFR_hwLabel" style="color:var(--text-secondary);font-size:10px;">Axle 1 (Front) | M2</span>
             </div>
             <div class="motor-rpm-hero">
               <div class="motor-rpm-large"><span id="mFR_rpmAct" style="color:var(--accent-gold);">0</span> <small
@@ -1266,7 +1314,9 @@
               <div>Stall Warn: <span id="mFR_stall" style="color:var(--text-secondary);">NONE</span></div>
             </div>
             <div class="motor-calib-row">
-              <button class="btn-preset" style="max-width:85px;" onclick="calibrateMotor(1, 2)">Calib M2</button>
+              <button class="btn-preset" style="max-width:85px;" id="mFR_calibBtn" onclick="calibrateWheel('FR')">Calib M2</button>
+              <button class="btn-preset" style="max-width:60px;" id="mFR_dirBtn" onclick="flipWheelDir('FR')"
+                title="Reverse the direction of the motor behind this wheel (saved in ESP32 NVS)">⇅ Dir</button>
               <input id="calibVolt_1_2" type="number" step="0.5" value="4.0"
                 style="width:42px;background:#090c10;border:1px solid #30363d;color:#fff;padding:2px;font-size:10px;border-radius:3px;">
               <span style="font-size:9px;color:var(--text-secondary);">V</span>
@@ -1280,7 +1330,7 @@
           <div class="motor-card" id="cardRL">
             <div class="motor-card-header">
               <span style="color:var(--accent-purple);">🏎️ REAR-LEFT (RL)</span>
-              <span style="color:var(--text-secondary);font-size:10px;">Axle 2 (Rear) | M1</span>
+              <span id="mRL_hwLabel" style="color:var(--text-secondary);font-size:10px;">Axle 2 (Rear) | M1</span>
             </div>
             <div class="motor-rpm-hero">
               <div class="motor-rpm-large"><span id="mRL_rpmAct" style="color:var(--accent-purple);">0</span> <small
@@ -1295,7 +1345,9 @@
               <div>Stall Warn: <span id="mRL_stall" style="color:var(--text-secondary);">NONE</span></div>
             </div>
             <div class="motor-calib-row">
-              <button class="btn-preset" style="max-width:85px;" onclick="calibrateMotor(2, 1)">Calib M1</button>
+              <button class="btn-preset" style="max-width:85px;" id="mRL_calibBtn" onclick="calibrateWheel('RL')">Calib M1</button>
+              <button class="btn-preset" style="max-width:60px;" id="mRL_dirBtn" onclick="flipWheelDir('RL')"
+                title="Reverse the direction of the motor behind this wheel (saved in ESP32 NVS)">⇅ Dir</button>
               <input id="calibVolt_2_1" type="number" step="0.5" value="4.0"
                 style="width:42px;background:#090c10;border:1px solid #30363d;color:#fff;padding:2px;font-size:10px;border-radius:3px;">
               <span style="font-size:9px;color:var(--text-secondary);">V</span>
@@ -1309,7 +1361,7 @@
           <div class="motor-card" id="cardRR">
             <div class="motor-card-header">
               <span style="color:var(--accent-green);">🏎️ REAR-RIGHT (RR)</span>
-              <span style="color:var(--text-secondary);font-size:10px;">Axle 2 (Rear) | M2</span>
+              <span id="mRR_hwLabel" style="color:var(--text-secondary);font-size:10px;">Axle 2 (Rear) | M2</span>
             </div>
             <div class="motor-rpm-hero">
               <div class="motor-rpm-large"><span id="mRR_rpmAct" style="color:var(--accent-green);">0</span> <small
@@ -1324,7 +1376,9 @@
               <div>Stall Warn: <span id="mRR_stall" style="color:var(--text-secondary);">NONE</span></div>
             </div>
             <div class="motor-calib-row">
-              <button class="btn-preset" style="max-width:85px;" onclick="calibrateMotor(2, 2)">Calib M2</button>
+              <button class="btn-preset" style="max-width:85px;" id="mRR_calibBtn" onclick="calibrateWheel('RR')">Calib M2</button>
+              <button class="btn-preset" style="max-width:60px;" id="mRR_dirBtn" onclick="flipWheelDir('RR')"
+                title="Reverse the direction of the motor behind this wheel (saved in ESP32 NVS)">⇅ Dir</button>
               <input id="calibVolt_2_2" type="number" step="0.5" value="4.0"
                 style="width:42px;background:#090c10;border:1px solid #30363d;color:#fff;padding:2px;font-size:10px;border-radius:3px;">
               <span style="font-size:9px;color:var(--text-secondary);">V</span>
@@ -4176,25 +4230,121 @@
       executeButtonCommand(null, { action: "pid", kp: kp, ki: ki });
     }
 
-    function calibrateMotor(axle, motor) {
-      const voltInput = document.getElementById(`calibVolt_${axle}_${motor}`);
-      const voltage = voltInput ? parseFloat(voltInput.value) || 4.0 : 4.0;
+    // ---- Manual wheel / motor / encoder mapping (ESP32 wheel map + STM32 encoder pairing) ----
+    const WHEEL_CARD_INPUT = { FL: "calibVolt_1_1", FR: "calibVolt_1_2", RL: "calibVolt_2_1", RR: "calibVolt_2_2" };
+    window._stmAxles = { front: null, rear: null };
+
+    // Which STM32 motor (1/2) currently drives a wheel, from live telemetry (defaults: left=M1, right=M2)
+    function wheelMotor(wheel) {
+      const axleObj = wheel[0] === "F" ? window._stmAxles.front : window._stmAxles.rear;
+      const isLeft = wheel[1] === "L";
+      if (axleObj && axleObj.wheel_map_known) return isLeft ? axleObj.left_motor : axleObj.right_motor;
+      return isLeft ? 1 : 2;
+    }
+
+    function wheelVoltage(wheel) {
+      const el = document.getElementById(WHEEL_CARD_INPUT[wheel]);
+      return el ? (parseFloat(el.value) || 4.0) : 4.0;
+    }
+
+    function calibrateWheel(wheel) {
+      calibrateMotor(wheel[0] === "F" ? 1 : 2, wheelMotor(wheel), wheelVoltage(wheel), wheel);
+    }
+
+    function calibrateMotor(axle, motor, voltage, wheel) {
+      if (voltage === undefined) {
+        const voltInput = document.getElementById(`calibVolt_${axle}_${motor}`);
+        voltage = voltInput ? parseFloat(voltInput.value) || 4.0 : 4.0;
+      }
       const axleName = axle === 1 ? "Front" : (axle === 2 ? "Rear" : "Both");
-      appendMcuConsole(`>>> Starting calibration on ${axleName} STM32, Motor ${motor} @ ${voltage.toFixed(1)}V (auto encoder pair detect)...`);
+      const wheelTag = wheel ? ` (${wheel})` : "";
+      appendMcuConsole(`>>> Starting calibration on ${axleName} STM32, Motor ${motor}${wheelTag} @ ${voltage.toFixed(1)}V...`);
       executeButtonCommand(null, { action: "calib", axle: axle, motor: motor, voltage: voltage });
     }
 
+    function axleWheelMapKnown(axleKey) {
+      const a = window._stmAxles[axleKey === "F" ? "front" : "rear"];
+      if (!a || !a.wheel_map_known) {
+        appendMcuConsole("[ERROR] Wheel map unknown: ESP32 firmware without wheel map support, or no STM32 telemetry yet.");
+        return null;
+      }
+      return a;
+    }
+
+    function toggleLrSwap(axleKey) {
+      const a = axleWheelMapKnown(axleKey);
+      if (!a) return;
+      const next = !a.lr_swapped;
+      const pair = axleKey === "F" ? "FL/FR" : "RL/RR";
+      appendMcuConsole(`>>> ${pair} ${next ? "SWAPPED" : "NORMAL"}: left wheel <- M${next ? 2 : 1}, right wheel <- M${next ? 1 : 2} (drive stopped)`);
+      executeButtonCommand(null, { action: "lr_swap", axle: axleKey, swapped: next });
+    }
+
+    function toggleEncSwap(axleKey) {
+      const a = window._stmAxles[axleKey === "F" ? "front" : "rear"];
+      const axleName = axleKey === "F" ? "front" : "rear";
+      const next = !(a && a.encoders_swapped);
+      const desc = next ? "SWAPPED (M1=SPI2, M2=SPI1)" : "NORMAL (M1=SPI1, M2=SPI2)";
+      if (!confirm(`Set ${axleName} STM32 encoder pairing to ${desc}?\n\nBoth ${axleName} motors lose their calibration and must be recalibrated (Calibrate All saves the new pairing to flash).`)) return;
+      appendMcuConsole(`>>> ${axleName} encoder pairing -> ${desc}. Recalibrate this axle next.`);
+      executeButtonCommand(null, { action: "enc_swap", axle: axleKey, swapped: next });
+    }
+
+    function flipWheelDir(wheel) {
+      const a = axleWheelMapKnown(wheel[0]);
+      if (!a) return;
+      const motor = wheelMotor(wheel);
+      const reversed = motor === 1 ? a.m1_reversed : a.m2_reversed;
+      const nextSign = reversed ? 1 : -1;
+      appendMcuConsole(`>>> ${wheel} (M${motor}) direction -> ${nextSign > 0 ? "+1" : "-1 (reversed)"} (drive stopped)`);
+      executeButtonCommand(null, { action: "wheel_sign", wheel: wheel, sign: nextSign });
+    }
+
+    function renderWheelMap() {
+      const fmt = (a, key) => {
+        if (!a || !a.online) return "OFFLINE";
+        const enc = a.has_structured_idle ? (a.encoders_swapped ? "ENC SWAP (M1=SPI2)" : "ENC normal (M1=SPI1)") : "ENC ?";
+        if (!a.wheel_map_known) return `${enc} · wheel map: update ESP32`;
+        const sgn = (m) => ((m === 1 ? a.m1_reversed : a.m2_reversed) ? "−" : "+");
+        const l = key === "F" ? "FL" : "RL";
+        const r = key === "F" ? "FR" : "RR";
+        return `${l}=M${a.left_motor}(${sgn(a.left_motor)}) ${r}=M${a.right_motor}(${sgn(a.right_motor)})${a.lr_swapped ? " SWAPPED" : ""} · ${enc}`;
+      };
+      const ef = document.getElementById("wheelMapFront");
+      const er = document.getElementById("wheelMapRear");
+      if (ef) {
+        ef.innerText = fmt(window._stmAxles.front, "F");
+        ef.style.color = (window._stmAxles.front && window._stmAxles.front.lr_swapped) ? "var(--accent-gold)" : "var(--text-secondary)";
+      }
+      if (er) {
+        er.innerText = fmt(window._stmAxles.rear, "R");
+        er.style.color = (window._stmAxles.rear && window._stmAxles.rear.lr_swapped) ? "var(--accent-gold)" : "var(--text-secondary)";
+      }
+      for (const w of ["FL", "FR", "RL", "RR"]) {
+        const a = w[0] === "F" ? window._stmAxles.front : window._stmAxles.rear;
+        const m = wheelMotor(w);
+        const lbl = document.getElementById(`m${w}_hwLabel`);
+        if (lbl) {
+          const rev = a && a.wheel_map_known && (m === 1 ? a.m1_reversed : a.m2_reversed);
+          lbl.innerText = `${w[0] === "F" ? "Axle 1 (Front)" : "Axle 2 (Rear)"} | M${m}${a && a.wheel_map_known ? (rev ? " (−)" : " (+)") : ""}`;
+        }
+        const btn = document.getElementById(`m${w}_calibBtn`);
+        if (btn) btn.innerText = `Calib M${m}`;
+      }
+    }
+
     function calibrateAllMotors() {
-      const vFL = parseFloat(document.getElementById("calibVolt_1_1")?.value) || 4.0;
-      const vFR = parseFloat(document.getElementById("calibVolt_1_2")?.value) || 4.0;
-      const vRL = parseFloat(document.getElementById("calibVolt_2_1")?.value) || 4.0;
-      const vRR = parseFloat(document.getElementById("calibVolt_2_2")?.value) || 4.0;
+      // ESP32 CALIB_ALL takes per-motor voltages (front M1, front M2, rear M1, rear M2)
+      const vFL = wheelMotor("FL") === 1 ? wheelVoltage("FL") : wheelVoltage("FR");
+      const vFR = wheelMotor("FL") === 1 ? wheelVoltage("FR") : wheelVoltage("FL");
+      const vRL = wheelMotor("RL") === 1 ? wheelVoltage("RL") : wheelVoltage("RR");
+      const vRR = wheelMotor("RL") === 1 ? wheelVoltage("RR") : wheelVoltage("RL");
       document.getElementById("throttleSlider").value = 0.0;
       document.getElementById("throttleVal").innerText = "0.00 m/s";
       stopManualKeepaliveAndZero();
       appendMcuConsole(
-        `>>> Starting Calibrate All on Front & Rear STM32s (M1->M2 per STM, auto encoder pairing & flash save): ` +
-        `FL=${vFL.toFixed(1)}V FR=${vFR.toFixed(1)}V RL=${vRL.toFixed(1)}V RR=${vRR.toFixed(1)}V...`
+        `>>> Starting Calibrate All on Front & Rear STM32s (M1->M2 per STM, current encoder pairing, flash save): ` +
+        `F.M1=${vFL.toFixed(1)}V F.M2=${vFR.toFixed(1)}V R.M1=${vRL.toFixed(1)}V R.M2=${vRR.toFixed(1)}V...`
       );
       executeButtonCommand(null, {
         action: "calib_all",
@@ -4415,10 +4565,12 @@
 
         const fAxle = stmTelem.front;
         const rAxle = stmTelem.rear;
-        updateWheelCard("FL", fAxle, 1);
-        updateWheelCard("FR", fAxle, 2);
-        updateWheelCard("RL", rAxle, 1);
-        updateWheelCard("RR", rAxle, 2);
+        window._stmAxles = { front: fAxle || null, rear: rAxle || null };
+        updateWheelCard("FL", fAxle, wheelMotor("FL"));
+        updateWheelCard("FR", fAxle, wheelMotor("FR"));
+        updateWheelCard("RL", rAxle, wheelMotor("RL"));
+        updateWheelCard("RR", rAxle, wheelMotor("RR"));
+        renderWheelMap();
 
         const anyCalib = Boolean((fAxle && fAxle.calib_active) || (rAxle && rAxle.calib_active));
         const btnCalAll = document.getElementById("btnCalibAll");

@@ -3,6 +3,12 @@
 namespace {
 constexpr size_t STM32_FEEDBACK_BYTE_BUDGET = 64;
 
+// Reverse a wheel command for a motor channel mounted/wired opposite to chassis-forward
+STM32WheelCmd applyChannelSign(const STM32WheelCmd &c, float sign) {
+    if (sign >= 0.0f) return c;
+    return STM32WheelCmd(-c.rpm, -c.vtrq_max, -c.vtrq_min, -c.vtrq_ff);
+}
+
 int16_t voltsToMillivoltsClamped(float volts) {
     if (isnan(volts) || isinf(volts)) return 0;
     float mv = volts * 1000.0f;
@@ -173,17 +179,57 @@ void STM32DualLink::begin(uint32_t baud, int front_rx, int front_tx, int rear_rx
     rear_.begin(&serial_rear_, baud, rear_rx, rear_tx);
 }
 
+int STM32DualLink::wheelChannel(int wheel, uint8_t map) {
+    if (wheel < 0 || wheel > 3) return 0;
+    bool rear = (wheel >= 2);
+    bool swapped = (map & (rear ? WHEEL_MAP_REAR_SWAP : WHEEL_MAP_FRONT_SWAP)) != 0;
+    int side = (wheel & 1) ^ (swapped ? 1 : 0); // 0 = M1, 1 = M2
+    return (rear ? 2 : 0) + side;
+}
+
+float STM32DualLink::getWheelRPM(int wheel) const {
+    uint8_t map = getWheelMap();
+    int ch = wheelChannel(wheel, map);
+    const STM32Channel &axle = channelAxle(ch);
+    float raw = (ch & 1) ? axle.getM2RPM() : axle.getM1RPM();
+    return (map & WHEEL_MAP_CH_REV(ch)) ? -raw : raw;
+}
+
+bool STM32DualLink::isWheelEnabled(int wheel) const {
+    int ch = wheelChannel(wheel);
+    return (ch & 1) ? channelAxle(ch).isM2Enabled() : channelAxle(ch).isM1Enabled();
+}
+
+bool STM32DualLink::isWheelFault(int wheel) const {
+    int ch = wheelChannel(wheel);
+    return (ch & 1) ? channelAxle(ch).isM2Fault() : channelAxle(ch).isM1Fault();
+}
+
+bool STM32DualLink::isWheelEncOk(int wheel) const {
+    int ch = wheelChannel(wheel);
+    return (ch & 1) ? channelAxle(ch).isEnc2Ok() : channelAxle(ch).isEnc1Ok();
+}
+
 void STM32DualLink::sendDrive(float fl_rpm, float fr_rpm, float rl_rpm, float rr_rpm) {
-    front_.sendDrive(fl_rpm, fr_rpm);
-    rear_.sendDrive(rl_rpm, rr_rpm);
+    sendDriveTorque(STM32WheelCmd(fl_rpm, -12.0f, 12.0f, 0.0f),
+                    STM32WheelCmd(fr_rpm, -12.0f, 12.0f, 0.0f),
+                    STM32WheelCmd(rl_rpm, -12.0f, 12.0f, 0.0f),
+                    STM32WheelCmd(rr_rpm, -12.0f, 12.0f, 0.0f));
 }
 
 void STM32DualLink::sendDriveTorque(const STM32WheelCmd &fl,
                                     const STM32WheelCmd &fr,
                                     const STM32WheelCmd &rl,
                                     const STM32WheelCmd &rr) {
-    front_.sendDriveTorque(fl, fr);
-    rear_.sendDriveTorque(rl, rr);
+    const uint8_t map = getWheelMap();
+    const STM32WheelCmd *wheel_cmds[4] = {&fl, &fr, &rl, &rr};
+    STM32WheelCmd ch_cmds[4];
+    for (int w = 0; w < 4; w++) {
+        int ch = wheelChannel(w, map);
+        ch_cmds[ch] = applyChannelSign(*wheel_cmds[w], (map & WHEEL_MAP_CH_REV(ch)) ? -1.0f : 1.0f);
+    }
+    front_.sendDriveTorque(ch_cmds[0], ch_cmds[1]);
+    rear_.sendDriveTorque(ch_cmds[2], ch_cmds[3]);
 }
 
 void STM32DualLink::emergencyStop() {
@@ -202,15 +248,15 @@ void STM32DualLink::disableDrivers() {
 }
 
 void STM32DualLink::disableWheel(uint8_t wheel_bit) {
-    if (wheel_bit == WHEEL_BIT_FL) {
-        front_.disableMotor(1);
-    } else if (wheel_bit == WHEEL_BIT_FR) {
-        front_.disableMotor(2);
-    } else if (wheel_bit == WHEEL_BIT_RL) {
-        rear_.disableMotor(1);
-    } else if (wheel_bit == WHEEL_BIT_RR) {
-        rear_.disableMotor(2);
-    }
+    int wheel = -1;
+    if (wheel_bit == WHEEL_BIT_FL) wheel = 0;
+    else if (wheel_bit == WHEEL_BIT_FR) wheel = 1;
+    else if (wheel_bit == WHEEL_BIT_RL) wheel = 2;
+    else if (wheel_bit == WHEEL_BIT_RR) wheel = 3;
+    if (wheel < 0) return;
+    int ch = wheelChannel(wheel);
+    STM32Channel &axle = (ch < 2) ? front_ : rear_;
+    axle.disableMotor((ch & 1) ? 2 : 1);
 }
 
 void STM32DualLink::setPID(float kp, float ki) {
@@ -235,6 +281,11 @@ void STM32DualLink::startCalibration(uint8_t axle, int motor_id, float align_vol
     if (axle == 0 || axle == 2) { // 0=both/rear, 2=rear
         rear_.startCalibration(motor_id, align_voltage);
     }
+}
+
+void STM32DualLink::setEncoderMap(uint8_t axle, bool swapped) {
+    if (axle == 1) front_.setEncoderMap(swapped);
+    else if (axle == 2) rear_.setEncoderMap(swapped);
 }
 
 void STM32DualLink::startCalibrationAll(float v_fl, float v_fr, float v_rl, float v_rr) {

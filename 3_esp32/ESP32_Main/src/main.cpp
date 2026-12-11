@@ -133,6 +133,7 @@ enum PendingSTM32Op : uint32_t {
   STM32_OP_ENTER_DFU  = (1u << 3),
   STM32_OP_CALIB      = (1u << 4),
   STM32_OP_CALIB_ALL  = (1u << 5),
+  STM32_OP_SET_ENC_MAP = (1u << 6),
 };
 
 static std::atomic<int64_t> s_core0_heartbeat_us{0};
@@ -150,6 +151,7 @@ static uint8_t s_pending_calib_axle = 0;
 static int s_pending_calib_motor = 1;
 static float s_pending_calib_v = 4.0f;
 static float s_pending_calib_all_v[4] = {4.0f, 4.0f, 4.0f, 4.0f};
+static std::atomic<int8_t> s_pending_enc_map[2] = {{-1}, {-1}}; // [front, rear]: -1 none, 0 normal, 1 swapped
 
 static inline float servoPulseToAngle(float pulse_us) {
   float eff_center = SERVO_PULSE_NEUTRAL_US + s_servo_trim_us;
@@ -246,15 +248,40 @@ static void sendServoTelemetry() {
                 s_servo.isEnabled() ? "true" : "false");
 }
 
-static inline STM32WheelCmd mapWheelToSTM32(float rpm,
-                                            float v_min,
-                                            float v_max,
-                                            float v_ff,
-                                            float sign) {
-  if (sign >= 0.0f) {
-    return {rpm, v_min, v_max, v_ff};
+// Wheel map persistence (L/R swap per axle + per-channel direction), see stm32_link.h
+static void saveWheelMapToNvs(uint8_t map) {
+  Preferences prefs;
+  prefs.begin("wheel_map", false);
+  prefs.putUChar("map", map);
+  prefs.end();
+}
+
+static void printWheelMap() {
+  uint8_t map = s_stm32Link.getWheelMap();
+  static const char *kWheel[4] = {"FL", "FR", "RL", "RR"};
+  static const char *kCh[4] = {"F.M1", "F.M2", "R.M1", "R.M2"};
+  Serial.printf(">>> Wheel map 0x%02X: front %s, rear %s |", (unsigned)map,
+                (map & WHEEL_MAP_FRONT_SWAP) ? "SWAPPED" : "normal",
+                (map & WHEEL_MAP_REAR_SWAP) ? "SWAPPED" : "normal");
+  for (int w = 0; w < 4; w++) {
+    int ch = s_stm32Link.wheelChannel(w);
+    Serial.printf(" %s=%s(%c)", kWheel[w], kCh[ch], (map & WHEEL_MAP_CH_REV(ch)) ? '-' : '+');
   }
-  return {-rpm, -v_max, -v_min, -v_ff};
+  Serial.println();
+}
+
+static int parseWheelName(const String &name) {
+  if (name.equalsIgnoreCase("FL")) return 0;
+  if (name.equalsIgnoreCase("FR")) return 1;
+  if (name.equalsIgnoreCase("RL")) return 2;
+  if (name.equalsIgnoreCase("RR")) return 3;
+  return -1;
+}
+
+static int parseAxleName(const String &name) {
+  if (name.equalsIgnoreCase("F") || name.equalsIgnoreCase("FRONT") || name == "1") return 1;
+  if (name.equalsIgnoreCase("R") || name.equalsIgnoreCase("REAR") || name == "2") return 2;
+  return 0;
 }
 
 static inline float estimateWheelVtrq(float omega_cmd,
@@ -381,13 +408,15 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     // Build live 4-bit wheel health mask [FL, FR, RL, RR]
     uint8_t wheel_mask = WHEEL_MASK_ALL;
     if (!inputs.fake_data_mode) {
-      const STM32Channel &f_ch = s_stm32Link.getFront();
-      const STM32Channel &r_ch = s_stm32Link.getRear();
 
+      // Per-wheel (mapped through the L/R swap) driver health
       const bool ch_conn[4]  = {front_conn, front_conn, rear_conn, rear_conn};
-      const bool ch_fault[4] = {f_ch.isM1Fault(), f_ch.isM2Fault(), r_ch.isM1Fault(), r_ch.isM2Fault()};
-      const bool ch_enc[4]   = {f_ch.isEnc1Ok(), f_ch.isEnc2Ok(), r_ch.isEnc1Ok(), r_ch.isEnc2Ok()};
-      const bool ch_en[4]    = {f_ch.isM1Enabled(), f_ch.isM2Enabled(), r_ch.isM1Enabled(), r_ch.isM2Enabled()};
+      const bool ch_fault[4] = {s_stm32Link.isWheelFault(0), s_stm32Link.isWheelFault(1),
+                                s_stm32Link.isWheelFault(2), s_stm32Link.isWheelFault(3)};
+      const bool ch_enc[4]   = {s_stm32Link.isWheelEncOk(0), s_stm32Link.isWheelEncOk(1),
+                                s_stm32Link.isWheelEncOk(2), s_stm32Link.isWheelEncOk(3)};
+      const bool ch_en[4]    = {s_stm32Link.isWheelEnabled(0), s_stm32Link.isWheelEnabled(1),
+                                s_stm32Link.isWheelEnabled(2), s_stm32Link.isWheelEnabled(3)};
 
       const bool cmd_active[4] = {
         s_prev_diff_valid && (fabsf(s_prev_diff.rpm_FL) > 5.0f || s_prev_diff.vtrq_max_FL > 0.25f || s_prev_diff.vtrq_min_FL < -0.25f),
@@ -460,10 +489,10 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       gyro_seq = inputs.gyro_seq;
       gyro_ts_us = inputs.gyro_timestamp_us;
       accel_fwd = inputs.accel_fwd;
-      fl_rpm = WHEEL_SIGN_FL * s_stm32Link.getFL_RPM();
-      fr_rpm = WHEEL_SIGN_FR * s_stm32Link.getFR_RPM();
-      rl_rpm = WHEEL_SIGN_RL * s_stm32Link.getRL_RPM();
-      rr_rpm = WHEEL_SIGN_RR * s_stm32Link.getRR_RPM();
+      fl_rpm = s_stm32Link.getFL_RPM(); // mapped + signed (+ = chassis forward)
+      fr_rpm = s_stm32Link.getFR_RPM();
+      rl_rpm = s_stm32Link.getRL_RPM();
+      rr_rpm = s_stm32Link.getRR_RPM();
 
       // Uniform Hardware Ramp Speed Governor (2.5 m/s @ 8.0 deg + LPF + 5.0 deg exit hysteresis + 0.30s hold)
       constexpr float kRampPitchEnterDeg = 8.0f;
@@ -690,6 +719,12 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     if (pending_ops & STM32_OP_CALIB) {
       s_stm32Link.startCalibration(s_pending_calib_axle, s_pending_calib_motor, s_pending_calib_v);
     }
+    if (pending_ops & STM32_OP_SET_ENC_MAP) {
+      for (int a = 0; a < 2; a++) {
+        int8_t v = s_pending_enc_map[a].exchange(-1, std::memory_order_acq_rel);
+        if (v >= 0) s_stm32Link.setEncoderMap((uint8_t)(a + 1), v != 0);
+      }
+    }
     if (pending_ops & STM32_OP_CALIB_ALL) {
       s_stm32Link.startCalibrationAll(s_pending_calib_all_v[0],
                                       s_pending_calib_all_v[1],
@@ -716,39 +751,29 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     } else {
       // Retry per-motor Hi-Z disable if an isolated motor still reports enabled
       if (s_isolated_wheel_mask != 0) {
-        if ((s_isolated_wheel_mask & WHEEL_BIT_FL) && s_stm32Link.getFront().isM1Enabled()) {
-          s_stm32Link.disableWheel(WHEEL_BIT_FL);
-        }
-        if ((s_isolated_wheel_mask & WHEEL_BIT_FR) && s_stm32Link.getFront().isM2Enabled()) {
-          s_stm32Link.disableWheel(WHEEL_BIT_FR);
-        }
-        if ((s_isolated_wheel_mask & WHEEL_BIT_RL) && s_stm32Link.getRear().isM1Enabled()) {
-          s_stm32Link.disableWheel(WHEEL_BIT_RL);
-        }
-        if ((s_isolated_wheel_mask & WHEEL_BIT_RR) && s_stm32Link.getRear().isM2Enabled()) {
-          s_stm32Link.disableWheel(WHEEL_BIT_RR);
+        for (int w = 0; w < 4; w++) {
+          uint8_t bit = (uint8_t)(1u << w);
+          if ((s_isolated_wheel_mask & bit) && s_stm32Link.isWheelEnabled(w)) {
+            s_stm32Link.disableWheel(bit);
+          }
         }
       }
       const STM32WheelCmd zero_cmd = {0.0f, 0.0f, 0.0f, 0.0f};
       STM32WheelCmd cmd_fl = (wheel_mask & WHEEL_BIT_FL)
-                                 ? mapWheelToSTM32(diff.rpm_FL, diff.vtrq_min_FL,
-                                                   diff.vtrq_max_FL, diff.vtrq_ff_FL,
-                                                   WHEEL_SIGN_FL)
+                                 ? STM32WheelCmd(diff.rpm_FL, diff.vtrq_min_FL,
+                                                 diff.vtrq_max_FL, diff.vtrq_ff_FL)
                                  : zero_cmd;
       STM32WheelCmd cmd_fr = (wheel_mask & WHEEL_BIT_FR)
-                                 ? mapWheelToSTM32(diff.rpm_FR, diff.vtrq_min_FR,
-                                                   diff.vtrq_max_FR, diff.vtrq_ff_FR,
-                                                   WHEEL_SIGN_FR)
+                                 ? STM32WheelCmd(diff.rpm_FR, diff.vtrq_min_FR,
+                                                 diff.vtrq_max_FR, diff.vtrq_ff_FR)
                                  : zero_cmd;
       STM32WheelCmd cmd_rl = (wheel_mask & WHEEL_BIT_RL)
-                                 ? mapWheelToSTM32(diff.rpm_RL, diff.vtrq_min_RL,
-                                                   diff.vtrq_max_RL, diff.vtrq_ff_RL,
-                                                   WHEEL_SIGN_RL)
+                                 ? STM32WheelCmd(diff.rpm_RL, diff.vtrq_min_RL,
+                                                 diff.vtrq_max_RL, diff.vtrq_ff_RL)
                                  : zero_cmd;
       STM32WheelCmd cmd_rr = (wheel_mask & WHEEL_BIT_RR)
-                                 ? mapWheelToSTM32(diff.rpm_RR, diff.vtrq_min_RR,
-                                                   diff.vtrq_max_RR, diff.vtrq_ff_RR,
-                                                   WHEEL_SIGN_RR)
+                                 ? STM32WheelCmd(diff.rpm_RR, diff.vtrq_min_RR,
+                                                 diff.vtrq_max_RR, diff.vtrq_ff_RR)
                                  : zero_cmd;
       s_stm32Link.sendDriveTorque(cmd_fl, cmd_fr, cmd_rl, cmd_rr);
       s_prev_diff = diff;
@@ -1065,6 +1090,62 @@ static void handleAsciiCommand(const char *raw_line) {
     s_pending_dfu_rear = true;
     s_stm32_pending_ops.fetch_or(STM32_OP_ENTER_DFU, std::memory_order_release);
     Serial.println(F(">>> 🔄 DFU BOOTLOADER REBOOT DISPATCHED TO ALL STM32s."));
+  } else if (line.equalsIgnoreCase("WHEEL_MAP")) {
+    printWheelMap();
+  } else if (line.startsWith("LR_SWAP ") || line.startsWith("WSIGN ") || line.startsWith("ENC_SWAP ")) {
+    // Manual wheel/motor/encoder mapping (all stop the drive first):
+    //   LR_SWAP <F|R> <0|1>      swap which STM32 motor (M1/M2) drives the left/right wheel
+    //   WSIGN <FL|FR|RL|RR> <1|-1> direction of the motor channel currently behind that wheel
+    //   ENC_SWAP <F|R> <0|1>     STM32 encoder pairing (0: M1->SPI1, 1: M1->SPI2); needs recalibration
+    int sp1 = line.indexOf(' ');
+    int sp2 = line.indexOf(' ', sp1 + 1);
+    String a1 = (sp2 > sp1) ? line.substring(sp1 + 1, sp2) : String();
+    String a2 = (sp2 > sp1) ? line.substring(sp2 + 1) : String();
+    a1.trim();
+    a2.trim();
+    int val = a2.toInt();
+    bool ok = false;
+    s_manual_v = 0.0f;
+    s_manual_override = false;
+    s_cli_override_active = false;
+    s_drive_stopped = true;
+    if (line.startsWith("LR_SWAP ")) {
+      int axle = parseAxleName(a1);
+      if (axle != 0 && (val == 0 || val == 1)) {
+        uint8_t bit = (axle == 1) ? WHEEL_MAP_FRONT_SWAP : WHEEL_MAP_REAR_SWAP;
+        uint8_t map = s_stm32Link.getWheelMap();
+        map = val ? (uint8_t)(map | bit) : (uint8_t)(map & ~bit);
+        s_stm32Link.setWheelMap(map);
+        saveWheelMapToNvs(map);
+        s_clear_wheel_isolation.store(true, std::memory_order_release);
+        ok = true;
+      }
+    } else if (line.startsWith("WSIGN ")) {
+      int wheel = parseWheelName(a1);
+      if (wheel >= 0 && (val == 1 || val == -1)) {
+        uint8_t bit = (uint8_t)WHEEL_MAP_CH_REV(s_stm32Link.wheelChannel(wheel));
+        uint8_t map = s_stm32Link.getWheelMap();
+        map = (val < 0) ? (uint8_t)(map | bit) : (uint8_t)(map & ~bit);
+        s_stm32Link.setWheelMap(map);
+        saveWheelMapToNvs(map);
+        ok = true;
+      }
+    } else {
+      int axle = parseAxleName(a1);
+      if (axle != 0 && (val == 0 || val == 1)) {
+        s_pending_enc_map[axle - 1].store((int8_t)val, std::memory_order_release);
+        s_stm32_pending_ops.fetch_or(STM32_OP_SET_ENC_MAP, std::memory_order_release);
+        Serial.printf(">>> %s STM32 encoder pairing -> %s (recalibrate that axle)\n",
+                      axle == 1 ? "Front" : "Rear",
+                      val ? "SWAPPED (M1=SPI2, M2=SPI1)" : "NORMAL (M1=SPI1, M2=SPI2)");
+        ok = true;
+      }
+    }
+    if (ok) {
+      printWheelMap();
+    } else {
+      Serial.println(F("{\"error\":\"Usage: LR_SWAP <F|R> <0|1> | WSIGN <FL|FR|RL|RR> <1|-1> | ENC_SWAP <F|R> <0|1>\"}"));
+    }
   } else if (line.equalsIgnoreCase("CALIB_ALL") ||
              line.startsWith("CALIB_ALL ") || line.startsWith("calib_all ")) {
     float v_fl = 4.0f, v_fr = 4.0f, v_rl = 4.0f, v_rr = 4.0f;
@@ -1091,7 +1172,7 @@ static void handleAsciiCommand(const char *raw_line) {
     s_pending_calib_all_v[2] = clampCalV(v_rl);
     s_pending_calib_all_v[3] = clampCalV(v_rr);
     s_stm32_pending_ops.fetch_or(STM32_OP_CALIB_ALL, std::memory_order_release);
-    Serial.printf(">>> Calibrate All Dispatched (M1->M2 per STM32, auto pair): FL=%.1fV FR=%.1fV RL=%.1fV RR=%.1fV\n",
+    Serial.printf(">>> Calibrate All Dispatched (M1->M2 per STM32): FL=%.1fV FR=%.1fV RL=%.1fV RR=%.1fV\n",
                   s_pending_calib_all_v[0], s_pending_calib_all_v[1],
                   s_pending_calib_all_v[2], s_pending_calib_all_v[3]);
   } else if (line.startsWith("CALIB ") || line.startsWith("calib ")) {
@@ -1553,10 +1634,10 @@ static void ioTask(void *pvParameters) {
       }
     }
 
-    inputs.fl_rpm = WHEEL_SIGN_FL * s_stm32Link.getFL_RPM();
-    inputs.fr_rpm = WHEEL_SIGN_FR * s_stm32Link.getFR_RPM();
-    inputs.rl_rpm = WHEEL_SIGN_RL * s_stm32Link.getRL_RPM();
-    inputs.rr_rpm = WHEEL_SIGN_RR * s_stm32Link.getRR_RPM();
+    inputs.fl_rpm = s_stm32Link.getFL_RPM(); // mapped + signed (+ = chassis forward)
+    inputs.fr_rpm = s_stm32Link.getFR_RPM();
+    inputs.rl_rpm = s_stm32Link.getRL_RPM();
+    inputs.rr_rpm = s_stm32Link.getRR_RPM();
     s_sensorInputs.commitWrite();
 
     // 5. Receive latest control outputs from Core 1 and dispatch to STM32s @
@@ -1626,19 +1707,20 @@ static void ioTask(void *pvParameters) {
       uint8_t r_on = s_stm32Link.isRearConnected() ? 1U : 0U;
       uint8_t r_st = s_stm32Link.getRear().getStatusFlags();
       uint8_t r_pr = s_stm32Link.getRear().getCalibProgress();
-      uint64_t sig = ((uint64_t)f_on << 40) | ((uint64_t)f_st << 32) | ((uint64_t)f_pr << 24) |
+      uint8_t wmap = s_stm32Link.getWheelMap();
+      uint64_t sig = ((uint64_t)wmap << 48) | ((uint64_t)f_on << 40) | ((uint64_t)f_st << 32) | ((uint64_t)f_pr << 24) |
                      ((uint64_t)r_on << 16) | ((uint64_t)r_st << 8)  | ((uint64_t)r_pr);
       bool changed = (sig != s_last_stm32_sig);
       bool due_change = changed && ((now - s_last_stm32_json_ms) >= 200U);
       bool due_hb = (now - s_last_stm32_json_ms) >= 1000U;
-      if ((due_change || due_hb) && (s_piSerial.availableForWrite() >= 96)) {
+      if ((due_change || due_hb) && (s_piSerial.availableForWrite() >= 112)) {
         s_last_stm32_json_ms = now;
         s_last_stm32_sig = sig;
         s_piSerial.printf(
             "{\"stm32_telem\":1,\"f_on\":%u,\"f_st\":%u,\"f_pr\":%u,"
-            "\"r_on\":%u,\"r_st\":%u,\"r_pr\":%u}\n",
+            "\"r_on\":%u,\"r_st\":%u,\"r_pr\":%u,\"wmap\":%u}\n",
             (unsigned)f_on, (unsigned)f_st, (unsigned)f_pr,
-            (unsigned)r_on, (unsigned)r_st, (unsigned)r_pr);
+            (unsigned)r_on, (unsigned)r_st, (unsigned)r_pr, (unsigned)wmap);
       }
     }
 
@@ -1746,6 +1828,13 @@ void setup() {
 
   // 2. Initialize Dual STM32 UART Links (UART1 Front, UART2 Rear @ 921,600
   // Baud)
+  {
+    Preferences prefs;
+    prefs.begin("wheel_map", true);
+    uint8_t saved_map = prefs.getUChar("map", WHEEL_MAP_DEFAULT);
+    prefs.end();
+    s_stm32Link.setWheelMap(saved_map);
+  }
   s_stm32Link.begin(STM32_1_UART_BAUD, STM32_1_UART_RX_PIN, STM32_1_UART_TX_PIN,
                     STM32_2_UART_RX_PIN, STM32_2_UART_TX_PIN);
   Serial.println(

@@ -378,7 +378,27 @@ def resolve_serial_ports(
     return resolved_main, resolved_tof
 
 
-def _decode_stm32_axle_telem(online: bool, st: int, raw_pr: int) -> Dict[str, Any]:
+def _decode_wheel_map(wmap: Optional[int], rear: bool) -> Dict[str, Any]:
+    """ESP32 wheel map byte (see stm32_link.h): bit0/bit1 = front/rear L/R swap,
+    bits 4..7 = channel (front M1, front M2, rear M1, rear M2) reversed."""
+    if wmap is None:
+        return {"wheel_map_known": False, "lr_swapped": False, "left_motor": 1, "right_motor": 2,
+                "m1_reversed": False, "m2_reversed": False}
+    wmap = int(wmap)
+    swapped = bool(wmap & (0x02 if rear else 0x01))
+    ch0 = 2 if rear else 0
+    return {
+        "wheel_map_known": True,
+        "lr_swapped": swapped,
+        "left_motor": 2 if swapped else 1,
+        "right_motor": 1 if swapped else 2,
+        "m1_reversed": bool(wmap & (1 << (4 + ch0))),
+        "m2_reversed": bool(wmap & (1 << (5 + ch0))),
+    }
+
+
+def _decode_stm32_axle_telem(online: bool, st: int, raw_pr: int,
+                             wmap: Optional[int] = None, rear: bool = False) -> Dict[str, Any]:
     res_names = ("IDLE", "OK", "FAILED", "ABORTED")
     m1_en = bool(online and (st & (1 << 0)))
     m2_en = bool(online and (st & (1 << 1)))
@@ -430,6 +450,7 @@ def _decode_stm32_axle_telem(online: bool, st: int, raw_pr: int) -> Dict[str, An
         "flash_saved": flash_saved,
         "pair_conflict": pair_conflict,
         "has_structured_idle": has_structured_idle,
+        **_decode_wheel_map(wmap, rear),
     }
 
 
@@ -894,15 +915,20 @@ class MCU_UART_Bridge:
                     try:
                         obj = json.loads(text)
                         if isinstance(obj, dict) and obj.get("stm32_telem") == 1:
+                            wmap = obj.get("wmap")
                             front = _decode_stm32_axle_telem(
                                 bool(obj.get("f_on", 0)),
                                 int(obj.get("f_st", 0)),
                                 int(obj.get("f_pr", 0)),
+                                wmap,
+                                rear=False,
                             )
                             rear = _decode_stm32_axle_telem(
                                 bool(obj.get("r_on", 0)),
                                 int(obj.get("r_st", 0)),
                                 int(obj.get("r_pr", 0)),
+                                wmap,
+                                rear=True,
                             )
                             self.latest_stm32_telem = {"front": front, "rear": rear}
                             for key, label, w1, w2, axle in (

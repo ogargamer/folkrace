@@ -45,10 +45,14 @@
 
 // --- 4WD Wheel Polarity & Live 4-Bit Wheel Health Mask ---
 // Physical shaft polarity so +RPM always drives the chassis forward.
+// Defaults per STM32 motor channel (FL = front M1, FR = front M2, RL = rear M1,
+// RR = rear M2). A sign stays with its motor channel when an axle's left/right
+// wheels are swapped. Runtime overrides live in ESP32 NVS ("wheel_map", set from
+// the Pi GUI); these defaults apply only when nothing is saved there.
 #define WHEEL_SIGN_FL     (-1.0f) // Bench-verified: front axle reads negative when rolling forward
 #define WHEEL_SIGN_FR     (-1.0f) // Bench-verified: front axle reads negative when rolling forward
-#define WHEEL_SIGN_RL     ( 1.0f)
-#define WHEEL_SIGN_RR     (-1.0f) // Inverted physical mount vs FL/RL
+#define WHEEL_SIGN_RL     (-1.0f) // Bench-verified: rear axle reads negative when rolling forward
+#define WHEEL_SIGN_RR     ( 1.0f) // Bench-verified: rear axle reads negative when rolling forward
 
 // Live 4-bit Wheel Health Mask [FL, FR, RL, RR]
 #define WHEEL_BIT_FL      (1u << 0)
@@ -79,6 +83,7 @@ enum STM32CommandMode : uint8_t {
     STM32_CMD_CALIB_M1   = 0x10, // Start Motor 1 Calibration (param1=align_voltage)
     STM32_CMD_CALIB_M2   = 0x11, // Start Motor 2 Calibration (param1=align_voltage)
     STM32_CMD_CALIB_ALL  = 0x12, // Start Sequential M1->M2 Calibration + Auto-Save (param1=v1, param2=v2)
+    STM32_CMD_SET_ENC_MAP = 0x13, // Manual encoder mapping (param1: 0 = M1->SPI1/M2->SPI2, 1 = swapped)
     STM32_CMD_SET_PID    = 0x20, // Set velocity PID (param1=Kp, param2=Ki)
     STM32_CMD_SAVE_FLASH = 0x30, // Save active calibration & gains to STM32 Flash
     STM32_CMD_ENTER_DFU  = 0xDF  // Reboot into ROM DFU bootloader
