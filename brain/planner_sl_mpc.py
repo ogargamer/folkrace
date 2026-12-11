@@ -128,6 +128,14 @@ if CPP_AVAILABLE and _lib is not None:
         _lib.sl_mpc_set_mu.argtypes = [ctypes.c_void_p, ctypes.c_double]
         _lib.sl_mpc_set_mu.restype = None
 
+    if hasattr(_lib, "sl_mpc_get_mu"):
+        _lib.sl_mpc_get_mu.argtypes = [ctypes.c_void_p]
+        _lib.sl_mpc_get_mu.restype = ctypes.c_double
+
+    if hasattr(_lib, "sl_mpc_get_v_cruise_min"):
+        _lib.sl_mpc_get_v_cruise_min.argtypes = [ctypes.c_void_p]
+        _lib.sl_mpc_get_v_cruise_min.restype = ctypes.c_double
+
     if hasattr(_lib, "sl_mpc_set_center_bias"):
         _lib.sl_mpc_set_center_bias.argtypes = [ctypes.c_void_p, ctypes.c_double]
         _lib.sl_mpc_set_center_bias.restype = None
@@ -351,9 +359,11 @@ class CppCurvilinearSLMPC:
         self.r_accel = float(r_accel)
         self.r_steer_rate = float(r_steer_rate)
         self.mu_friction = float(mu_friction)
+        self._base_mu_friction = max(0.20, float(mu_friction))
         self.v_corner_factor = float(v_corner_factor)
         self.v_cruise_max = float(v_cruise_max)
         self.v_cruise_min = float(v_cruise_min)
+        self._base_v_cruise_min = float(v_cruise_min)
         self.alt_switch_hysteresis = float(alt_switch_hysteresis)
         self.alt_min_separation_m = float(alt_min_separation_m)
         self.alt_aperture_bias = float(alt_aperture_bias)
@@ -589,15 +599,33 @@ class CppCurvilinearSLMPC:
 
     def set_dynamic_mu(self, new_mu: float) -> None:
         """
-        Dynamically updates the tire friction coefficient governing the grip envelope
-        and OSQP solver constraints in the native C++ Curvilinear SL-MPC planner.
+        Dynamically updates the tire friction coefficient governing the grip envelope,
+        scaled corner floor v_cruise_min, and OSQP solver constraints in native C++ SL-MPC.
         """
-        self.mu_friction = float(new_mu)
+        clamped_mu = max(0.20, min(1.50, float(new_mu)))
+        self.mu_friction = clamped_mu
+        mu_ratio = max(0.20, clamped_mu / max(0.20, self._base_mu_friction))
+        self.v_cruise_min = max(
+            0.45,
+            min(self.v_cruise_max, self._base_v_cruise_min * math.sqrt(mu_ratio)),
+        )
         if _lib is not None and hasattr(_lib, "sl_mpc_set_mu"):
             if hasattr(self, "_handle") and self._handle:
                 _lib.sl_mpc_set_mu(self._handle, ctypes.c_double(self.mu_friction))
             if hasattr(self, "_handle_alt") and self._handle_alt:
                 _lib.sl_mpc_set_mu(self._handle_alt, ctypes.c_double(self.mu_friction))
+
+    def get_cpp_mu(self) -> float:
+        """Returns active mu_friction stored inside the native C++ primary solver."""
+        if _lib is not None and hasattr(_lib, "sl_mpc_get_mu") and getattr(self, "_handle", None):
+            return float(_lib.sl_mpc_get_mu(self._handle))
+        return float(self.mu_friction)
+
+    def get_cpp_v_cruise_min(self) -> float:
+        """Returns active scaled v_cruise_min stored inside the native C++ primary solver."""
+        if _lib is not None and hasattr(_lib, "sl_mpc_get_v_cruise_min") and getattr(self, "_handle", None):
+            return float(_lib.sl_mpc_get_v_cruise_min(self._handle))
+        return float(self.v_cruise_min)
 
     def set_center_bias(self, center_bias: float) -> None:
         """Updates the corridor centering blend [0.0, 1.0] on both primary and challenger C++ solvers."""

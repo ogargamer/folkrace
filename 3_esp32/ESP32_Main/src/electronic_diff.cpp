@@ -106,7 +106,9 @@ ElectronicDifferential4WD::ElectronicDifferential4WD(
     tv_kp_psi_(kDefaultTvKpPsi),
     tv_kd_psi_(kDefaultTvKdPsi),
     tv_max_vff_(kDefaultTvMaxVff),
-    mu_os_cap_(kDefaultOversteerMuCap) {}
+    mu_os_cap_(kDefaultOversteerMuCap),
+    servo_left_span_us_(SERVO_PULSE_NEUTRAL_US - SERVO_PULSE_MIN_US),
+    servo_right_span_us_(SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US) {}
 
 void ElectronicDifferential4WD::reset() {
     current_steer_rad_ = 0.0f;
@@ -331,11 +333,11 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
 
     float norm_steer = fmaxf(-1.0f, fminf(1.0f, current_steer_rad_ / fmaxf(1e-4f, max_steer_rad_)));
     if (norm_steer >= 0.0f) {
-        out.servo_pulse_us = SERVO_PULSE_NEUTRAL_US - norm_steer * (SERVO_PULSE_NEUTRAL_US - SERVO_PULSE_MIN_US);
+        out.servo_pulse_us = SERVO_PULSE_NEUTRAL_US - norm_steer * servo_left_span_us_;
     } else {
-        out.servo_pulse_us = SERVO_PULSE_NEUTRAL_US + (-norm_steer) * (SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US);
+        out.servo_pulse_us = SERVO_PULSE_NEUTRAL_US + (-norm_steer) * servo_right_span_us_;
     }
-    out.servo_pulse_us = fmaxf(SERVO_PULSE_MIN_US, fminf(SERVO_PULSE_MAX_US, out.servo_pulse_us));
+    out.servo_pulse_us = fmaxf(500.0f, fminf(2500.0f, out.servo_pulse_us));
 
     // -------------------------------------------------------------------------
     // 4. Torque-Envelope Speed Target, Overspeed Ceiling & V_trq,ff (Option A1)
@@ -425,8 +427,9 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         float L_sin = L_ * sin_d;
         float steer_left_true = atan2f(L_sin, L_cos - half_Wk_sin);
         float steer_right_true = atan2f(L_sin, L_cos + half_Wk_sin);
-        out.steer_left_rad = fmaxf(-VEHICLE_MAX_SERVO_RAD, fminf(VEHICLE_MAX_SERVO_RAD, current_steer_rad_ + ackermann_percent_ * (steer_left_true - current_steer_rad_)));
-        out.steer_right_rad = fmaxf(-VEHICLE_MAX_SERVO_RAD, fminf(VEHICLE_MAX_SERVO_RAD, current_steer_rad_ + ackermann_percent_ * (steer_right_true - current_steer_rad_)));
+        float knuckle_cap = fmaxf(VEHICLE_MAX_SERVO_RAD, max_steer_rad_ * 1.25f);
+        out.steer_left_rad = fmaxf(-knuckle_cap, fminf(knuckle_cap, current_steer_rad_ + ackermann_percent_ * (steer_left_true - current_steer_rad_)));
+        out.steer_right_rad = fmaxf(-knuckle_cap, fminf(knuckle_cap, current_steer_rad_ + ackermann_percent_ * (steer_right_true - current_steer_rad_)));
     } else {
         out.steer_left_rad = current_steer_rad_;
         out.steer_right_rad = current_steer_rad_;

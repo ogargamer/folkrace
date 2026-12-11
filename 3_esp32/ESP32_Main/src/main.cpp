@@ -112,8 +112,11 @@ static volatile float s_manual_steer = 0.0f;
 static volatile bool s_manual_override = false;
 static volatile bool s_cli_override_active = false;
 static volatile bool s_manual_servo_direct = false;
+static volatile bool s_manual_servo_raw_abs = false;
 static volatile float s_direct_servo_pulse = SERVO_PULSE_NEUTRAL_US;
 static volatile float s_servo_trim_us = 0.0f;
+static volatile float s_servo_left_span_us = SERVO_PULSE_NEUTRAL_US - SERVO_PULSE_MIN_US;
+static volatile float s_servo_right_span_us = SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US;
 static volatile bool s_estop_latched = false;
 static volatile bool s_drive_stopped = true;
 static volatile bool s_imu_usb_stream = false;
@@ -135,6 +138,7 @@ static std::atomic<int64_t> s_last_binary_cmd_us{0};
 static std::atomic<int64_t> s_last_cli_drive_us{0};
 static std::atomic<uint32_t> s_stm32_pending_ops{0};
 static std::atomic<bool> s_clear_wheel_isolation{false};
+static std::atomic<float> s_road_mu{DEFAULT_ROAD_MU};
 static float s_pending_pid_kp = 0.1f;
 static float s_pending_pid_ki = 1.5f;
 static bool s_pending_dfu_front = true;
@@ -144,18 +148,19 @@ static int s_pending_calib_motor = 1;
 static float s_pending_calib_v = 4.0f;
 
 static inline float servoPulseToAngle(float pulse_us) {
-  if (pulse_us <= SERVO_PULSE_NEUTRAL_US) {
-    if (pulse_us < SERVO_PULSE_MIN_US)
-      pulse_us = SERVO_PULSE_MIN_US;
-    return ((pulse_us - SERVO_PULSE_MIN_US) /
-            (SERVO_PULSE_NEUTRAL_US - SERVO_PULSE_MIN_US)) *
-           90.0f;
+  float eff_center = SERVO_PULSE_NEUTRAL_US + s_servo_trim_us;
+  float left_span = fmaxf(30.0f, s_servo_left_span_us);
+  float right_span = fmaxf(30.0f, s_servo_right_span_us);
+  float eff_min = eff_center - left_span;
+  float eff_max = eff_center + right_span;
+  if (pulse_us <= eff_center) {
+    if (pulse_us < eff_min)
+      pulse_us = eff_min;
+    return ((pulse_us - eff_min) / left_span) * 90.0f;
   } else {
-    if (pulse_us > SERVO_PULSE_MAX_US)
-      pulse_us = SERVO_PULSE_MAX_US;
-    return 90.0f + ((pulse_us - SERVO_PULSE_NEUTRAL_US) /
-                    (SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US)) *
-                       90.0f;
+    if (pulse_us > eff_max)
+      pulse_us = eff_max;
+    return 90.0f + ((pulse_us - eff_center) / right_span) * 90.0f;
   }
 }
 
@@ -164,22 +169,41 @@ static inline float servoAngleToPulse(float angle_deg) {
     angle_deg = 0.0f;
   if (angle_deg > 180.0f)
     angle_deg = 180.0f;
+  float left_span = fmaxf(30.0f, s_servo_left_span_us);
+  float right_span = fmaxf(30.0f, s_servo_right_span_us);
   if (angle_deg <= 90.0f) {
-    return SERVO_PULSE_MIN_US +
-           (angle_deg / 90.0f) * (SERVO_PULSE_NEUTRAL_US - SERVO_PULSE_MIN_US);
+    return (SERVO_PULSE_NEUTRAL_US - left_span) +
+           (angle_deg / 90.0f) * left_span;
   } else {
     return SERVO_PULSE_NEUTRAL_US +
-           ((angle_deg - 90.0f) / 90.0f) *
-               (SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US);
+           ((angle_deg - 90.0f) / 90.0f) * right_span;
   }
 }
 
+static void sendServoCalibrationJson() {
+  float eff_center = SERVO_PULSE_NEUTRAL_US + s_servo_trim_us;
+  float eff_min = fmaxf(SERVO_HARD_MIN_US, eff_center - s_servo_left_span_us);
+  float eff_max = fminf(SERVO_HARD_MAX_US, eff_center + s_servo_right_span_us);
+  float max_steer_deg = s_ediff.getMaxSteerRad() * (180.0f / 3.14159265358979323846f);
+  float ack_pct = s_ediff.getAckermannPercent() * 100.0f;
+  Serial.printf(
+      "{\"servo_cal\":1,\"servo_min_us\":%.1f,\"servo_center_us\":%.1f,"
+      "\"servo_max_us\":%.1f,\"servo_trim_us\":%.1f,\"servo_neutral_us\":%.1f,"
+      "\"servo_left_span_us\":%.1f,\"servo_right_span_us\":%.1f,"
+      "\"max_steer_deg\":%.2f,\"ackermann_pct\":%.1f}\n",
+      eff_min, eff_center, eff_max, s_servo_trim_us, SERVO_PULSE_NEUTRAL_US,
+      s_servo_left_span_us, s_servo_right_span_us, max_steer_deg, ack_pct);
+}
+
 static void sendServoTelemetry() {
-  float cur_pulse = s_manual_servo_direct
-                        ? fmaxf(SERVO_HARD_MIN_US,
-                                fminf(SERVO_HARD_MAX_US,
-                                      s_direct_servo_pulse + s_servo_trim_us))
-                        : s_servo.getCurrentPulseUs();
+  float cur_pulse =
+      s_manual_servo_direct
+          ? fmaxf(SERVO_HARD_MIN_US,
+                  fminf(SERVO_HARD_MAX_US,
+                        s_manual_servo_raw_abs
+                            ? s_direct_servo_pulse
+                            : (s_direct_servo_pulse + s_servo_trim_us)))
+          : s_servo.getCurrentPulseUs();
   float angle = servoPulseToAngle(cur_pulse);
   float period_us = 1000000.0f / (float)SERVO_PWM_FREQ_HZ;
   Serial.printf("{\"pin\":%d,\"pulse_us\":%d,\"angle\":%.2f,\"freq_hz\":%d,"
@@ -579,13 +603,15 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     // 3. Execute 4WD/3WD/2WD Electronic Differential, Axle Envelopes & Rear TV
     ElectronicDiffOutputs diff =
         s_ediff.update(target_v, target_steer, gyro_z, CONTROL_LOOP_DT_S,
-                       DEFAULT_ROAD_MU, s_last_v_est, gyro_seq, gyro_ts_us,
-                       wheel_mask);
+                       s_road_mu.load(std::memory_order_relaxed), s_last_v_est,
+                       gyro_seq, gyro_ts_us, wheel_mask);
 
     // 4. Command Single Steering Servo on LEDC PWM (GPIO 21 @ 333 Hz)
     float servo_pulse_cmd =
-        (s_manual_servo_direct ? s_direct_servo_pulse : diff.servo_pulse_us) +
-        s_servo_trim_us;
+        s_manual_servo_direct
+            ? (s_manual_servo_raw_abs ? s_direct_servo_pulse
+                                      : (s_direct_servo_pulse + s_servo_trim_us))
+            : (diff.servo_pulse_us + s_servo_trim_us);
     servo_pulse_cmd =
         fmaxf(SERVO_HARD_MIN_US, fminf(SERVO_HARD_MAX_US, servo_pulse_cmd));
     s_servo.setPulseUs(servo_pulse_cmd);
@@ -765,28 +791,61 @@ static void handleAsciiCommand(const char *raw_line) {
   } else if (line.equalsIgnoreCase("E") || line.equalsIgnoreCase("ENABLE")) {
     s_servo.enable();
     sendServoTelemetry();
+  } else if (line.startsWith("PRAW ") || line.startsWith("praw ")) {
+    float abs_us = SERVO_PULSE_NEUTRAL_US;
+    float steer_deg = 0.0f;
+    int parsed = sscanf(line.c_str() + 5, "%f %f", &abs_us, &steer_deg);
+    if (parsed >= 1 && abs_us >= SERVO_HARD_MIN_US && abs_us <= SERVO_HARD_MAX_US) {
+      s_direct_servo_pulse = abs_us;
+      s_manual_servo_direct = true;
+      s_manual_servo_raw_abs = true;
+      s_servo.enable();
+      s_servo.setPulseUs(abs_us);
+      if (parsed >= 2) {
+        float max_rad = fmaxf(0.15f, s_ediff.getMaxSteerRad());
+        s_manual_steer = fmaxf(-1.05f, fminf(1.05f, steer_deg * (3.14159265358979323846f / 180.0f)));
+        (void)max_rad;
+      } else {
+        float eff_center = SERVO_PULSE_NEUTRAL_US + s_servo_trim_us;
+        float max_rad = s_ediff.getMaxSteerRad();
+        if (abs_us <= eff_center) {
+          s_manual_steer = fminf(1.05f, ((eff_center - abs_us) / fmaxf(30.0f, s_servo_left_span_us)) * max_rad);
+        } else {
+          s_manual_steer = fmaxf(-1.05f, -((abs_us - eff_center) / fmaxf(30.0f, s_servo_right_span_us)) * max_rad);
+        }
+      }
+      if (s_cli_override_active) {
+        s_manual_override = true;
+      }
+      sendServoTelemetry();
+    } else {
+      Serial.printf("{\"error\":\"Raw pulse out of bounds (%.0f-%.0f us): %.1f\"}\n",
+                    SERVO_HARD_MIN_US, SERVO_HARD_MAX_US, abs_us);
+    }
   } else if (line.charAt(0) == 'P' || line.charAt(0) == 'p') {
     String valStr = line.substring(1);
     valStr.trim();
     float us = valStr.toFloat();
-    if (us >= SERVO_PULSE_MIN_US && us <= SERVO_PULSE_MAX_US) {
+    float min_bound = fmaxf(SERVO_HARD_MIN_US, SERVO_PULSE_NEUTRAL_US - s_servo_left_span_us);
+    float max_bound = fminf(SERVO_HARD_MAX_US, SERVO_PULSE_NEUTRAL_US + s_servo_right_span_us);
+    if (us >= min_bound && us <= max_bound) {
       s_direct_servo_pulse = us;
       s_manual_servo_direct = true;
+      s_manual_servo_raw_abs = false;
       s_servo.enable();
       float trimmed_us = fmaxf(
           SERVO_HARD_MIN_US,
           fminf(SERVO_HARD_MAX_US, s_direct_servo_pulse + s_servo_trim_us));
       s_servo.setPulseUs(trimmed_us);
-      // Map 1294..1836 us (1294=Left +MAX_STEER, 1565=Center 0, 1836=Right
-      // -MAX_STEER)
+      float max_rad = s_ediff.getMaxSteerRad();
       if (us <= SERVO_PULSE_NEUTRAL_US) {
         s_manual_steer = ((SERVO_PULSE_NEUTRAL_US - us) /
-                          (SERVO_PULSE_NEUTRAL_US - SERVO_PULSE_MIN_US)) *
-                         VEHICLE_MAX_STEER_RAD;
+                          fmaxf(30.0f, s_servo_left_span_us)) *
+                         max_rad;
       } else {
         s_manual_steer = -((us - SERVO_PULSE_NEUTRAL_US) /
-                           (SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US)) *
-                         VEHICLE_MAX_STEER_RAD;
+                           fmaxf(30.0f, s_servo_right_span_us)) *
+                         max_rad;
       }
       if (s_cli_override_active) {
         s_manual_override = true;
@@ -795,7 +854,7 @@ static void handleAsciiCommand(const char *raw_line) {
     } else {
       Serial.printf(
           "{\"error\":\"Pulse out of bounds (%.0f-%.0f us): %.1f\"}\n",
-          SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US, us);
+          min_bound, max_bound, us);
     }
   } else if (line.equalsIgnoreCase("BENCH") || line.equalsIgnoreCase("FAKE")) {
     s_fake_data_active = !s_fake_data_active;
@@ -857,10 +916,11 @@ static void handleAsciiCommand(const char *raw_line) {
             : (c.slip_state == SLIP_UNDERSTEER ? "UNDERSTEER" : "NORMAL"),
         c.slip_ratio, c.yaw_error, c.is_countersteering ? "YES" : "NO");
     Serial.printf(
-        " Traction Ctrl: GYRO=%d TV=%d FENV=%d OS_MU=%.2f | TV(Kp=%.2f Kd=%.3f Vff=%.2f) | dOmegaTV=%+.2f rad/s dVff=%+.2f V\n",
+        " Traction Ctrl: GYRO=%d TV=%d FENV=%d MU=%.2f OS_MU=%.2f | TV(Kp=%.2f Kd=%.3f Vff=%.2f) | dOmegaTV=%+.2f rad/s dVff=%+.2f V\n",
         s_ediff.isGyroAssistEnabled() ? 1 : 0,
         s_ediff.isRearTVEnabled() ? 1 : 0,
         s_ediff.isFrontEnvelopeEnabled() ? 1 : 0,
+        s_road_mu.load(std::memory_order_relaxed),
         s_ediff.getOversteerMuCap(),
         s_ediff.getTvKpPsi(),
         s_ediff.getTvKdPsi(),
@@ -1004,14 +1064,14 @@ static void handleAsciiCommand(const char *raw_line) {
     if (deg >= 0.0f && deg <= 180.0f) {
       s_direct_servo_pulse = servoAngleToPulse(deg);
       s_manual_servo_direct = true;
+      s_manual_servo_raw_abs = false;
       s_servo.enable();
       float trimmed_us = fmaxf(
           SERVO_HARD_MIN_US,
           fminf(SERVO_HARD_MAX_US, s_direct_servo_pulse + s_servo_trim_us));
       s_servo.setPulseUs(trimmed_us);
-      // Map 0..180 deg dial (0=Left 1294us -> +MAX_STEER, 90=Center 1565us ->
-      // 0, 180=Right 1836us -> -MAX_STEER)
-      s_manual_steer = ((90.0f - deg) / 90.0f) * VEHICLE_MAX_STEER_RAD;
+      // Map 0..180 deg dial (0=Left -> +MAX_STEER, 90=Center -> 0, 180=Right -> -MAX_STEER)
+      s_manual_steer = ((90.0f - deg) / 90.0f) * s_ediff.getMaxSteerRad();
       if (s_cli_override_active) {
         s_manual_override = true;
       }
@@ -1020,6 +1080,40 @@ static void handleAsciiCommand(const char *raw_line) {
       Serial.printf("{\"error\":\"Angle out of bounds (0-180 deg): %.1f\"}\n",
                     deg);
     }
+  } else if (line.startsWith("SERVO_CAL ") || line.startsWith("servo_cal ")) {
+    float min_us = 0.0f, center_us = 0.0f, max_us = 0.0f;
+    float max_steer_deg = s_ediff.getMaxSteerRad() * (180.0f / 3.14159265358979323846f);
+    float ack_pct = s_ediff.getAckermannPercent() * 100.0f;
+    int parsed = sscanf(line.c_str() + 10, "%f %f %f %f %f",
+                        &min_us, &center_us, &max_us, &max_steer_deg, &ack_pct);
+    if (parsed >= 3 && min_us >= SERVO_HARD_MIN_US && max_us <= SERVO_HARD_MAX_US &&
+        (center_us - min_us) >= 30.0f && (max_us - center_us) >= 30.0f) {
+      s_servo_trim_us = fmaxf(-500.0f, fminf(500.0f, center_us - SERVO_PULSE_NEUTRAL_US));
+      s_servo_left_span_us = fmaxf(30.0f, fminf(900.0f, center_us - min_us));
+      s_servo_right_span_us = fmaxf(30.0f, fminf(900.0f, max_us - center_us));
+      s_ediff.setServoSpans(s_servo_left_span_us, s_servo_right_span_us);
+      if (parsed >= 4 && max_steer_deg >= 10.0f && max_steer_deg <= 60.0f) {
+        s_ediff.setMaxSteerRad(max_steer_deg * (3.14159265358979323846f / 180.0f));
+      }
+      if (parsed >= 5 && ack_pct >= 0.0f && ack_pct <= 150.0f) {
+        s_ediff.setAckermannPercent(ack_pct / 100.0f);
+      }
+      sendServoCalibrationJson();
+    } else {
+      Serial.println(F("{\"error\":\"Invalid SERVO_CAL args (min center max [max_steer_deg] [ack_pct])\"}"));
+    }
+  } else if (line.equalsIgnoreCase("SERVO_CAL_SAVE")) {
+    Preferences prefs;
+    prefs.begin("servo_cfg", false);
+    prefs.putFloat("trim_us", s_servo_trim_us);
+    prefs.putFloat("left_span_us", s_servo_left_span_us);
+    prefs.putFloat("right_span_us", s_servo_right_span_us);
+    prefs.putFloat("max_steer_rad", s_ediff.getMaxSteerRad());
+    prefs.putFloat("ackermann_pct", s_ediff.getAckermannPercent());
+    prefs.end();
+    sendServoCalibrationJson();
+  } else if (line.equalsIgnoreCase("SERVO_CAL_GET")) {
+    sendServoCalibrationJson();
   } else if (line.startsWith("TRIM ") || line.startsWith("trim ")) {
     float trim_us = line.substring(5).toFloat();
     trim_us = fmaxf(-500.0f, fminf(500.0f, trim_us));
@@ -1046,9 +1140,11 @@ static void handleAsciiCommand(const char *raw_line) {
     s_manual_override = false;
     s_cli_override_active = false;
     s_manual_servo_direct = false;
+    s_manual_servo_raw_abs = false;
     s_fake_data_active = false;
     s_drive_stopped = true;
     s_clear_wheel_isolation.store(true, std::memory_order_release);
+    s_road_mu.store(DEFAULT_ROAD_MU, std::memory_order_relaxed);
     s_ediff.reset();
     s_fusion.reset();
     s_servo.setPulseUs(fmaxf(
@@ -1102,6 +1198,12 @@ static void handleAsciiCommand(const char *raw_line) {
     if (mu_os >= 0.40f && mu_os <= 2.50f) {
       s_ediff.setOversteerMuCap(mu_os);
       Serial.printf(">>> Oversteer Mu Cap: %.2f\n", s_ediff.getOversteerMuCap());
+    }
+  } else if (line.startsWith("MU ") || line.startsWith("mu ")) {
+    float mu_val = line.substring(3).toFloat();
+    if (mu_val >= 0.30f && mu_val <= 1.30f) {
+      s_road_mu.store(mu_val, std::memory_order_relaxed);
+      Serial.printf(">>> Road Mu Updated: %.3f\n", mu_val);
     }
   }
 }
@@ -1181,6 +1283,7 @@ static void ioTask(void *pvParameters) {
                     s_manual_steer = (float)cmd->target_steer_mrad / 1000.0f;
                     s_manual_override = true;
                     s_manual_servo_direct = false;
+                    s_manual_servo_raw_abs = false;
                     s_fake_data_active = false;
                     if (cmd->target_v_mm_s != 0 && !s_estop_latched &&
                         s_drive_stopped) {
@@ -1418,9 +1521,26 @@ void setup() {
     Preferences prefs;
     prefs.begin("servo_cfg", true);
     float saved_trim = prefs.getFloat("trim_us", 0.0f);
+    float saved_lspan = prefs.getFloat("left_span_us", SERVO_PULSE_NEUTRAL_US - SERVO_PULSE_MIN_US);
+    float saved_rspan = prefs.getFloat("right_span_us", SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US);
+    float saved_max_steer = prefs.getFloat("max_steer_rad", VEHICLE_MAX_STEER_RAD);
+    float saved_ack = prefs.getFloat("ackermann_pct", VEHICLE_ACKERMANN_PCT);
     prefs.end();
     if (!isnan(saved_trim)) {
       s_servo_trim_us = fmaxf(-500.0f, fminf(500.0f, saved_trim));
+    }
+    if (!isnan(saved_lspan) && saved_lspan >= 30.0f && saved_lspan <= 900.0f) {
+      s_servo_left_span_us = saved_lspan;
+    }
+    if (!isnan(saved_rspan) && saved_rspan >= 30.0f && saved_rspan <= 900.0f) {
+      s_servo_right_span_us = saved_rspan;
+    }
+    s_ediff.setServoSpans(s_servo_left_span_us, s_servo_right_span_us);
+    if (!isnan(saved_max_steer) && saved_max_steer >= 0.15f && saved_max_steer <= 1.05f) {
+      s_ediff.setMaxSteerRad(saved_max_steer);
+    }
+    if (!isnan(saved_ack) && saved_ack >= 0.0f && saved_ack <= 1.50f) {
+      s_ediff.setAckermannPercent(saved_ack);
     }
   }
   s_servo.begin(SERVO_PULSE_NEUTRAL_US + s_servo_trim_us);

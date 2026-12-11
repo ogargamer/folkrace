@@ -154,11 +154,15 @@ class AutoServoCenterCalibrator:
         send_cmd: Callable[[bytes], bool],
         get_center_us: Callable[[], float],
         save_center_us: Callable[[float], float],
+        is_busy_external: Optional[Callable[[], bool]] = None,
+        on_center_saved: Optional[Callable[[float, bool], None]] = None,
     ):
         self._get_telemetry = get_telemetry
         self._send_cmd = send_cmd
         self._get_center_us = get_center_us
         self._save_center_us = save_center_us
+        self._is_busy_external = is_busy_external
+        self._on_center_saved = on_center_saved
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -248,6 +252,8 @@ class AutoServoCenterCalibrator:
         return min_front if min_front < stop_dist else None
 
     def _preflight_check(self, pkt: Dict[str, Any], drive_dist_m: float) -> Optional[str]:
+        if self._is_busy_external is not None and self._is_busy_external():
+            return "Steering calibration is currently running — wait or stop it first"
         if pkt.get("planner_running"):
             return "Stop Path Planner before running Auto Servo Center"
         if pkt.get("mode") == "ESTOP":
@@ -286,6 +292,7 @@ class AutoServoCenterCalibrator:
         drive_distance_m: Optional[float] = None,
         tolerance_deg_per_m: Optional[float] = None,
         trim_offset_us: Optional[float] = None,
+        retune_endpoints: bool = False,
     ) -> Dict[str, Any]:
         with self._lock:
             if self._status["running"]:
@@ -340,7 +347,7 @@ class AutoServoCenterCalibrator:
             )
             self._thread = threading.Thread(
                 target=self._run_worker,
-                args=(initial_center, max_iters, speed, drive_dist, tol_deg_m),
+                args=(initial_center, max_iters, speed, drive_dist, tol_deg_m, bool(retune_endpoints)),
                 daemon=True,
                 name="AutoServoCenter",
             )
@@ -644,9 +651,11 @@ class AutoServoCenterCalibrator:
         cruise_speed: float,
         drive_distance_m: float,
         tol_deg_per_m: float,
+        retune_endpoints: bool = False,
     ) -> None:
         center_us = initial_center_us
         history: List[Dict[str, Any]] = []
+        saved_center_for_cb: Optional[float] = None
 
         prev_u: Optional[float] = None
         prev_k: Optional[float] = None
@@ -728,6 +737,7 @@ class AutoServoCenterCalibrator:
                 if abs(drift_deg_per_m) <= tol_deg_per_m:
                     history.append(entry)
                     saved = self._save_center_us(center_us)
+                    saved_center_for_cb = saved
                     self._apply_trim(saved)
                     self._sleep(0.05)
                     self._send_cmd(b"TRIM_SAVE\n")
@@ -831,6 +841,7 @@ class AutoServoCenterCalibrator:
 
                 if improved or within_soft_band:
                     saved = self._save_center_us(best["center_us"])
+                    saved_center_for_cb = saved
                     self._apply_trim(saved)
                     self._sleep(0.05)
                     self._send_cmd(b"TRIM_SAVE\n")
@@ -881,3 +892,9 @@ class AutoServoCenterCalibrator:
             self._send_cmd(b"TV 1\n")
             self._send_cmd(b"RESET\n")
             self._update_status(running=False)
+
+        if saved_center_for_cb is not None and not self._stop_event.is_set() and self._on_center_saved is not None:
+            try:
+                self._on_center_saved(saved_center_for_cb, retune_endpoints)
+            except Exception:
+                pass

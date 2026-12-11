@@ -414,6 +414,7 @@ class FolkraceVehicle:
         self.v_cruise_max = float(self.brain.v_cruise_max)
         self._last_front_vtrq_avg = 0.0
         self._last_rear_vtrq_avg = 0.0
+        self._last_slip_state = "NORMAL"
 
         # Dynamic State Tracking
         self.step_counter = 0
@@ -568,6 +569,8 @@ class FolkraceVehicle:
         self.yaw_est = 0.0
         self._last_front_vtrq_avg = 0.0
         self._last_rear_vtrq_avg = 0.0
+        self._last_slip_state = "NORMAL"
+        self.mu_val = float(self.brain.mu_val)
 
         # Reset latency queues & pose history
         initial_tofs = {name: TOF_MAX_RANGE_M for name in TOF_SENSOR_NAMES}
@@ -905,6 +908,9 @@ class FolkraceVehicle:
                 pitch_rad=self.fusion.pitch,
                 roll_rad=self.fusion.roll,
                 imu_yaw_rad=(self.fusion.yaw if self.imu_dev is not None else None),
+                accel_fwd=self.fusion.a_forward,
+                accel_lat=self.fusion.a_lateral,
+                slip_state=self._last_slip_state,
             )
 
             self.was_recovering = (self.recovery_manager.state != StuckRecoveryState.NORMAL_DRIVE)
@@ -955,18 +961,22 @@ class FolkraceVehicle:
             beta_rear=beta_flow,
             gyro_z=live_gyro_z,
             target_steer_rad=self.cached_target_steer,
-            base_mu=self.base_mu,
+            base_mu=float(self.brain.mu_val),
             dt=dt,
         )
 
-        # Couple Dynamic MU to Upstream SL-MPC Planner & Low-Level Harness
-        new_mu = float(drift_res["effective_mu"])
-        if new_mu != self.mu_val:
-            self.mu_val = new_mu
-            if hasattr(self.planner, "set_dynamic_mu"):
-                self.planner.set_dynamic_mu(self.mu_val)
-            if hasattr(self.brain, "set_dynamic_mu"):
-                self.brain.set_dynamic_mu(self.mu_val)
+        # Couple Dynamic MU cleanly without overwriting AutonomousBrain's online mu_est
+        # when TractionDriftController dynamic MU scaling is disabled.
+        if self.drift_controller.enabled and self.drift_controller.enable_dynamic_mu:
+            new_mu = float(drift_res["effective_mu"])
+            if abs(new_mu - self.mu_val) > 1e-6:
+                self.mu_val = new_mu
+                if hasattr(self.planner, "set_dynamic_mu"):
+                    self.planner.set_dynamic_mu(self.mu_val)
+                if hasattr(self.brain, "set_dynamic_mu"):
+                    self.brain.set_dynamic_mu(self.mu_val)
+        else:
+            self.mu_val = float(self.brain.mu_val)
 
         # 4b. Ramp Detection & Speed Governance
         ramp_res = self.ramp_detector.update(
@@ -1013,6 +1023,7 @@ class FolkraceVehicle:
             bypass_speed_envelope=bypass_speed_envelope,
         )
         self.rate_limited_speed = float(diff_res["rate_limited_v"])
+        self._last_slip_state = str(diff_res.get("slip_state", "NORMAL"))
         self._last_front_vtrq_avg = 0.5 * (float(diff_res["vtrq_ff_FL"]) + float(diff_res["vtrq_ff_FR"]))
         self._last_rear_vtrq_avg = 0.5 * (float(diff_res["vtrq_ff_RL"]) + float(diff_res["vtrq_ff_RR"]))
 
@@ -1125,7 +1136,10 @@ class FolkraceVehicle:
                 "tilt_detected": bool(ramp_res["is_on_ramp"]),
                 "v_tilt_limit": ramp_res["speed_limit"] if ramp_res["is_on_ramp"] else None,
                 "rear_alpha": combined_alpha,
-                "effective_mu": drift_res["effective_mu"],
+                "effective_mu": round(float(self.mu_val), 4),
+                "mu_est": float(self.brain.last_traction_res.get("mu_est", self.mu_val)),
+                "mu_obs": float(self.brain.last_traction_res.get("mu_obs", self.mu_val)),
+                "traction": self.brain.last_traction_res,
                 "slip_state": diff_res["slip_state"],
                 "yaw_error": round(float(diff_res["yaw_error"]), 3),
             }
@@ -1177,7 +1191,10 @@ class FolkraceVehicle:
             "tilt_detected": bool(ramp_res["is_on_ramp"]),
             "v_tilt_limit": ramp_res["speed_limit"] if ramp_res["is_on_ramp"] else None,
             "rear_alpha": combined_alpha,
-            "effective_mu": drift_res["effective_mu"],
+            "effective_mu": round(float(self.mu_val), 4),
+            "mu_est": float(self.brain.last_traction_res.get("mu_est", self.mu_val)),
+            "mu_obs": float(self.brain.last_traction_res.get("mu_obs", self.mu_val)),
+            "traction": self.brain.last_traction_res,
             "slip_state": diff_res["slip_state"],
             "yaw_error": round(float(diff_res["yaw_error"]), 3),
             "yaw_fused": round(float(self.yaw_est), 4),

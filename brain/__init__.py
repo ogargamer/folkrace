@@ -22,6 +22,7 @@ _EXPORTS = {
     "RampDetector": (".ramp_detector", "RampDetector"),
     "ImuTrackFlowMapper": (".track_flow_mapper", "ImuTrackFlowMapper"),
     "TrackFlowQuery": (".track_flow_mapper", "TrackFlowQuery"),
+    "OnlineTractionEstimator": (".traction_estimator", "OnlineTractionEstimator"),
 }
 
 __all__ = list(_EXPORTS.keys())

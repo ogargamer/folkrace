@@ -53,6 +53,12 @@ from core_manager import set_core_affinity, get_core_affinity, get_system_cpu_st
 from debug_recorder import TelemetryFlightRecorder, TelemetryLogReader
 from flog_logger import get_flog_frame_count
 from auto_servo_center import AutoServoCenterCalibrator
+from auto_steering_cal import (
+    AutoSteeringCalibrator,
+    build_esp_servo_cal_commands,
+    normalize_servo_calibration,
+    shift_calibration_for_new_center,
+)
 
 PORT_HTTP = 8080
 PORT_UDP_RECV = 9876
@@ -98,8 +104,11 @@ class DebugServerState:
         self.planner_running: bool = False
         self._bench_t0: float = time.time()
         self._has_saved_trim_file: bool = os.path.exists(SERVO_TRIM_CFG_PATH)
-        self.servo_center_us: float = self._load_servo_center()
+        self.servo_calibration: Dict[str, Any] = self._load_servo_calibration()
+        self.servo_center_us: float = float(self.servo_calibration["servo_center_us"])
         self.esp_servo_center_us: Optional[float] = None
+        self.esp_servo_cal_supported: bool = False
+        self.esp_servo_cal: Optional[Dict[str, Any]] = None
         self.latest_pkt: Dict[str, Any] = {
             "time_step": 0,
             "timestamp": time.time(),
@@ -171,11 +180,21 @@ class DebugServerState:
         self._last_disk_check: float = 0.0
         self._cached_disk_free: float = 0.0
         self._cached_db_size: float = 0.0
+        self.auto_steering_cal = AutoSteeringCalibrator(
+            get_telemetry=self._get_telemetry_snapshot,
+            send_cmd=send_mcu_cmd,
+            get_calibration=self.get_servo_calibration,
+            save_calibration=self.save_servo_calibration,
+            is_busy_external=lambda: self.auto_servo_center.is_running(),
+            supports_praw=self.esp_supports_servo_cal,
+        )
         self.auto_servo_center = AutoServoCenterCalibrator(
             get_telemetry=self._get_telemetry_snapshot,
             send_cmd=send_mcu_cmd,
             get_center_us=self.get_servo_center_us,
             save_center_us=self.save_servo_center,
+            is_busy_external=self.auto_steering_cal.is_running,
+            on_center_saved=self._on_auto_center_saved,
         )
 
     def _get_telemetry_snapshot(self) -> Dict[str, Any]:
@@ -185,34 +204,109 @@ class DebugServerState:
             snap["_pkt_age_s"] = round(time.time() - self.last_pkt_time, 3) if self.last_pkt_time > 0 else 999.0
             return snap
 
+    def esp_supports_servo_cal(self) -> bool:
+        with self.lock:
+            return bool(self.esp_servo_cal_supported)
+
     def get_servo_center_us(self) -> float:
         with self.lock:
             return self.servo_center_us
 
-    def _load_servo_center(self) -> float:
-        """Load persisted servo neutral pulse (µs) from disk."""
+    def get_servo_calibration(self) -> Dict[str, Any]:
+        with self.lock:
+            return dict(self.servo_calibration)
+
+    def _load_servo_calibration(self) -> Dict[str, Any]:
+        """Load persisted servo neutral & endpoint calibration from disk."""
         try:
             if os.path.exists(SERVO_TRIM_CFG_PATH):
                 with open(SERVO_TRIM_CFG_PATH, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                val = float(data.get("servo_center_us", BASE_SERVO_NEUTRAL_US))
-                return max(SERVO_PULSE_MIN_US, min(SERVO_PULSE_MAX_US, val))
+                return normalize_servo_calibration(data)
         except Exception:
             pass
-        return BASE_SERVO_NEUTRAL_US
+        return normalize_servo_calibration(None)
 
-    def save_servo_center(self, center_us: float) -> float:
-        """Clamp, store, and persist servo neutral pulse (µs) to disk."""
-        clamped = round(max(SERVO_PULSE_MIN_US, min(SERVO_PULSE_MAX_US, float(center_us))), 1)
+    def _load_servo_center(self) -> float:
+        return float(self._load_servo_calibration()["servo_center_us"])
+
+    def save_servo_calibration(self, cal: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize, store, and persist full servo calibration to servo_trim.json."""
+        norm = normalize_servo_calibration(cal)
         with self.lock:
-            self.servo_center_us = clamped
+            self.servo_calibration = norm
+            self.servo_center_us = float(norm["servo_center_us"])
             self._has_saved_trim_file = True
         try:
             with open(SERVO_TRIM_CFG_PATH, "w", encoding="utf-8") as f:
-                json.dump({"servo_center_us": clamped}, f, indent=2)
+                json.dump(norm, f, indent=2)
         except Exception as e:
-            print(f"[DebugServer] Failed saving servo center: {e}")
-        return clamped
+            print(f"[DebugServer] Failed saving servo calibration: {e}")
+        if hasattr(self, "auto_steering_cal"):
+            self.auto_steering_cal.sync_calibration_view(norm)
+        return dict(norm)
+
+    def save_servo_center(self, center_us: float) -> float:
+        """
+        Clamp, store, and persist servo neutral pulse (µs) to disk,
+        automatically shifting saved min/max PWM by delta_center so saved
+        left/right turning angles stay preserved after servo horn removal.
+        """
+        with self.lock:
+            cur_cal = dict(self.servo_calibration)
+        updated, delta_us = shift_calibration_for_new_center(cur_cal, float(center_us))
+        saved = self.save_servo_calibration(updated)
+        if abs(delta_us) >= 0.05:
+            print(
+                f"[DebugServer] Servo center shifted {delta_us:+.1f} us -> "
+                f"min/ctr/max = {saved['servo_min_us']:.1f}/{saved['servo_center_us']:.1f}/{saved['servo_max_us']:.1f} us "
+                f"(preserved {saved['left_angle_deg']:.1f}° L / {saved['right_angle_deg']:.1f}° R)"
+            )
+        return float(saved["servo_center_us"])
+
+    def _on_auto_center_saved(self, saved_center_us: float, retune_endpoints: bool) -> None:
+        """Pushes shifted min/max PWM to ESP32 and optionally chains closed-loop endpoint retuning."""
+        cal = self.get_servo_calibration()
+        for cmd in build_esp_servo_cal_commands(cal, save_nvs=True):
+            send_mcu_cmd(cmd)
+            time.sleep(0.025)
+        if retune_endpoints and cal.get("calibrated"):
+            res = self.auto_steering_cal.start(mode="retarget_saved_angles")
+            if not res.get("started"):
+                print(f"[DebugServer] Post-center endpoint retune skipped: {res.get('error')}")
+
+    def sync_calibration_to_vehicle_config(self) -> Dict[str, Any]:
+        """Writes calibrated servo PWM limits, max_steering_rad, and ackermann_percent to brain/vehicle_config.json."""
+        cal = self.get_servo_calibration()
+        cfg_path = os.path.join(ROOT_DIR, "brain", "vehicle_config.json")
+        if not os.path.exists(cfg_path):
+            return {"ok": False, "error": f"vehicle_config.json not found at {cfg_path}"}
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg.setdefault("servo", {})
+            cfg.setdefault("vehicle", {})
+            cfg["servo"]["pulse_min_us"] = round(float(cal["servo_min_us"]), 1)
+            cfg["servo"]["pulse_neutral_us"] = round(float(cal["servo_center_us"]), 1)
+            cfg["servo"]["pulse_max_us"] = round(float(cal["servo_max_us"]), 1)
+            cfg["vehicle"]["max_steering_rad"] = round(float(cal["effective_max_steer_rad"]), 6)
+            cfg["vehicle"]["ackermann_percent"] = round(float(cal["ackermann_percent"]) / 100.0, 4)
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+            synced_params = False
+            sync_script = os.path.join(ROOT_DIR, "tools", "sync_params.py")
+            if os.path.exists(sync_script):
+                import subprocess
+                proc = subprocess.run([sys.executable, sync_script], capture_output=True, text=True, timeout=15)
+                synced_params = (proc.returncode == 0)
+            return {
+                "ok": True,
+                "config_path": cfg_path,
+                "synced_params": synced_params,
+                "calibration": cal,
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     def _generate_synthetic_benchmark_packet(self, now: float) -> Dict[str, Any]:
         """Generates dynamic synthetic sweep telemetry when benchmark mode is explicitly enabled."""
@@ -595,6 +689,11 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/auto_servo_center":
             self._send_json(STATE.auto_servo_center.get_status())
 
+        elif path == "/api/auto_steering_cal":
+            st = STATE.auto_steering_cal.get_status()
+            st["calibration"] = STATE.get_servo_calibration()
+            self._send_json(st)
+
         elif path == "/api/live":
             self._serve_live()
 
@@ -684,8 +783,9 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 cmd_str = f"V {v:.2f}\n"
             elif action == "steer":
                 deg = float(data.get("deg", 0.0))
-                # Convert steering angle (-32.2..+32.2 deg) to servo dial angle (0..180 deg, 90=Center, 0=Left, 180=Right)
-                dial_deg = max(0.0, min(180.0, 90.0 - (deg / 32.2166) * 90.0))
+                max_deg = max(5.0, float(STATE.get_servo_calibration().get("effective_max_steer_deg", 32.2166)))
+                # Convert steering angle (-max_deg..+max_deg) to servo dial angle (0..180 deg, 90=Center, 0=Left, 180=Right)
+                dial_deg = max(0.0, min(180.0, 90.0 - (deg / max_deg) * 90.0))
                 cmd_str = f"A {dial_deg:.1f}\n"
             elif action == "trim":
                 slider_trim = max(-60.0, min(60.0, float(data.get("trim_us", 0.0))))
@@ -727,12 +827,14 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                         drive_distance_m=data.get("drive_distance_m"),
                         tolerance_deg_per_m=data.get("tolerance_deg_per_m"),
                         trim_offset_us=data.get("trim_offset_us"),
+                        retune_endpoints=bool(data.get("retune_endpoints", False)),
                     )
                     self._send_json({
                         "status": "started" if res.get("started") else "error",
                         "error": res.get("error"),
                         "action": action,
                         "servo_center_us": STATE.servo_center_us,
+                        "servo_calibration": STATE.get_servo_calibration(),
                         "auto_servo_center": STATE.auto_servo_center.get_status(),
                     }, 200 if res.get("started") else 409)
                 else:
@@ -741,6 +843,7 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                         "status": "stopped",
                         "action": action,
                         "servo_center_us": STATE.servo_center_us,
+                        "servo_calibration": STATE.get_servo_calibration(),
                         "auto_servo_center": STATE.auto_servo_center.get_status(),
                     })
                 return
@@ -750,8 +853,53 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                     "status": "stopped",
                     "action": action,
                     "servo_center_us": STATE.servo_center_us,
+                    "servo_calibration": STATE.get_servo_calibration(),
                     "auto_servo_center": STATE.auto_servo_center.get_status(),
                 })
+                return
+            elif action in ("auto_steering_cal", "auto_steering_retune"):
+                enable = bool(data.get("enable", True))
+                if enable:
+                    mode = "retarget_saved_angles" if action == "auto_steering_retune" else str(data.get("mode", "calibrate_endpoints"))
+                    res = STATE.auto_steering_cal.start(
+                        mode=mode,
+                        min_pwm_us=data.get("min_pwm_us"),
+                        max_pwm_us=data.get("max_pwm_us"),
+                        arc_distance_m=data.get("arc_distance_m"),
+                        cruise_speed=data.get("cruise_speed"),
+                        inner_lock_deg=data.get("inner_lock_deg"),
+                        outer_lock_deg=data.get("outer_lock_deg"),
+                        tolerance_deg=data.get("tolerance_deg"),
+                        max_iterations=data.get("max_iterations"),
+                    )
+                    self._send_json({
+                        "status": "started" if res.get("started") else "error",
+                        "error": res.get("error"),
+                        "action": action,
+                        "servo_calibration": STATE.get_servo_calibration(),
+                        "auto_steering_cal": STATE.auto_steering_cal.get_status(),
+                    }, 200 if res.get("started") else 409)
+                else:
+                    STATE.auto_steering_cal.stop()
+                    self._send_json({
+                        "status": "stopped",
+                        "action": action,
+                        "servo_calibration": STATE.get_servo_calibration(),
+                        "auto_steering_cal": STATE.auto_steering_cal.get_status(),
+                    })
+                return
+            elif action == "auto_steering_cal_stop":
+                STATE.auto_steering_cal.stop()
+                self._send_json({
+                    "status": "stopped",
+                    "action": action,
+                    "servo_calibration": STATE.get_servo_calibration(),
+                    "auto_steering_cal": STATE.auto_steering_cal.get_status(),
+                })
+                return
+            elif action == "sync_vehicle_config":
+                res = STATE.sync_calibration_to_vehicle_config()
+                self._send_json(res, 200 if res.get("ok") else 500)
                 return
             elif action == "keepalive":
                 cmd_str = "CLI_KEEPALIVE\n"
@@ -764,6 +912,8 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
             if action in ("estop", "reset", "speed", "steer", "pulse", "bench") or (action == "motors" and not data.get("enable", True)) or (action == "planner" and data.get("enable", False)):
                 if STATE.auto_servo_center.is_running():
                     STATE.auto_servo_center.stop(f"Aborted due to {action}")
+                if STATE.auto_steering_cal.is_running():
+                    STATE.auto_steering_cal.stop(f"Aborted due to {action}")
 
             planner_active = False
             if action == "planner":
@@ -802,7 +952,9 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                     }
                     STATE.invalidate_caches()
             elif action == "save_trim_center":
-                ok = send_mcu_cmd(cmd_str.encode("utf-8")) and send_mcu_cmd(b"TRIM_SAVE\n") and send_mcu_cmd(b"TRIM_GET\n")
+                ok = True
+                for cal_cmd in build_esp_servo_cal_commands(STATE.get_servo_calibration(), save_nvs=True):
+                    ok = send_mcu_cmd(cal_cmd) and ok
             else:
                 ok = send_mcu_cmd(cmd_str.encode("utf-8"))
 
@@ -848,6 +1000,7 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 "fake_data": STATE.fake_data_active,
                 "planner_running": STATE.planner_running,
                 "servo_center_us": STATE.servo_center_us,
+                "servo_calibration": STATE.get_servo_calibration(),
                 "pipe": "pi4 -> esp32 -> stm32"
             })
         else:
@@ -985,7 +1138,10 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
             "cpu_affinity": list(get_core_affinity()),
             "servo_center_us": STATE.servo_center_us,
             "esp_servo_center_us": STATE.esp_servo_center_us,
+            "esp_servo_cal_supported": STATE.esp_servo_cal_supported,
+            "servo_calibration": STATE.get_servo_calibration(),
             "auto_servo_center": STATE.auto_servo_center.get_status(),
+            "auto_steering_cal": STATE.auto_steering_cal.get_status(),
         }
         self._send_json(data)
 
@@ -1256,6 +1412,8 @@ def udp_listener_worker():
                 "mcu_tof_port",
                 "esp_servo_center_us",
                 "esp_servo_trim_us",
+                "esp_servo_cal",
+                "esp_servo_cal_supported",
             )
 
             with STATE.lock:
@@ -1265,13 +1423,21 @@ def udp_listener_worker():
                     STATE.flog_frames = int(pkt.get("flog_frames") or 0)
                     STATE.flog_dropped = int(pkt.get("flog_dropped") or 0)
                     STATE.flog_bytes = int(pkt.get("flog_bytes") or 0)
+                if pkt.get("esp_servo_cal_supported"):
+                    STATE.esp_servo_cal_supported = True
+                if isinstance(pkt.get("esp_servo_cal"), dict):
+                    STATE.esp_servo_cal = dict(pkt["esp_servo_cal"])
+                    STATE.esp_servo_cal_supported = True
                 if pkt.get("esp_servo_center_us") is not None:
                     try:
                         esp_c = float(pkt["esp_servo_center_us"])
                         if SERVO_PULSE_MIN_US <= esp_c <= SERVO_PULSE_MAX_US:
                             STATE.esp_servo_center_us = round(esp_c, 1)
-                            if not STATE._has_saved_trim_file and not STATE.auto_servo_center.is_running():
-                                STATE.servo_center_us = STATE.esp_servo_center_us
+                            if not STATE._has_saved_trim_file and not STATE.auto_servo_center.is_running() and not STATE.auto_steering_cal.is_running():
+                                updated_cal, _ = shift_calibration_for_new_center(STATE.servo_calibration, STATE.esp_servo_center_us)
+                                STATE.servo_calibration = updated_cal
+                                STATE.servo_center_us = float(updated_cal["servo_center_us"])
+                                STATE.auto_steering_cal.sync_calibration_view(updated_cal)
                     except Exception:
                         pass
                 tof_diag_cache = getattr(STATE, "_latest_tof_diag", None)
@@ -1365,6 +1531,8 @@ def run_debug_server():
     finally:
         if STATE.auto_servo_center.is_running():
             STATE.auto_servo_center.stop("DebugServer shutting down")
+        if STATE.auto_steering_cal.is_running():
+            STATE.auto_steering_cal.stop("DebugServer shutting down")
         send_mcu_cmd(b"ESTOP\n")
         httpd.server_close()
         if STATE.recorder:
