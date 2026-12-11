@@ -536,7 +536,10 @@ class DebugServerState:
     def _get_total_recorded_frames(self) -> int:
         if self.recorder:
             return self.recorder.total_frames_recorded
-        if self.flog_frames > 0:
+        # Once the planner reports a .flog session, its recorded-frame count is the truth, even when 0
+        # (idle until "Start autonomous drive"). Falling back to total_frames_received would count every
+        # heartbeat packet as a frame.
+        if self.flog_session_id or self.flog_frames > 0:
             return self.flog_frames
         return self.total_frames_received
 

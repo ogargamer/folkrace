@@ -4917,7 +4917,14 @@
           document.getElementById("frameSlider").min = minFrameId;
         }
       }
-      if (n <= 0) return;
+      if (n <= 0) {
+        if (isLive && totalFrames > 0 && totFrames !== undefined) {
+          // New/idle session with nothing recorded yet: don't keep showing the previous session's count.
+          totalFrames = 0;
+          document.getElementById("lblFrame").innerText = "Frame 0 / 0";
+        }
+        return;
+      }
       totalFrames = n;
       const slider = document.getElementById("frameSlider");
       slider.max = totalFrames;
