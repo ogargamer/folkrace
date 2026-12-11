@@ -45,8 +45,8 @@
 
 // --- 4WD Wheel Polarity & Live 4-Bit Wheel Health Mask ---
 // Physical shaft polarity so +RPM always drives the chassis forward.
-#define WHEEL_SIGN_FL     ( 1.0f)
-#define WHEEL_SIGN_FR     ( 1.0f) // BENCH-VERIFY polarity before first live 4WD run
+#define WHEEL_SIGN_FL     (-1.0f) // Bench-verified: front axle reads negative when rolling forward
+#define WHEEL_SIGN_FR     (-1.0f) // Bench-verified: front axle reads negative when rolling forward
 #define WHEEL_SIGN_RL     ( 1.0f)
 #define WHEEL_SIGN_RR     (-1.0f) // Inverted physical mount vs FL/RL
 
