@@ -1412,6 +1412,11 @@
                   min="2" max="12" step="1" value="6">
               </label>
             </div>
+            <label style="display:flex;align-items:center;gap:6px;margin-top:5px;font-size:10px;color:var(--text-secondary);cursor:pointer;"
+              title="Centering always shifts saved min/max PWM by delta_center immediately. Check this to also run closed-loop L/R arc retuning after centering to eliminate servo-horn spline nonlinearity.">
+              <input type="checkbox" id="autoCenterRetuneChk" style="accent-color:var(--accent-cyan);">
+              <span>Re-tune L/R PWM arcs after centering to hit exact saved angles</span>
+            </label>
             <div id="autoCenterStatusBox"
               style="display:none;background:#0e121a;border:1px solid var(--border-color);padding:6px 8px;border-radius:4px;margin-top:6px;font-size:11px;line-height:1.4;">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -1442,6 +1447,99 @@
                   </thead>
                   <tbody id="autoCenterHistoryBody"></tbody>
                 </table>
+              </div>
+            </div>
+
+            <!-- Steering Min/Max PWM -> Turning Angle & Ackermann Calibration -->
+            <div style="margin-top:10px;padding-top:8px;border-top:1px solid #1c212c;">
+              <div class="slider-row" style="margin-bottom:4px;">
+                <span>Steering Min/Max PWM &amp; Ackermann Cal:</span>
+                <span id="steerCalBadge" style="font-weight:700;font-size:10px;color:var(--text-secondary);">DEFAULT</span>
+              </div>
+              <div id="steerCalSummary"
+                style="background:#0e121a;border:1px solid #1c212c;padding:6px 8px;border-radius:4px;font-family:Consolas,monospace;font-size:10px;line-height:1.5;color:var(--text-secondary);margin-bottom:6px;">
+                PWM: <span id="steerCalPwmTxt" style="color:var(--accent-cyan);">1239 / 1510 / 1781 µs</span>
+                · Turn: <span id="steerCalAngleTxt" style="color:var(--accent-gold);">32.2° L / 32.2° R</span>
+                <br>
+                Ackermann: <span id="steerCalAckTxt" style="color:var(--accent-green);">45.0%</span>
+                (<span id="steerCalKnuckleTxt">In 34.1° / Out 30.7°</span>)
+                · R<sub>min</sub>: <span id="steerCalRadiusTxt">0.21m / 0.21m</span>
+              </div>
+              <div
+                style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;font-size:10px;color:var(--text-secondary);">
+                <label style="display:flex;flex-direction:column;gap:2px;">Min PWM (L, µs)
+                  <input type="number" id="steerCalMinPwmInput" class="pid-input" style="padding:3px 6px;font-size:11px;"
+                    min="500" max="2400" step="1" value="1239">
+                </label>
+                <label style="display:flex;flex-direction:column;gap:2px;">Max PWM (R, µs)
+                  <input type="number" id="steerCalMaxPwmInput" class="pid-input" style="padding:3px 6px;font-size:11px;"
+                    min="600" max="2500" step="1" value="1781">
+                </label>
+                <label style="display:flex;flex-direction:column;gap:2px;">Arc Dist (m)
+                  <input type="number" id="steerCalArcInput" class="pid-input" style="padding:3px 6px;font-size:11px;"
+                    min="0.35" max="1.50" step="0.05" value="0.55">
+                </label>
+                <label style="display:flex;flex-direction:column;gap:2px;">Speed (m/s)
+                  <input type="number" id="steerCalSpeedInput" class="pid-input" style="padding:3px 6px;font-size:11px;"
+                    min="0.25" max="0.75" step="0.05" value="0.40">
+                </label>
+                <label style="display:flex;flex-direction:column;gap:2px;">Inner Lock (°)
+                  <input type="number" id="steerCalInnerInput" class="pid-input" style="padding:3px 6px;font-size:11px;"
+                    min="5" max="65" step="0.5" value="35.0"
+                    title="Physical inner-wheel lock angle (default MAX_SERVO_RAD = 35.0°) used for hybrid Ackermann %">
+                </label>
+                <label style="display:flex;flex-direction:column;gap:2px;">Outer (° opt)
+                  <input type="number" id="steerCalOuterInput" class="pid-input" style="padding:3px 6px;font-size:11px;"
+                    min="5" max="65" step="0.5" placeholder="auto"
+                    title="Optional measured outer-wheel lock angle; leave blank for hybrid Ackermann %">
+                </label>
+              </div>
+              <div class="preset-row" style="margin-top:6px;">
+                <button id="btnSteerCalMeasure" class="btn-preset" onclick="toggleAutoSteeringCal('calibrate_endpoints')"
+                  style="border-color:var(--accent-cyan);color:var(--accent-cyan);"
+                  title="Drive left/right arcs at Min & Max PWM to measure and save turning angles and Ackermann %">Calibrate
+                  Min/Max</button>
+                <button id="btnSteerCalRetune" class="btn-preset" onclick="toggleAutoSteeringCal('retarget_saved_angles')"
+                  style="border-color:var(--accent-gold);color:var(--accent-gold);"
+                  title="Closed-loop adjust Min & Max PWM until measured turning angles match your saved target angles">Re-tune
+                  Saved Angles</button>
+                <button id="btnSteerCalSyncCfg" class="btn-preset" onclick="syncSteeringVehicleConfig()"
+                  style="border-color:var(--accent-green);color:var(--accent-green);"
+                  title="Write calibrated min/center/max PWM, max_steering_rad, and ackermann_percent to brain/vehicle_config.json">Sync
+                  Config</button>
+              </div>
+              <div id="steerCalStatusBox"
+                style="display:none;background:#0e121a;border:1px solid var(--border-color);padding:6px 8px;border-radius:4px;margin-top:6px;font-size:11px;line-height:1.4;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <span id="steerCalPhase" style="font-weight:700;color:var(--accent-cyan);">IDLE</span>
+                  <span id="steerCalMetrics"
+                    style="color:var(--accent-gold);font-family:Consolas,monospace;font-size:10px;">Step 0/2 · 0.00/0.55 m</span>
+                </div>
+                <div style="width:100%;height:4px;background:#21262d;border-radius:2px;overflow:hidden;margin:4px 0;">
+                  <div id="steerCalProgBar"
+                    style="height:100%;width:0%;background:var(--accent-cyan);transition:width 0.15s ease;"></div>
+                </div>
+                <div id="steerCalMsg" style="color:var(--text-secondary);">Ready</div>
+                <div id="steerCalHistoryWrap"
+                  style="display:none;margin-top:6px;max-height:110px;overflow-y:auto;border-top:1px solid #1c212c;padding-top:4px;">
+                  <table
+                    style="width:100%;border-collapse:collapse;font-family:Consolas,monospace;font-size:10px;text-align:right;">
+                    <thead>
+                      <tr style="color:var(--text-secondary);border-bottom:1px solid #1c212c;">
+                        <th style="text-align:left;padding:2px 3px;">#</th>
+                        <th style="text-align:left;padding:2px 3px;">Side</th>
+                        <th style="padding:2px 3px;">PWM</th>
+                        <th style="padding:2px 3px;">Fwd°</th>
+                        <th style="padding:2px 3px;">Bwd°</th>
+                        <th style="padding:2px 3px;">Net°</th>
+                        <th style="padding:2px 3px;">Tgt°</th>
+                        <th style="padding:2px 3px;">Step</th>
+                        <th style="text-align:left;padding:2px 3px;">Mode</th>
+                      </tr>
+                    </thead>
+                    <tbody id="steerCalHistoryBody"></tbody>
+                  </table>
+                </div>
               </div>
             </div>
 
@@ -3544,8 +3642,14 @@
         } else {
           servoCenterUs = Math.max(500, Math.min(2500, servoCenterUs + sliderVal));
         }
+        if (data.servo_calibration) {
+          applyServoCalibrationUI(data.servo_calibration, true);
+        }
         updateTrimDisplay(0);
-        appendMcuConsole(`>>> Servo center permanently updated to ${formatUs(servoCenterUs)} µs (slider reset to 0 µs)`);
+        const minMaxNote = data.servo_calibration
+          ? ` (endpoints shifted to ${formatUs(data.servo_calibration.servo_min_us)} / ${formatUs(data.servo_calibration.servo_max_us)} µs)`
+          : "";
+        appendMcuConsole(`>>> Servo center permanently updated to ${formatUs(servoCenterUs)} µs${minMaxNote}`);
       } catch (err) {
         appendMcuConsole(`[ERROR] Failed saving servo center: ${err.message}`);
       }
@@ -3665,6 +3769,8 @@
           autoCenterPollTimer = null;
         }
         appendMcuConsole(`>>> [AutoCenter] ${st.phase}: ${st.message || ""}`);
+        // Refresh full calibration state (and pick up chained endpoint retune if active)
+        pollAutoSteeringCal();
       }
       autoCenterWasRunning = running;
     }
@@ -3688,11 +3794,13 @@
         const tolVal = parseFloat(document.getElementById("autoCenterTolInput")?.value);
         const triesVal = parseInt(document.getElementById("autoCenterTriesInput")?.value, 10);
         const trimVal = Number(document.getElementById("trimSlider")?.value) || 0;
+        const retuneChk = Boolean(document.getElementById("autoCenterRetuneChk")?.checked);
         if (Number.isFinite(distVal)) payload.drive_distance_m = distVal;
         if (Number.isFinite(spdVal)) payload.cruise_speed = spdVal;
         if (Number.isFinite(tolVal)) payload.tolerance_deg_per_m = tolVal;
         if (Number.isFinite(triesVal)) payload.max_iterations = triesVal;
         if (trimVal !== 0) payload.trim_offset_us = trimVal;
+        if (retuneChk) payload.retune_endpoints = true;
       }
       try {
         const res = await fetch("/api/mcu/command", {
@@ -3715,6 +3823,288 @@
         }
       } catch (err) {
         appendMcuConsole(`[ERROR] Auto Center failed: ${err.message}`);
+      }
+    }
+
+    let steerCalPollTimer = null;
+    let steerCalWasRunning = false;
+    let steerCalInputsInitialized = false;
+    let latestServoCal = null;
+
+    function applyServoCalibrationUI(cal, overwriteInputs = false) {
+      if (!cal || typeof cal !== "object") return;
+      latestServoCal = cal;
+      const minEl = document.getElementById("steerCalMinPwmInput");
+      const maxEl = document.getElementById("steerCalMaxPwmInput");
+      const activeEl = document.activeElement;
+      if (minEl && (overwriteInputs || (!steerCalInputsInitialized && activeEl !== minEl))) {
+        minEl.value = formatUs(cal.servo_min_us);
+      }
+      if (maxEl && (overwriteInputs || (!steerCalInputsInitialized && activeEl !== maxEl))) {
+        maxEl.value = formatUs(cal.servo_max_us);
+      }
+      steerCalInputsInitialized = true;
+
+      const pwmTxt = document.getElementById("steerCalPwmTxt");
+      const angleTxt = document.getElementById("steerCalAngleTxt");
+      const ackTxt = document.getElementById("steerCalAckTxt");
+      const knuckleTxt = document.getElementById("steerCalKnuckleTxt");
+      const radiusTxt = document.getElementById("steerCalRadiusTxt");
+      const badgeEl = document.getElementById("steerCalBadge");
+      const retuneBtn = document.getElementById("btnSteerCalRetune");
+
+      if (pwmTxt) {
+        pwmTxt.innerText = `${formatUs(cal.servo_min_us)} / ${formatUs(cal.servo_center_us)} / ${formatUs(cal.servo_max_us)} µs`;
+      }
+      if (angleTxt) {
+        angleTxt.innerText = `${Number(cal.left_angle_deg).toFixed(1)}° L / ${Number(cal.right_angle_deg).toFixed(1)}° R (eff ${Number(cal.effective_max_steer_deg).toFixed(1)}°)`;
+      }
+      if (ackTxt) {
+        ackTxt.innerText = `${Number(cal.ackermann_percent).toFixed(1)}%`;
+      }
+      if (knuckleTxt) {
+        knuckleTxt.innerText = `In ${Number(cal.inner_lock_deg).toFixed(1)}° / Out ${Number(cal.outer_lock_deg).toFixed(1)}°`;
+      }
+      if (radiusTxt) {
+        radiusTxt.innerText = `${Number(cal.left_turn_radius_m).toFixed(2)}m / ${Number(cal.right_turn_radius_m).toFixed(2)}m`;
+      }
+      if (badgeEl) {
+        if (!cal.calibrated) {
+          badgeEl.innerText = "DEFAULT";
+          badgeEl.style.color = "var(--text-secondary)";
+        } else if (cal.endpoints_verified_at_center) {
+          badgeEl.innerText = "CALIBRATED · LOCKED";
+          badgeEl.style.color = "var(--accent-green)";
+        } else {
+          const sh = Number(cal.last_center_shift_us) || 0;
+          badgeEl.innerText = `SHIFTED (${sh >= 0 ? "+" : ""}${sh.toFixed(1)} µs)`;
+          badgeEl.style.color = "var(--accent-gold)";
+        }
+      }
+      if (retuneBtn && !steerCalWasRunning) {
+        retuneBtn.disabled = !cal.calibrated;
+        retuneBtn.style.opacity = cal.calibrated ? "1.0" : "0.45";
+      }
+    }
+
+    function setSteerCalInputsDisabled(disabled) {
+      for (const id of [
+        "steerCalMinPwmInput",
+        "steerCalMaxPwmInput",
+        "steerCalArcInput",
+        "steerCalSpeedInput",
+        "steerCalInnerInput",
+        "steerCalOuterInput",
+      ]) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = Boolean(disabled);
+      }
+    }
+
+    function renderSteerCalHistory(history) {
+      const wrap = document.getElementById("steerCalHistoryWrap");
+      const tbody = document.getElementById("steerCalHistoryBody");
+      if (!wrap || !tbody) return;
+      if (!Array.isArray(history) || history.length === 0) {
+        wrap.style.display = "none";
+        tbody.textContent = "";
+        return;
+      }
+      wrap.style.display = "block";
+      tbody.textContent = "";
+      for (const row of history) {
+        const tr = document.createElement("tr");
+        tr.style.borderBottom = "1px solid #161b22";
+        const fmtDeg = (v) => typeof v === "number" ? `${v.toFixed(1)}°` : "--";
+        const stepVal = typeof row.step_us === "number" && row.step_us !== 0
+          ? `${row.step_us >= 0 ? "+" : ""}${row.step_us.toFixed(1)}`
+          : "--";
+        const errOk = typeof row.err_deg === "number" ? Math.abs(row.err_deg) <= 0.5 : true;
+        const cells = [
+          [String(row.iter ?? ""), "left", "var(--text-secondary)"],
+          [String(row.side || ""), "left", row.side === "LEFT" ? "var(--accent-cyan)" : "var(--accent-gold)"],
+          [formatUs(row.pwm_us), "right", "var(--text-primary)"],
+          [fmtDeg(row.fwd_deg), "right", "var(--text-primary)"],
+          [fmtDeg(row.bwd_deg), "right", "var(--text-primary)"],
+          [fmtDeg(row.angle_deg), "right", errOk ? "var(--accent-green)" : "var(--accent-gold)"],
+          [fmtDeg(row.target_deg), "right", "var(--text-secondary)"],
+          [stepVal, "right", "var(--text-primary)"],
+          [String(row.method || ""), "left", "var(--text-secondary)"],
+        ];
+        for (const [txt, align, col] of cells) {
+          const td = document.createElement("td");
+          td.textContent = txt;
+          td.style.padding = "2px 3px";
+          td.style.textAlign = align;
+          td.style.color = col;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    }
+
+    function updateAutoSteeringCalUI(st) {
+      if (!st) return;
+      if (st.calibration) {
+        applyServoCalibrationUI(st.calibration, !st.running && steerCalWasRunning);
+      }
+      const btnMeasure = document.getElementById("btnSteerCalMeasure");
+      const btnRetune = document.getElementById("btnSteerCalRetune");
+      const box = document.getElementById("steerCalStatusBox");
+      const phaseEl = document.getElementById("steerCalPhase");
+      const metricsEl = document.getElementById("steerCalMetrics");
+      const progBar = document.getElementById("steerCalProgBar");
+      const msgEl = document.getElementById("steerCalMsg");
+
+      const running = Boolean(st.running);
+      setSteerCalInputsDisabled(running);
+
+      if (btnMeasure) {
+        if (running && st.mode === "calibrate_endpoints") {
+          btnMeasure.innerText = "Stop Calibrate";
+          btnMeasure.style.borderColor = "var(--accent-red, #ff5252)";
+          btnMeasure.style.color = "var(--accent-red, #ff5252)";
+        } else {
+          btnMeasure.innerText = "Calibrate Min/Max";
+          btnMeasure.style.borderColor = "var(--accent-cyan)";
+          btnMeasure.style.color = "var(--accent-cyan)";
+          btnMeasure.disabled = running;
+        }
+      }
+      if (btnRetune) {
+        if (running && st.mode === "retarget_saved_angles") {
+          btnRetune.innerText = "Stop Re-tune";
+          btnRetune.style.borderColor = "var(--accent-red, #ff5252)";
+          btnRetune.style.color = "var(--accent-red, #ff5252)";
+          btnRetune.disabled = false;
+          btnRetune.style.opacity = "1.0";
+        } else {
+          btnRetune.innerText = "Re-tune Saved Angles";
+          btnRetune.style.borderColor = "var(--accent-gold)";
+          btnRetune.style.color = "var(--accent-gold)";
+          const canRetune = Boolean(st.calibrated || latestServoCal?.calibrated);
+          btnRetune.disabled = running || !canRetune;
+          btnRetune.style.opacity = (!running && canRetune) ? "1.0" : "0.45";
+        }
+      }
+
+      if (box && (running || (st.phase && st.phase !== "IDLE"))) {
+        box.style.display = "block";
+        phaseEl.innerText = st.phase || "IDLE";
+        let barColor = "var(--accent-cyan)";
+        if (st.phase === "CALIBRATED" || st.phase === "RETUNED") {
+          phaseEl.style.color = "var(--accent-green)";
+          barColor = "var(--accent-green)";
+        } else if (st.phase === "DONE_BEST") {
+          phaseEl.style.color = "var(--accent-gold)";
+          barColor = "var(--accent-gold)";
+        } else if (st.phase === "ERROR" || st.phase === "ABORTED") {
+          phaseEl.style.color = "var(--accent-red, #ff5252)";
+          barColor = "var(--accent-red, #ff5252)";
+        } else {
+          phaseEl.style.color = "var(--accent-cyan)";
+        }
+        const distNum = typeof st.distance_m === "number" ? st.distance_m : 0.0;
+        const tgtNum = typeof st.target_distance_m === "number" && st.target_distance_m > 0 ? st.target_distance_m : 0.55;
+        metricsEl.innerText = `Step ${st.iteration || 0}/${st.max_iterations || 2} · ${distNum.toFixed(2)}/${tgtNum.toFixed(2)} m · ${formatUs(st.servo_min_us)}/${formatUs(st.servo_max_us)} µs`;
+        if (progBar) {
+          const pct = (st.phase === "CALIBRATED" || st.phase === "RETUNED" || st.phase === "DONE_BEST")
+            ? 100
+            : Math.max(0, Math.min(100, (distNum / tgtNum) * 100));
+          progBar.style.width = `${pct.toFixed(1)}%`;
+          progBar.style.background = barColor;
+        }
+        msgEl.innerText = st.message || "";
+        renderSteerCalHistory(st.history || []);
+      }
+
+      if (running && !steerCalPollTimer) {
+        steerCalPollTimer = setInterval(pollAutoSteeringCal, 180);
+      }
+
+      if (steerCalWasRunning && !running) {
+        if (steerCalPollTimer) {
+          clearInterval(steerCalPollTimer);
+          steerCalPollTimer = null;
+        }
+        appendMcuConsole(`>>> [SteerCal] ${st.phase}: ${st.message || ""}`);
+      }
+      steerCalWasRunning = running;
+    }
+
+    async function pollAutoSteeringCal() {
+      try {
+        const res = await fetch("/api/auto_steering_cal");
+        if (res.ok) {
+          const st = await res.json();
+          updateAutoSteeringCalUI(st);
+        }
+      } catch (err) { }
+    }
+
+    async function toggleAutoSteeringCal(mode) {
+      const enable = !steerCalWasRunning;
+      const action = (mode === "retarget_saved_angles") ? "auto_steering_retune" : "auto_steering_cal";
+      const payload = { action: action, enable: enable, mode: mode };
+      if (enable) {
+        const minVal = parseFloat(document.getElementById("steerCalMinPwmInput")?.value);
+        const maxVal = parseFloat(document.getElementById("steerCalMaxPwmInput")?.value);
+        const arcVal = parseFloat(document.getElementById("steerCalArcInput")?.value);
+        const spdVal = parseFloat(document.getElementById("steerCalSpeedInput")?.value);
+        const innerVal = parseFloat(document.getElementById("steerCalInnerInput")?.value);
+        const outerRaw = document.getElementById("steerCalOuterInput")?.value;
+        const outerVal = outerRaw !== "" ? parseFloat(outerRaw) : NaN;
+        if (mode === "calibrate_endpoints") {
+          if (Number.isFinite(minVal)) payload.min_pwm_us = minVal;
+          if (Number.isFinite(maxVal)) payload.max_pwm_us = maxVal;
+          if (Number.isFinite(innerVal)) payload.inner_lock_deg = innerVal;
+          if (Number.isFinite(outerVal)) payload.outer_lock_deg = outerVal;
+        }
+        if (Number.isFinite(arcVal)) payload.arc_distance_m = arcVal;
+        if (Number.isFinite(spdVal)) payload.cruise_speed = spdVal;
+      }
+      try {
+        const res = await fetch("/api/mcu/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (data.error && !res.ok) {
+          appendMcuConsole(`[ERROR] Steering Cal: ${data.error}`);
+          return;
+        }
+        if (data.servo_calibration) {
+          applyServoCalibrationUI(data.servo_calibration, false);
+        }
+        if (data.auto_steering_cal) {
+          updateAutoSteeringCalUI(data.auto_steering_cal);
+        }
+        if (enable && data.auto_steering_cal?.running && !steerCalPollTimer) {
+          steerCalWasRunning = true;
+          steerCalPollTimer = setInterval(pollAutoSteeringCal, 180);
+          appendMcuConsole(`>>> [SteerCal] Started (${mode})...`);
+        }
+      } catch (err) {
+        appendMcuConsole(`[ERROR] Steering Cal failed: ${err.message}`);
+      }
+    }
+
+    async function syncSteeringVehicleConfig() {
+      try {
+        const res = await fetch("/api/mcu/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "sync_vehicle_config" })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          appendMcuConsole(`>>> [SteerCal] Synced brain/vehicle_config.json (sync_params=${data.synced_params})`);
+        } else {
+          appendMcuConsole(`[ERROR] Sync Config: ${data.error || "failed"}`);
+        }
+      } catch (err) {
+        appendMcuConsole(`[ERROR] Sync Config failed: ${err.message}`);
       }
     }
 
@@ -4375,6 +4765,12 @@
             if (data.auto_servo_center.running && !autoCenterPollTimer) {
               autoCenterPollTimer = setInterval(pollAutoServoCenter, 180);
             }
+          }
+          if (data.servo_calibration) {
+            applyServoCalibrationUI(data.servo_calibration, false);
+          }
+          if (data.auto_steering_cal) {
+            updateAutoSteeringCalUI(data.auto_steering_cal);
           }
           syncLiveFrameCounter(data.total_recorded, data.min_frame_id);
         }

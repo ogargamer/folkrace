@@ -113,6 +113,16 @@ public:
     void setOversteerMuCap(float mu_os_cap) {
         mu_os_cap_ = fmaxf(0.40f, mu_os_cap);
     }
+    void setServoSpans(float left_span_us, float right_span_us) {
+        servo_left_span_us_ = fmaxf(30.0f, fminf(900.0f, left_span_us));
+        servo_right_span_us_ = fmaxf(30.0f, fminf(900.0f, right_span_us));
+    }
+    void setMaxSteerRad(float max_steer_rad) {
+        max_steer_rad_ = fmaxf(0.15f, fminf(1.05f, max_steer_rad));
+    }
+    void setAckermannPercent(float ackermann_pct) {
+        ackermann_percent_ = fmaxf(0.0f, fminf(1.50f, ackermann_pct));
+    }
 
     bool isGyroAssistEnabled() const { return gyro_assist_enabled_; }
     bool isRearTVEnabled() const { return rear_tv_enabled_; }
@@ -121,6 +131,10 @@ public:
     float getTvKdPsi() const { return tv_kd_psi_; }
     float getTvMaxVff() const { return tv_max_vff_; }
     float getOversteerMuCap() const { return mu_os_cap_; }
+    float getServoLeftSpanUs() const { return servo_left_span_us_; }
+    float getServoRightSpanUs() const { return servo_right_span_us_; }
+    float getMaxSteerRad() const { return max_steer_rad_; }
+    float getAckermannPercent() const { return ackermann_percent_; }
 
     float getCurrentSteerRad() const { return current_steer_rad_; }
     float getRateLimitedSpeed() const { return rate_limited_speed_; }
@@ -164,6 +178,8 @@ private:
     float tv_kd_psi_;
     float tv_max_vff_;
     float mu_os_cap_;
+    float servo_left_span_us_;
+    float servo_right_span_us_;
 };
 
 #endif // ELECTRONIC_DIFF_H
