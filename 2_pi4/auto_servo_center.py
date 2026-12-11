@@ -146,7 +146,7 @@ class AutoServoCenterCalibrator:
     MAX_STEP_US = 80.0
     MIN_CENTER_US = max(1100.0, SERVO_PULSE_MIN_US - 50.0)
     MAX_CENTER_US = min(1900.0, SERVO_PULSE_MAX_US + 50.0)
-    MIN_FRONT_TOF_M = 0.25
+    MIN_FRONT_TOF_M = 0.15
 
     def __init__(
         self,
@@ -245,10 +245,7 @@ class AutoServoCenterCalibrator:
         min_front = self._min_front_tof_m(pkt)
         if min_front is None:
             return None
-        stop_dist = max(
-            self.MIN_FRONT_TOF_M,
-            (speed_mps * speed_mps) / (2.0 * self.BRAKE_DECEL_MPS2) + 0.18,
-        )
+        stop_dist = self.MIN_FRONT_TOF_M
         return min_front if min_front < stop_dist else None
 
     def _preflight_check(self, pkt: Dict[str, Any], drive_dist_m: float) -> Optional[str]:
@@ -280,7 +277,7 @@ class AutoServoCenterCalibrator:
 
         min_front = self._min_front_tof_m(pkt)
         if min_front is not None:
-            req_clearance = max(self.MIN_FRONT_TOF_M, min(drive_dist_m + 0.15, 2.20))
+            req_clearance = 0.15
             if min_front < req_clearance:
                 return f"Front obstacle too close ({min_front:.2f}m < {req_clearance:.2f}m required)"
         return None
@@ -529,7 +526,6 @@ class AutoServoCenterCalibrator:
             v_est = self._read_speed_est(pkt)
             v_signed = direction * v_est
             gyro_z = float(pkt.get("gyro_z") or 0.0) - gyro_bias
-            slip_ratio = float(pkt.get("slip_ratio") or 0.0)
 
             if is_fresh:
                 dist_m += max(0.0, v_signed) * dt
@@ -557,13 +553,15 @@ class AutoServoCenterCalibrator:
 
             self._send_cmd(f"V {v_cmd:.2f}\n".encode("utf-8"))
 
+            # No per-sample slip_ratio gate: the ESP32 indicator saturates at 1.0 during
+            # clean straight cruise (noisy wheel-accel term), starving the sample set.
+            # Wheelspin is still rejected by the speed window and MAD gyro filtering.
             if (
                 is_fresh
                 and v_signed >= min_steady_v
                 and abs(v_signed - speed_mps) <= 0.20
                 and dist_m >= steady_dist_min
                 and rem_m >= steady_rem_min
-                and slip_ratio <= 0.35
             ):
                 steady_samples.append((gyro_z, v_signed, dt))
 

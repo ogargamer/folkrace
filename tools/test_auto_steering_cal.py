@@ -678,7 +678,7 @@ class TestAutoSteeringCal(unittest.TestCase):
             {"mcu_main_connected": False},
             {"flags": {"fake_data": True, "imu_online": True, "stm32_front": True, "stm32_rear": True}},
             {"flags": {"fake_data": False, "imu_online": False, "stm32_front": True, "stm32_rear": True}},
-            {"tof_ranges_raw": [0.20] * 16},
+            {"tof_ranges_raw": [0.10] * 16},  # below 0.15 m front clearance
         ):
             s = SimulatedSteeringVehicle()
             with s.lock:

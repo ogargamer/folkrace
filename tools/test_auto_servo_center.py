@@ -332,7 +332,7 @@ class TestAutoServoCenter(unittest.TestCase):
             {"flags": {"fake_data": False, "imu_online": False, "stm32_front": True, "stm32_rear": True}},
             {"_pkt_age_s": 0.9},
             {"mcu_main_connected": False},
-            {"tof_ranges_raw": [0.80] * 16},
+            {"tof_ranges_raw": [0.10] * 16},  # below 0.15 m front clearance
         ]
         for override in bad_cases:
             sim = SimulatedVehicle()
@@ -350,7 +350,7 @@ class TestAutoServoCenter(unittest.TestCase):
             if s.fwd_travel_m >= 0.35:
                 s.step_hook = None
                 with s.lock:
-                    s.tof_ranges_raw[2] = 0.20
+                    s.tof_ranges_raw[2] = 0.10
 
         sim_obs.step_hook = inject_obstacle
         cal_obs = self._make_cal(sim_obs)

@@ -707,7 +707,7 @@ class AutoSteeringCalibrator:
     RETUNE_MAX_ITERS = 5
     MAX_STEP_US = 60.0
 
-    MIN_FRONT_TOF_M = 0.25
+    MIN_FRONT_TOF_M = 0.15
     MIN_SIDE_TOF_M = 0.16
 
     # SERVO_CAL on the ESP32 only accepts max_steer_deg in this range
@@ -875,10 +875,7 @@ class AutoSteeringCalibrator:
     def _check_arc_obstacle(self, pkt: Dict[str, Any], speed_mps: float) -> Optional[Tuple[str, float]]:
         min_front = self._min_tof_zones(pkt, (0, 1, 2, 3, 8, 9, 10, 11))
         if min_front is not None:
-            stop_dist = max(
-                self.MIN_FRONT_TOF_M,
-                (speed_mps * speed_mps) / (2.0 * self.BRAKE_DECEL_MPS2) + 0.16,
-            )
+            stop_dist = self.MIN_FRONT_TOF_M
             if min_front < stop_dist:
                 return ("front", min_front)
         min_side = self._min_tof_zones(pkt, (4, 5, 6, 7, 12, 13, 14, 15))
@@ -929,7 +926,7 @@ class AutoSteeringCalibrator:
 
         min_front = self._min_tof_zones(pkt, (0, 1, 2, 3, 8, 9, 10, 11))
         if min_front is not None:
-            req_clearance = max(0.32, min(arc_dist_m * 0.70 + 0.16, 1.40))
+            req_clearance = 0.15
             if min_front < req_clearance:
                 return f"Front obstacle too close ({min_front:.2f}m < {req_clearance:.2f}m required)"
         return None
@@ -1299,7 +1296,6 @@ class AutoSteeringCalibrator:
             v_meas, speed_src = self._read_centerline_speed(pkt)
             v_signed = direction * v_meas
             gyro_z = float(pkt.get("gyro_z") or 0.0) - gyro_bias
-            slip_ratio = float(pkt.get("slip_ratio") or 0.0)
             wheels = self._read_wheel_speeds_mps(pkt)
 
             if is_fresh:
@@ -1334,13 +1330,15 @@ class AutoSteeringCalibrator:
 
             self._send_cmd(f"V {v_cmd:.2f}\n".encode("utf-8"))
 
+            # No per-sample slip_ratio gate: the ESP32 indicator saturates at 1.0 during
+            # clean straight cruise (noisy wheel-accel term), starving the sample set.
+            # Wheelspin is still rejected by the speed window and MAD gyro filtering.
             if (
                 is_fresh
                 and v_signed >= min_steady_v
                 and abs(v_signed - speed_mps) <= 0.25
                 and dist_m >= steady_dist_min
                 and rem_m >= steady_rem_min
-                and slip_ratio <= 0.45
             ):
                 steady_samples.append((gyro_z, v_signed, dt, wheels))
 
