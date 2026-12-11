@@ -1,13 +1,9 @@
 # Raspberry Pi Connectivity Rule
 
-Find and reach the Pi with the same code as Pi4 Debug Studio (`1_launchers/4_pi4_debug_studio.py`), never with a hand-typed `ssh robot` / fixed IP. The Pi's IP changes per network (phone hotspot), and the studio already handles that: last known host, ARP cache, mDNS, defaults, then a subnet probe.
+The Pi's IP changes per network (phone hotspot) and it takes about 40-70 s to boot and join Wi-Fi. Reach it only through the one script below, never with a hand-typed `ssh robot` / fixed IP.
 
-- Resolve the SSH target once with `resolve_ssh_host()` (returns `admin@<ip>`, or `robot` on the old Wi-Fi, or `None`). Use the returned target for every ssh/scp. Run the studio's own functions for deploys: `sync_pi_stack(target)` and `restart_remote_service(target)`.
-- Call it from Python (the filename starts with a digit, so load it with importlib):
-
-  ```
-  python -c "import importlib.util as u; s=u.spec_from_file_location('studio','1_launchers/4_pi4_debug_studio.py'); m=u.module_from_spec(s); s.loader.exec_module(m); t=m.resolve_ssh_host(); print(t)"
-  ```
-
-- The studio's discovery is the only network probing allowed. Do not write your own ping loops, subnet sweeps, retry loops, or `ssh -o ConnectTimeout` guessing against fixed addresses, and do not use `connect_to_pi()` (it retries for 90 s).
-- If `resolve_ssh_host()` returns `None`: the Pi is unreachable. Do not call it again in a loop. Report immediately (common causes: still booting, brownout/undervoltage from weak USB power, powered off, or off the Wi-Fi/hotspot) and ask the user how to proceed. Call it again only after the user says the Pi is back or gives a host, passing that host as `preferred_host`.
+- **Run exactly this to connect:** `python tools/pi_connect.py`. It wraps Pi4 Debug Studio's `resolve_ssh_host()` (last known host, ARP cache, mDNS, defaults, subnet probe) in a single bounded boot-wait timer (default 90 s, `--wait N`, max 180 s, `--wait 0` = one attempt), printing elapsed/remaining time. The last stdout line on success is `PI_TARGET=<target>` (`admin@<ip>`, or `robot` on the old Wi-Fi). Use that target for every ssh/scp.
+- Follow-ups go through the same script so discovery runs once: `--run "<cmd>"` (command on the Pi), `--sync` (`sync_pi_stack`), `--restart` (`restart_remote_service`). Example: `python tools/pi_connect.py --sync --restart`.
+- The script owns the wait. Do not wrap it in a loop, call it again, or add your own `sleep`/ping loops, subnet sweeps, `ssh -o ConnectTimeout` guessing against fixed addresses, or `connect_to_pi()`. Do not call `resolve_ssh_host()` directly.
+- Exit 1 means the Pi stayed unreachable for the whole wait window. Stop and report immediately (common causes: still booting longer than the window, brownout/undervoltage from weak USB power, powered off, or off the Wi-Fi/hotspot) and ask the user how to proceed. Rerun only after the user says the Pi is back (`python tools/pi_connect.py`) or gives a host (`--host <ip>`).
+- If the user says the Pi was just powered on, the default 90 s window already covers boot; do not lengthen it unless they say it is slower.
