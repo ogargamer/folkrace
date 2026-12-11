@@ -420,6 +420,63 @@ class TestAutoServoCenter(unittest.TestCase):
         self.assertTrue(sim.gyro_assist)
         self.assertTrue(sim.tv_enabled)
 
+    def test_inverted_plant_sign_is_learned_and_converges(self) -> None:
+        """Field log 2026-12-11: reversed linkage/yaw sign made every step grow the drift."""
+        start_center = 1377.7
+        true_center = 1382.0
+        sim = SimulatedVehicle(true_center_us=true_center, steer_gain=-0.65, static_bias=0.002, drive_bias=-0.02)
+        sim.trim_us = start_center - BASE_SERVO_NEUTRAL_US
+        cal = self._make_cal(sim)
+        self.assertTrue(cal.start(max_iterations=6, tolerance_deg_per_m=0.8)["started"])
+        st = _wait_done(cal)
+        self.assertEqual(st["phase"], "CONVERGED", st)
+        self.assertAlmostEqual(st["servo_center_us"], true_center, delta=1.5)
+        self.assertEqual(st["slope_sign"], 1.0, st)
+        self.assertTrue(st["slope_sign_confirmed"])
+        self.assertLessEqual(len(st["history"]), 5, st["history"])
+        # Drift must never run away like the field log did (-2.5 -> -12 deg/m)
+        self.assertLess(max(abs(h["drift_deg_per_m"]) for h in st["history"]), 5.0, st["history"])
+
+        # Learned sign carries over: second run from an offset starts in the right direction
+        sim.trim_us = (true_center + 10.0) - BASE_SERVO_NEUTRAL_US
+        self.assertTrue(cal.start(max_iterations=6, tolerance_deg_per_m=0.8)["started"])
+        st2 = _wait_done(cal)
+        self.assertEqual(st2["phase"], "CONVERGED", st2)
+        first = st2["history"][0]
+        if first["step_us"] != 0.0:
+            self.assertLess(first["step_us"], 0.0, st2["history"])
+
+    def test_nominal_plant_keeps_sign(self) -> None:
+        sim = SimulatedVehicle(true_center_us=BASE_SERVO_NEUTRAL_US - 20.0)
+        cal = self._make_cal(sim)
+        self.assertTrue(cal.start(max_iterations=6)["started"])
+        st = _wait_done(cal)
+        self.assertEqual(st["phase"], "CONVERGED", st)
+        self.assertEqual(st["slope_sign"], -1.0)
+        self.assertFalse(any(h.get("sign_flipped") for h in st["history"]), st["history"])
+
+    def test_abort_mid_run_restores_persisted_trim(self) -> None:
+        sim = SimulatedVehicle(true_center_us=BASE_SERVO_NEUTRAL_US + 40.0)
+        cal = self._make_cal(sim)
+        legs = {"fwd": 0}
+
+        def abort_second_iteration(s: SimulatedVehicle) -> None:
+            if s.last_leg_dir == 1 and s.leg_sample_idx == 1:
+                legs["fwd"] += 1
+            if legs["fwd"] >= 2 and s.fwd_travel_m > 0.0 and s.leg_sample_idx > 30:
+                s.step_hook = None
+                cal.stop("User cancelled")
+
+        sim.step_hook = abort_second_iteration
+        self.assertTrue(cal.start()["started"])
+        st = _wait_done(cal)
+        self.assertEqual(st["phase"], "ABORTED", st)
+        self.assertGreaterEqual(len(st["history"]), 1)
+        self.assertNotEqual(st["history"][0]["step_us"], 0.0)
+        self.assertAlmostEqual(sim.trim_us, 0.0, delta=0.05)
+        self.assertEqual(sim.saved_centers, [])
+        self.assertAlmostEqual(st["servo_center_us"], BASE_SERVO_NEUTRAL_US, delta=0.05)
+
     def test_active_brake_sends_periodic_keepalive(self) -> None:
         sim = SimulatedVehicle(true_center_us=BASE_SERVO_NEUTRAL_US, brake_decel_mps2=1.0)
         cal = self._make_cal(sim)

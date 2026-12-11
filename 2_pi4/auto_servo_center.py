@@ -16,8 +16,11 @@
        bias via exact unequal-speed forward/backward curvature averaging:
          kappa_err = (omega_fwd - omega_bwd) / (v_fwd + v_bwd)
     6. Uses a safeguarded secant / bracketed Illinois root-finder (no double
-       integrator) to converge center_us within tolerance (<= 0.8 deg/m).
-    7. Persists converged center to servo_trim.json and ESP32 NVS (TRIM_SAVE).
+       integrator) to converge center_us within tolerance (<= 0.8 deg/m). The
+       sign of d(kappa)/d(center_us) is identified from measurements, so a
+       reversed servo linkage or yaw axis cannot turn it into positive feedback.
+    7. Persists converged center to servo_trim.json and ESP32 NVS (TRIM_SAVE);
+       on abort/error/no-improvement the persisted trim is re-applied.
 ================================================================================
 """
 
@@ -144,6 +147,15 @@ class AutoServoCenterCalibrator:
     MAX_ITERATIONS = 6
 
     MAX_STEP_US = 80.0
+    # Plant sign d(kappa)/d(center_us): firmware maps lower pulse = left (+kappa),
+    # i.e. negative. A reversed servo linkage or IMU yaw axis flips it, which turns
+    # a hard-coded sign into positive feedback (drift grows every iteration), so
+    # the sign is re-identified from measured (center_us, kappa) pairs each run.
+    NOMINAL_SLOPE_SIGN = -1.0
+    SIGN_ID_MIN_SPREAD_US = 2.0
+    SIGN_ID_MIN_DKAPPA = math.radians(0.8)  # rad/m change across the probed span
+    SIGN_ID_MIN_SLOPE_FRAC = 0.25  # of nominal |d(kappa)/d(us)|
+    PROBE_MIN_STEP_US = 3.0  # step floor until the sign is identified
     MIN_CENTER_US = max(1100.0, SERVO_PULSE_MIN_US - 50.0)
     MAX_CENTER_US = min(1900.0, SERVO_PULSE_MAX_US + 50.0)
     MIN_FRONT_TOF_M = 0.15
@@ -168,6 +180,8 @@ class AutoServoCenterCalibrator:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._tof_required: bool = False
+        # Learned plant sign carries over between runs (re-verified every run)
+        self._slope_sign: float = self.NOMINAL_SLOPE_SIGN
 
         self._status: Dict[str, Any] = {
             "running": False,
@@ -186,6 +200,8 @@ class AutoServoCenterCalibrator:
             "bwd_drift_deg_per_m": 0.0,
             "servo_center_us": float(get_center_us()),
             "last_step_us": 0.0,
+            "slope_sign": self._slope_sign,
+            "slope_sign_confirmed": False,
             "message": "Ready",
             "history": [],
         }
@@ -338,13 +354,15 @@ class AutoServoCenterCalibrator:
                     "bwd_drift_deg_per_m": 0.0,
                     "servo_center_us": initial_center,
                     "last_step_us": 0.0,
+                    "slope_sign": self._slope_sign,
+                    "slope_sign_confirmed": False,
                     "message": "Starting auto servo center...",
                     "history": [],
                 }
             )
             self._thread = threading.Thread(
                 target=self._run_worker,
-                args=(initial_center, max_iters, speed, drive_dist, tol_deg_m, bool(retune_endpoints)),
+                args=(initial_center, max_iters, speed, drive_dist, tol_deg_m, bool(retune_endpoints), base_center),
                 daemon=True,
                 name="AutoServoCenter",
             )
@@ -604,18 +622,27 @@ class AutoServoCenterCalibrator:
         k_neg: Optional[float],
         w_pos: float,
         w_neg: float,
+        slope_sign: float = NOMINAL_SLOPE_SIGN,
     ) -> Tuple[float, str]:
-        """Safeguarded Illinois bracketed / secant / kinematic step (u_pos < u_neg)."""
-        s_nom = -1.0 / (WHEELBASE * US_PER_RAD)
+        """
+        Safeguarded Illinois bracketed / secant / kinematic step.
+        slope_sign is the (learned) sign of d(kappa)/d(center_us); a bracket is any
+        pair of opposite-signed kappa points, in either pulse order.
+        """
+        sgn = 1.0 if slope_sign > 0.0 else -1.0
+        s_mag = 1.0 / (WHEELBASE * US_PER_RAD)
+
+        def kinematic() -> float:
+            return -sgn * 0.85 * math.atan(kappa_err * WHEELBASE) * US_PER_RAD
 
         if (
             u_pos is not None
             and u_neg is not None
             and k_pos is not None
             and k_neg is not None
-            and u_pos < u_neg
             and k_pos > 0.0
             and k_neg < 0.0
+            and abs(u_neg - u_pos) >= 0.1
         ):
             kp = w_pos * k_pos
             kn = w_neg * k_neg
@@ -626,21 +653,44 @@ class AutoServoCenterCalibrator:
             method = "bracket"
         elif prev_u is not None and prev_k is not None and abs(center_us - prev_u) >= 3.0:
             slope = (kappa_err - prev_k) / (center_us - prev_u)
-            if slope >= -0.20 * abs(s_nom):
-                step_us = 0.85 * math.atan(kappa_err * WHEELBASE) * US_PER_RAD
+            if slope * sgn <= 0.20 * s_mag:
+                step_us = kinematic()
                 method = "kinematic"
             else:
-                clamped_slope = max(-2.5 * abs(s_nom), min(-0.35 * abs(s_nom), slope))
-                step_us = -0.85 * (kappa_err / clamped_slope)
+                mag = max(0.35 * s_mag, min(2.5 * s_mag, abs(slope)))
+                step_us = -0.85 * kappa_err / (sgn * mag)
                 method = "secant"
         else:
-            step_us = 0.85 * math.atan(kappa_err * WHEELBASE) * US_PER_RAD
+            step_us = kinematic()
             method = "kinematic"
 
         step_us = max(-cls.MAX_STEP_US, min(cls.MAX_STEP_US, step_us))
         if abs(step_us) < 0.5:
-            step_us = 0.5 if kappa_err > 0.0 else -0.5
+            step_us = 0.5 if (-kappa_err * sgn) > 0.0 else -0.5
         return step_us, method
+
+    @classmethod
+    def _identify_slope_sign(cls, points: List[Tuple[float, float]]) -> Optional[float]:
+        """
+        Least-squares sign of d(kappa)/d(center_us) over this run's (center_us, kappa)
+        pairs. Returns None until the probed span shows a change clearly above noise.
+        """
+        if len(points) < 2:
+            return None
+        us = [p[0] for p in points]
+        spread = max(us) - min(us)
+        if spread < cls.SIGN_ID_MIN_SPREAD_US:
+            return None
+        u_mean = sum(us) / len(us)
+        k_mean = sum(p[1] for p in points) / len(points)
+        sxx = sum((u - u_mean) ** 2 for u in us)
+        if sxx <= 1e-9:
+            return None
+        slope = sum((u - u_mean) * (k - k_mean) for u, k in points) / sxx
+        s_mag = 1.0 / (WHEELBASE * US_PER_RAD)
+        if abs(slope) * spread < cls.SIGN_ID_MIN_DKAPPA or abs(slope) < cls.SIGN_ID_MIN_SLOPE_FRAC * s_mag:
+            return None
+        return 1.0 if slope > 0.0 else -1.0
 
     def _run_worker(
         self,
@@ -650,10 +700,14 @@ class AutoServoCenterCalibrator:
         drive_distance_m: float,
         tol_deg_per_m: float,
         retune_endpoints: bool = False,
+        persisted_center_us: Optional[float] = None,
     ) -> None:
         center_us = initial_center_us
         history: List[Dict[str, Any]] = []
         saved_center_for_cb: Optional[float] = None
+        restore_center_us = float(persisted_center_us) if persisted_center_us is not None else initial_center_us
+        points: List[Tuple[float, float]] = []
+        sign_confirmed = False
 
         prev_u: Optional[float] = None
         prev_k: Optional[float] = None
@@ -730,7 +784,19 @@ class AutoServoCenterCalibrator:
                     "center_us": round(center_us, 1),
                     "step_us": 0.0,
                     "method": "converged",
+                    "slope_sign": self._slope_sign,
                 }
+
+                # Re-identify the plant sign from every (center, kappa) pair so far
+                points.append((center_us, kappa_err))
+                est_sign = self._identify_slope_sign(points)
+                if est_sign is not None:
+                    if est_sign != self._slope_sign:
+                        self._slope_sign = est_sign
+                        entry["sign_flipped"] = True
+                    sign_confirmed = True
+                    entry["slope_sign"] = self._slope_sign
+                    self._update_status(slope_sign=self._slope_sign, slope_sign_confirmed=True)
 
                 if abs(drift_deg_per_m) <= tol_deg_per_m:
                     history.append(entry)
@@ -756,31 +822,21 @@ class AutoServoCenterCalibrator:
                     converged = True
                     break
 
-                # Update root-finding bracket before computing step
+                # Update Illinois bracket (latest kappa>0 and kappa<0 points, any pulse order)
                 if kappa_err > 0.0:
                     u_pos, k_pos = center_us, kappa_err
-                    if u_neg is not None and u_pos >= u_neg:
-                        u_neg, k_neg = None, None
-                        w_pos, w_neg = 1.0, 1.0
-                        last_side, same_side_count = None, 0
-                    else:
-                        same_side_count = (same_side_count + 1) if last_side == "pos" else 1
-                        last_side = "pos"
-                        w_pos = 1.0
-                        if same_side_count >= 2:
-                            w_neg *= 0.5
+                    same_side_count = (same_side_count + 1) if last_side == "pos" else 1
+                    last_side = "pos"
+                    w_pos = 1.0
+                    if same_side_count >= 2:
+                        w_neg *= 0.5
                 else:
                     u_neg, k_neg = center_us, kappa_err
-                    if u_pos is not None and u_pos >= u_neg:
-                        u_pos, k_pos = None, None
-                        w_pos, w_neg = 1.0, 1.0
-                        last_side, same_side_count = None, 0
-                    else:
-                        same_side_count = (same_side_count + 1) if last_side == "neg" else 1
-                        last_side = "neg"
-                        w_neg = 1.0
-                        if same_side_count >= 2:
-                            w_pos *= 0.5
+                    same_side_count = (same_side_count + 1) if last_side == "neg" else 1
+                    last_side = "neg"
+                    w_neg = 1.0
+                    if same_side_count >= 2:
+                        w_pos *= 0.5
 
                 step_us, method = self._compute_next_step_us(
                     center_us=center_us,
@@ -793,7 +849,11 @@ class AutoServoCenterCalibrator:
                     k_neg=k_neg,
                     w_pos=w_pos,
                     w_neg=w_neg,
+                    slope_sign=self._slope_sign,
                 )
+                # Until the sign is identified, probe far enough to see it above noise
+                if not sign_confirmed and method != "bracket" and abs(step_us) < self.PROBE_MIN_STEP_US:
+                    step_us = math.copysign(self.PROBE_MIN_STEP_US, step_us)
 
                 next_center = round(max(self.MIN_CENTER_US, min(self.MAX_CENTER_US, center_us + step_us)), 1)
                 if abs(next_center - center_us) < 0.05:
@@ -851,11 +911,11 @@ class AutoServoCenterCalibrator:
                     )
                     final_center = saved
                 else:
-                    self._apply_trim(initial_center_us)
-                    final_center = initial_center_us
+                    # Trim itself is restored in finally (shared with abort/error paths)
+                    final_center = restore_center_us
                     msg = (
                         f"Completed {max_iters} tries without improvement (best drift "
-                        f"{best['drift_deg_per_m']:+.2f} deg/m). Restored initial {initial_center_us:.1f} us"
+                        f"{best['drift_deg_per_m']:+.2f} deg/m). Restored saved {restore_center_us:.1f} us"
                     )
 
                 self._update_status(
@@ -886,6 +946,14 @@ class AutoServoCenterCalibrator:
             except Exception:
                 pass
             self._send_cmd(b"V 0.0\n")
+            # Abort / error / no-improvement: don't leave the ESP32 on an iterated
+            # (possibly runaway) trim in RAM — go back to the persisted center.
+            if saved_center_for_cb is None:
+                try:
+                    restored = self._apply_trim(restore_center_us)
+                    self._update_status(servo_center_us=restored)
+                except Exception:
+                    pass
             self._send_cmd(b"GYRO 1\n")
             self._send_cmd(b"TV 1\n")
             self._send_cmd(b"RESET\n")
