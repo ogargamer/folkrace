@@ -844,6 +844,14 @@ class AutoSteeringCalibrator:
     ESP_MAX_STEER_DEG = 60.0
     PRAW_CONFIRM_TIMEOUT_SEC = 0.6
 
+    # Post-save verification: drive the ESP32's own full-lock steering command
+    # (A 0 / A 180 -> saved command endpoints via SERVO_CAL), not a raw PWM, and
+    # check both sides reach effective_max_steer_deg.
+    VERIFY_ENABLED = True
+    VERIFY_TOL_DEG = 1.5
+    VERIFY_PULSE_TOL_US = 3.0
+    VERIFY_PULSE_WAIT_SEC = 0.40
+
     def __init__(
         self,
         get_telemetry: Callable[[], Dict[str, Any]],
@@ -892,6 +900,7 @@ class AutoSteeringCalibrator:
             "calibrated": cal["calibrated"],
             "endpoints_verified_at_center": cal["endpoints_verified_at_center"],
             "message": "Ready",
+            "verified": None,
             "history": [],
         }
 
@@ -1129,7 +1138,10 @@ class AutoSteeringCalibrator:
             self._tof_required = bool(telem.get("mcu_tof_connected"))
             self._stop_event.clear()
 
-            total_steps = 2 if mode_clean == "calibrate_endpoints" else (2 * max_iters)
+            if mode_clean == "calibrate_endpoints":
+                total_steps = 4 if (self.VERIFY_ENABLED and self._use_praw()) else 2
+            else:
+                total_steps = 2 * max_iters
             self._status.update(
                 {
                     "running": True,
@@ -1150,6 +1162,7 @@ class AutoSteeringCalibrator:
                         if mode_clean == "calibrate_endpoints"
                         else f"Starting closed-loop PWM re-tune to saved angles ({cal['left_angle_deg']:.1f}° L / {cal['right_angle_deg']:.1f}° R)..."
                     ),
+                    "verified": None,
                     "history": [],
                 }
             )
@@ -1238,6 +1251,98 @@ class AutoSteeringCalibrator:
         self._send_cmd(f"A {dial_deg:.1f}\n".encode("utf-8"))
         self._send_cmd(f"TRIM {trim_req:.1f}\n".encode("utf-8"))
         return round(base_pulse + trim_req, 1)
+
+    def _apply_esp_full_lock(self, side: str, expected_us: float) -> float:
+        """
+        Commands full lock through the ESP32's normal steering mapping (dial A 0 =
+        full left, A 180 = full right) and returns the servo pulse the ESP32 reports.
+        """
+        self._send_cmd(b"A 0.0\n" if side == "left" else b"A 180.0\n")
+        self._sleep(self.POST_STEER_WAIT_SEC)
+        t_end = self._now() + self.VERIFY_PULSE_WAIT_SEC
+        reported: Optional[float] = None
+        while not self._stop_event.is_set():
+            pkt = self._get_telemetry() or {}
+            val = pkt.get("servo_pulse_us")
+            if val is not None:
+                reported = float(val)
+                if abs(reported - expected_us) <= self.VERIFY_PULSE_TOL_US:
+                    break
+            if self._now() >= t_end:
+                break
+            self._sleep(0.03)
+        return round(reported, 1) if reported is not None else round(expected_us, 1)
+
+    def _verify_saved_endpoints(
+        self,
+        saved: Dict[str, Any],
+        center_us: float,
+        arc_dist_m: float,
+        cruise_speed: float,
+        gyro_bias: float,
+        history: List[Dict[str, Any]],
+        step_offset: int,
+    ) -> Dict[str, Any]:
+        """
+        Re-drives both sides through the ESP32 full-lock command and checks the
+        emitted pulse and measured angle against the saved calibration.
+        Returns {"ok": bool, "errors": [...], "max_err_deg": float}.
+        """
+        target_deg = float(saved["effective_max_steer_deg"])
+        errors: List[str] = []
+        max_err = 0.0
+        for i, side in enumerate(("left", "right")):
+            expected_us = float(saved["cmd_min_us"] if side == "left" else saved["cmd_max_us"])
+            self._update_status(
+                phase="VERIFY",
+                side=side,
+                iteration=step_offset + i + 1,
+                message=f"Verifying {side} full-lock command ({expected_us:.1f} us -> {target_deg:.1f}°)...",
+            )
+            res = self._measure_pwm_turning_angle(
+                side=side,
+                pwm_us=expected_us,
+                center_us=center_us,
+                est_steer_deg=target_deg if side == "left" else -target_deg,
+                arc_dist_m=arc_dist_m,
+                cruise_speed=cruise_speed,
+                gyro_bias=gyro_bias,
+                apply_fn=lambda s=side, e=expected_us: self._apply_esp_full_lock(s, e),
+            )
+            if not res["ok"]:
+                return {"ok": False, "errors": [f"{side} verify run failed: {res['error']}"], "max_err_deg": max_err}
+            err_deg = round(float(res["angle_deg"]) - target_deg, 2)
+            max_err = max(max_err, abs(err_deg))
+            history.append(
+                {
+                    "iter": step_offset + i + 1,
+                    "side": side.upper(),
+                    "pwm_us": res["pwm_us"],
+                    "fwd_deg": res["fwd_angle_deg"],
+                    "bwd_deg": res["bwd_angle_deg"],
+                    "angle_deg": res["angle_deg"],
+                    "target_deg": round(target_deg, 2),
+                    "err_deg": err_deg,
+                    "turn_radius_m": res["turn_radius_m"],
+                    "rear_enc_deg": res["rear_enc_angle_deg"],
+                    "front_ratio": res["front_speed_ratio"],
+                    "step_us": 0.0,
+                    "method": "verify",
+                }
+            )
+            self._update_status(history=history)
+            pulse_err = float(res["pwm_us"]) - expected_us
+            if abs(pulse_err) > self.VERIFY_PULSE_TOL_US:
+                errors.append(
+                    f"ESP32 full-{side} command output {res['pwm_us']:.1f} us, expected {expected_us:.1f} us "
+                    f"(SERVO_CAL not applied?)"
+                )
+            if abs(err_deg) > self.VERIFY_TOL_DEG:
+                errors.append(
+                    f"{side} full lock measured {res['angle_deg']:.2f}° vs {target_deg:.2f}° "
+                    f"({err_deg:+.2f}°, tolerance ±{self.VERIFY_TOL_DEG:.1f}°)"
+                )
+        return {"ok": not errors, "errors": errors, "max_err_deg": round(max_err, 2)}
 
     def _measure_static_gyro_bias(self) -> Dict[str, Any]:
         self._update_status(phase="BIAS_CAL", message="Measuring stationary IMU gyro bias...")
@@ -1507,10 +1612,18 @@ class AutoSteeringCalibrator:
         arc_dist_m: float,
         cruise_speed: float,
         gyro_bias: float,
+        apply_fn: Optional[Callable[[], float]] = None,
     ) -> Dict[str, Any]:
-        """Measures true centerline turning angle at fixed pwm_us via fwd+bwd arc pair."""
-        applied_us = self._apply_servo_pwm(pwm_us, est_steer_deg)
-        self._sleep(self.POST_STEER_WAIT_SEC)
+        """
+        Measures true centerline turning angle at fixed pwm_us via fwd+bwd arc pair.
+        apply_fn (optional) sets the steering instead of a raw PWM and returns the
+        pulse actually applied.
+        """
+        if apply_fn is not None:
+            applied_us = apply_fn()
+        else:
+            applied_us = self._apply_servo_pwm(pwm_us, est_steer_deg)
+            self._sleep(self.POST_STEER_WAIT_SEC)
 
         fwd = self._drive_arc_leg(side, +1, applied_us, cruise_speed, arc_dist_m, gyro_bias)
         if not fwd["ok"]:
@@ -2029,6 +2142,33 @@ class AutoSteeringCalibrator:
                         f"(In {saved['inner_lock_deg']:.1f}° / Out {saved['outer_lock_deg']:.1f}°)"
                     ),
                 )
+                if self.VERIFY_ENABLED and self._use_praw() and not self._stop_event.is_set():
+                    saved_msg = self.get_status()["message"]
+                    self._sleep(self.POST_STEER_WAIT_SEC)  # let SERVO_CAL / NVS writes land
+                    ver = self._verify_saved_endpoints(
+                        saved, center_us, arc_dist_m, cruise_speed, gyro_bias, history, step_offset=2
+                    )
+                    if self._stop_event.is_set():
+                        return
+                    if ver["ok"]:
+                        self._update_status(
+                            phase="CALIBRATED",
+                            side="",
+                            verified=True,
+                            history=history,
+                            message=f"{saved_msg} · Verified both full locks (max error {ver['max_err_deg']:.2f}°)",
+                        )
+                    else:
+                        self._update_status(
+                            phase="VERIFY_FAILED",
+                            side="",
+                            verified=False,
+                            history=history,
+                            message=(
+                                "Saved, but verification failed: " + "; ".join(ver["errors"])
+                                + ". Run Re-tune Saved Angles, or Calibrate Min/Max again."
+                            ),
+                        )
             else:
                 # mode == "retarget_saved_angles"
                 target_l = float(initial_cal["left_angle_deg"])

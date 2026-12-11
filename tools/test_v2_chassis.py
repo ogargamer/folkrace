@@ -224,6 +224,103 @@ class TestMirroredGyroDiagnosis(unittest.TestCase):
         self.assertIn("IMU_MOUNT_VERSION", st["message"])
 
 
+def _v2_sim(**kw) -> SimulatedSteeringVehicle:
+    """V2 numbers from the 2026-12-11 run: center 1382.3, 20.6° at 1134 us, 22.0° at 1630 us."""
+    sim = SimulatedSteeringVehicle(
+        true_center_us=1382.3,
+        left_gain_deg_per_us=20.6 / (1382.3 - 1134.0),
+        right_gain_deg_per_us=22.0 / (1630.0 - 1382.3),
+        supports_praw=True,
+        **kw,
+    )
+    with sim.lock:
+        sim.cal = normalize_servo_calibration({"servo_center_us": 1382.3})
+        sim.trim_us = 1382.3 - 1510.0
+    return sim
+
+
+class TestSteeringCalVerification(unittest.TestCase):
+    def _run(self, sim: SimulatedSteeringVehicle) -> Dict[str, object]:
+        cal = VirtualSteeringCalibrator(sim)
+        res = cal.start(mode="calibrate_endpoints", min_pwm_us=1134.0, max_pwm_us=1630.0)
+        self.assertTrue(res["started"], res)
+        return _wait_done(cal)
+
+    def test_verify_pass_drives_esp_full_lock_commands(self) -> None:
+        sim = _v2_sim()
+        st = self._run(sim)
+        self.assertEqual(st["phase"], "CALIBRATED", st["message"])
+        self.assertTrue(st["verified"])
+        self.assertEqual(st["max_iterations"], 4)
+        hist = st["history"]
+        self.assertEqual([h["method"] for h in hist], ["measure", "measure", "verify", "verify"])
+        # Verify goes through the ESP32's own steering path, after the calibration was sent
+        cmds = sim.commands
+        i_save = max(i for i, c in enumerate(cmds) if c.startswith("SERVO_CAL "))
+        self.assertIn("A 0.0", cmds[i_save:])
+        self.assertIn("A 180.0", cmds[i_save:])
+        saved = sim.cal
+        verify = {h["side"]: h for h in hist if h["method"] == "verify"}
+        # Right side is commanded at the shortened ESP endpoint, never driven during measure
+        self.assertAlmostEqual(verify["RIGHT"]["pwm_us"], saved["cmd_max_us"], delta=1.0)
+        self.assertLess(saved["cmd_max_us"], 1630.0)
+        for h in verify.values():
+            self.assertEqual(h["target_deg"], saved["effective_max_steer_deg"])
+            self.assertLessEqual(abs(h["err_deg"]), 1.5)
+        self.assertIn("Verified", st["message"])
+
+    def test_verify_flags_esp_not_applying_servo_cal(self) -> None:
+        class StaleEspSim(SimulatedSteeringVehicle):
+            def send_cmd(self, raw: bytes) -> bool:
+                if raw.decode().upper().startswith("SERVO_CAL "):
+                    with self.lock:
+                        self.commands.append(raw.decode().strip())
+                    return True  # firmware ignores the new endpoints
+                return super().send_cmd(raw)
+
+        sim = StaleEspSim(
+            true_center_us=1382.3,
+            left_gain_deg_per_us=20.6 / 248.3,
+            right_gain_deg_per_us=22.0 / 247.7,
+            supports_praw=True,
+        )
+        with sim.lock:
+            sim.cal = normalize_servo_calibration({"servo_center_us": 1382.3})
+            sim.trim_us = 1382.3 - 1510.0
+        st = self._run(sim)
+        self.assertEqual(st["phase"], "VERIFY_FAILED", st["message"])
+        self.assertFalse(st["verified"])
+        self.assertIn("SERVO_CAL not applied", st["message"])
+        # The measured calibration is still saved
+        self.assertTrue(sim.cal["calibrated"])
+        self.assertEqual(sim.cal["servo_min_us"], 1134.0)
+
+    def test_verify_flags_unrepeatable_angle(self) -> None:
+        sim = _v2_sim()
+
+        def loosen_after_save(s: SimulatedSteeringVehicle) -> None:
+            if any(c == "SERVO_CAL_SAVE" for c in s.commands):
+                s.step_hook = None
+                s.left_gain_deg_per_us *= 1.15  # linkage slop: left lock now ~3° further
+
+        sim.step_hook = loosen_after_save
+        st = self._run(sim)
+        self.assertEqual(st["phase"], "VERIFY_FAILED", st["message"])
+        self.assertIn("left full lock", st["message"])
+        self.assertIn("Re-tune Saved Angles", st["message"])
+
+    def test_legacy_firmware_skips_verify(self) -> None:
+        sim = _v2_sim()
+        sim.supports_praw = False
+        cal = VirtualSteeringCalibrator(sim)
+        cal._supports_praw = None  # no PRAW/SERVO_CAL: A dial uses compile-time spans
+        self.assertTrue(cal.start(mode="calibrate_endpoints", min_pwm_us=1134.0, max_pwm_us=1630.0)["started"])
+        st = _wait_done(cal)
+        self.assertEqual(st["phase"], "CALIBRATED", st["message"])
+        self.assertEqual([h["method"] for h in st["history"]], ["measure", "measure"])
+        self.assertNotIn("A 180.0", sim.commands)
+
+
 class TestSteeringFormPersistence(unittest.TestCase):
     """GUI Sync Config must save typed params permanently (like Set Center)."""
 

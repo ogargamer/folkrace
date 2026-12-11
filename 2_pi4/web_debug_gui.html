@@ -4122,7 +4122,7 @@
         if (st.phase === "CALIBRATED" || st.phase === "RETUNED") {
           phaseEl.style.color = "var(--accent-green)";
           barColor = "var(--accent-green)";
-        } else if (st.phase === "DONE_BEST") {
+        } else if (st.phase === "DONE_BEST" || st.phase === "VERIFY_FAILED") {
           phaseEl.style.color = "var(--accent-gold)";
           barColor = "var(--accent-gold)";
         } else if (st.phase === "ERROR" || st.phase === "ABORTED") {
@@ -4135,7 +4135,7 @@
         const tgtNum = typeof st.target_distance_m === "number" && st.target_distance_m > 0 ? st.target_distance_m : 0.55;
         metricsEl.innerText = `Step ${st.iteration || 0}/${st.max_iterations || 2} · ${distNum.toFixed(2)}/${tgtNum.toFixed(2)} m · ${formatUs(st.servo_min_us)}/${formatUs(st.servo_max_us)} µs`;
         if (progBar) {
-          const pct = (st.phase === "CALIBRATED" || st.phase === "RETUNED" || st.phase === "DONE_BEST")
+          const pct = (st.phase === "CALIBRATED" || st.phase === "RETUNED" || st.phase === "DONE_BEST" || st.phase === "VERIFY_FAILED")
             ? 100
             : Math.max(0, Math.min(100, (distNum / tgtNum) * 100));
           progBar.style.width = `${pct.toFixed(1)}%`;
