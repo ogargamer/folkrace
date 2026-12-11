@@ -8,8 +8,9 @@
  *   - Modulation:       Digital
  *   - Rotational Range: 180°
  *   - Refresh Rate:     333 Hz (Period = 3003.0 µs ≈ 3.0 ms)
- *   - Pulse Width:      1229 µs to 1771 µs
- *   - Neutral Position: 1500 µs (Center / 90°)
+ *   - Pulse Width:      boot default = servo.pulse_min/max_us from vehicle_config.json,
+ *                       adjustable at runtime with LIM inside the 500-2500 µs hard range
+ *   - Neutral Position: servo.pulse_neutral_us from vehicle_config.json (Center / 90°)
  *   - Dead Band:        2 µs
  *   - Control System:   PWM (LEDC Peripheral, 14-bit resolution = 0.183 µs/tick)
  *
@@ -28,7 +29,8 @@
  *       * GPIO 19/20: Native USB D-/D+.
  *
  * SERIAL COMMAND PROTOCOL (921600 Baud, LF / \n terminated):
- *   - P<us>        : Set pulse width in microseconds (e.g. "P1500", "P1229", "P1771")
+ *   - P<us>        : Set pulse width in microseconds (e.g. "P1510"), must be within LIM
+ *   - LIM <min> <max> : Set runtime pulse limits (500 <= min < neutral < max <= 2500)
  *   - A<deg>       : Set angle in degrees (e.g. "A90.0", "A0", "A180")
  *   - D or DISABLE : Cut PWM output (0% duty) so servo motor rests without holding torque
  *   - E or ENABLE  : Re-enable PWM output at the last target pulse width
@@ -49,10 +51,17 @@
 #define PWM_RESOLUTION    SERVO_PWM_RESOLUTION
 
 // Servo Mechanical & Electrical Limits
-#define PULSE_MIN_US      ((uint16_t)SERVO_PULSE_MIN_US)
+// Boot defaults come from vehicle_config.json; LIM changes them at runtime (not saved).
 #define PULSE_NEUTRAL_US  ((uint16_t)SERVO_PULSE_NEUTRAL_US)
-#define PULSE_MAX_US      ((uint16_t)SERVO_PULSE_MAX_US)
+#define PULSE_HARD_MIN_US 500       // Servo's absolute electrical range
+#define PULSE_HARD_MAX_US 2500
+#define LIMIT_MIN_GAP_US  10        // min/max must stay this far from neutral
 #define DEAD_BAND_US      2         // Minimum movement threshold
+
+uint16_t pulseMinUs = (uint16_t)SERVO_PULSE_MIN_US;
+uint16_t pulseMaxUs = (uint16_t)SERVO_PULSE_MAX_US;
+#define PULSE_MIN_US      pulseMinUs
+#define PULSE_MAX_US      pulseMaxUs
 
 // Math Constants for LEDC PWM
 // At 333 Hz, period = 1,000,000 / 333 = 3003.003 us
@@ -67,13 +76,13 @@ volatile float currentAngleDeg = 90.0f;
 volatile bool isPwmEnabled = true;
 
 // -----------------------------------------------------------------------------
-// Helper: Map Angle (0-180°) to Pulse Width (1229-1771 µs with 1500 µs Center)
+// Helper: Map Angle (0-180°) to Pulse Width (min..max µs with neutral at 90°)
 // -----------------------------------------------------------------------------
 uint16_t angleToPulseUs(float angleDeg) {
     if (angleDeg < 0.0f) angleDeg = 0.0f;
     if (angleDeg > 180.0f) angleDeg = 180.0f;
 
-    // Piecewise linear mapping respecting exact 1500 µs digital neutral at 90°
+    // Piecewise linear mapping respecting the exact neutral pulse at 90°
     if (angleDeg <= 90.0f) {
         return (uint16_t)(PULSE_MIN_US + (angleDeg / 90.0f) * (PULSE_NEUTRAL_US - PULSE_MIN_US) + 0.5f);
     } else {
@@ -82,7 +91,7 @@ uint16_t angleToPulseUs(float angleDeg) {
 }
 
 // -----------------------------------------------------------------------------
-// Helper: Map Pulse Width (1229-1771 µs) back to Angle (0-180°)
+// Helper: Map Pulse Width (min..max µs) back to Angle (0-180°)
 // -----------------------------------------------------------------------------
 float pulseUsToAngle(uint16_t pulseUs) {
     if (pulseUs <= PULSE_NEUTRAL_US) {
@@ -164,6 +173,12 @@ void sendTelemetry() {
     Serial.print(PWM_PERIOD_US, 1);
     Serial.print(",\"enabled\":");
     Serial.print(isPwmEnabled ? "true" : "false");
+    Serial.print(",\"min_us\":");
+    Serial.print(pulseMinUs);
+    Serial.print(",\"neutral_us\":");
+    Serial.print(PULSE_NEUTRAL_US);
+    Serial.print(",\"max_us\":");
+    Serial.print(pulseMaxUs);
     Serial.println("}");
 }
 
@@ -187,6 +202,25 @@ void processCommand(String line) {
     else if (line.equalsIgnoreCase("E") || line.equalsIgnoreCase("ENABLE")) {
         setPwmEnabled(true);
         sendTelemetry();
+    }
+    else if (line.length() >= 3 && line.substring(0, 3).equalsIgnoreCase("LIM")) {
+        // Runtime pulse limits, e.g. "LIM 500 2500"
+        long lo = 0, hi = 0;
+        if (sscanf(line.c_str() + 3, " %ld %ld", &lo, &hi) != 2) {
+            Serial.println("{\"error\":\"Usage: LIM <min_us> <max_us>\"}");
+        } else if (lo < PULSE_HARD_MIN_US || hi > PULSE_HARD_MAX_US ||
+                   lo > (long)PULSE_NEUTRAL_US - LIMIT_MIN_GAP_US ||
+                   hi < (long)PULSE_NEUTRAL_US + LIMIT_MIN_GAP_US) {
+            Serial.printf("{\"error\":\"LIM out of range: need %d <= min <= %d and %d <= max <= %d, got %ld %ld\"}\n",
+                          PULSE_HARD_MIN_US, PULSE_NEUTRAL_US - LIMIT_MIN_GAP_US,
+                          PULSE_NEUTRAL_US + LIMIT_MIN_GAP_US, PULSE_HARD_MAX_US, lo, hi);
+        } else {
+            pulseMinUs = (uint16_t)lo;
+            pulseMaxUs = (uint16_t)hi;
+            // Re-clamp the held pulse; this only moves the servo if it is outside the new range.
+            setPulseWidth(currentPulseUs);
+            sendTelemetry();
+        }
     }
     else if (line.charAt(0) == 'P' || line.charAt(0) == 'p') {
         // Direct pulse width command, e.g. "P1500"
@@ -243,7 +277,7 @@ void setup() {
     ledcAttachPin(SERVO_PIN, PWM_CHANNEL);
 #endif
 
-    // Move to 1500 us neutral position immediately
+    // Move to the neutral position immediately
     setPulseWidth(PULSE_NEUTRAL_US);
     sendTelemetry();
 }

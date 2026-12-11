@@ -19,20 +19,24 @@
          and MAD outlier rejection:
            kappa = (omega_fwd - omega_bwd) / (v_fwd + v_bwd)
            delta = atan(kappa * WHEELBASE)
-       - Computes hybrid Ackermann percentage from measured centerline angle
-         and inner-wheel physical lock (default MAX_SERVO_RAD or optional manual
-         inner/outer angles), plus kinematic 100%-Ackermann angles and encoder
-         cross-checks.
-       - Saves min/center/max PWM, left/right angles, spans, and Ackermann %
-         to servo_trim.json and pushes runtime calibration to ESP32 NVS.
+       - Ackermann %: measured only when the user enters BOTH inner and outer
+         wheel lock angles; otherwise the current value is kept (estimating it
+         from the gyro angle alone is too ill-conditioned to be useful).
+       - Saves min/center/max PWM (= physical locks), left/right angles, spans,
+         and Ackermann % to servo_trim.json. The ESP32 gets command endpoints
+         where both sides reach the LOWER of the two lock angles, so equal
+         +/- steering commands give equal angles.
 
-    2. Re-tune Saved Angles Mode ("retarget_saved_angles"):
-       - After removing/reinstalling the servo horn and running Auto Center
-         (which immediately shifts min/max PWM by delta_center), this mode runs
-         a safeguarded bracketed Illinois / secant / linear-gain root-finder on
-         min_pwm_us and max_pwm_us until the physical left and right turning
-         angles match the saved target angles within tolerance (compensating for
-         servo-arm spline cosine nonlinearity).
+    2. Horn re-seat: Auto Center shifts min/max PWM by delta_center (exact,
+       since the horn offset is a constant PWM offset and the steering stops
+       don't move). Endpoints that would pass 500/2500 us are clamped, that
+       side's angle is reduced, and a warning is stored.
+
+    3. Re-tune Saved Angles Mode ("retarget_saved_angles"), optional check:
+       - Bracketed Illinois / secant / linear-gain root-finder on min_pwm_us
+         and max_pwm_us toward the saved angles, bounded so it only ever moves
+         from the saved (shifted) limits TOWARD center, never into the stops.
+         If a side can't reach its target, the measured angle is saved.
 ================================================================================
 """
 
@@ -71,18 +75,24 @@ try:
 except Exception:
     TIRE_MU = 0.80
     GRAVITY_G = 9.80665
-    WHEELBASE = 0.1325
+    WHEELBASE = 0.131049
     TRACK_REAR = 0.1130
-    TRACK_FRONT = 0.0980
-    TRACK_KINGPIN = 0.0620
+    TRACK_FRONT = 0.0990
+    TRACK_KINGPIN = 0.0680
     WHEEL_RADIUS = 0.0275
     MOTOR_DIR = 1.0
-    ACKERMANN_PERCENT = 0.45
+    ACKERMANN_PERCENT = 0.30
     MAX_SERVO_RAD = 0.610865
     MAX_STEERING_RAD = 0.562285
     SERVO_PULSE_NEUTRAL_US = 1510.0
     SERVO_PULSE_MIN_US = 1239.0
     SERVO_PULSE_MAX_US = 1781.0
+
+try:
+    from brain.vehicle_params import STEERING_LINKAGE_LEFT, STEERING_LINKAGE_RIGHT
+except Exception:
+    STEERING_LINKAGE_LEFT = ()
+    STEERING_LINKAGE_RIGHT = ()
 
 from auto_servo_center import VALID_TOF_STATUSES, _TelemetryTracker
 
@@ -134,6 +144,88 @@ def compute_ackermann_100_angles(
     inner_100 = math.atan2(l_sin, max(1e-6, l_cos - half_wk_sin))
     outer_100 = math.atan2(l_sin, l_cos + half_wk_sin)
     return inner_100, outer_100
+
+
+# =============================================================================
+# Steering linkage curve (CAD): servo travel -> centerline steering angle
+# =============================================================================
+ESP_CURVE_MAX_KNOTS = 6  # interior knots per side the ESP32 firmware stores
+_LINEAR_SHAPE: Tuple[Tuple[float, float], ...] = ((0.0, 0.0), (1.0, 1.0))
+
+
+def fit_centerline_angle(
+    inner_deg: float,
+    outer_deg: float,
+    wheelbase_m: float = WHEELBASE,
+    track_kingpin_m: float = TRACK_KINGPIN,
+) -> Tuple[float, float]:
+    """
+    Fits a measured inner/outer wheel pair to the ESP32 steering model
+    (inner = d + p*(inner_100(d) - d), outer = d + p*(outer_100(d) - d)).
+    Returns (centerline_deg d, Ackermann percent 100*p).
+    """
+    i, o = abs(float(inner_deg)), abs(float(outer_deg))
+    if i - o < 1e-6:
+        return 0.5 * (i + o), 0.0
+    lo, hi = o, i
+    d = 0.5 * (lo + hi)
+    p = 0.0
+    for _ in range(80):
+        d = 0.5 * (lo + hi)
+        in100, out100 = (math.degrees(x) for x in compute_ackermann_100_angles(math.radians(d), wheelbase_m, track_kingpin_m))
+        p = (i - o) / max(1e-9, in100 - out100)
+        if d + p * (in100 - d) > i:
+            hi = d
+        else:
+            lo = d
+    return d, 100.0 * p
+
+
+def build_linkage_shape(rows: Any) -> Tuple[Tuple[float, float], ...]:
+    """
+    CAD rows (servo_deg, inner_deg, outer_deg), last row = steering stop ->
+    normalized knots (servo_travel_frac, angle_frac) from (0,0) to (1,1).
+    Falls back to a straight line if the table is missing or not monotonic.
+    """
+    try:
+        pts = sorted((abs(float(r[0])), fit_centerline_angle(float(r[1]), float(r[2]))[0]) for r in rows)
+    except Exception:
+        return _LINEAR_SHAPE
+    if not pts or pts[-1][0] <= 0.0 or pts[-1][1] <= 0.0:
+        return _LINEAR_SHAPE
+    lock_s, lock_a = pts[-1]
+    knots = [(0.0, 0.0)] + [(s / lock_s, a / lock_a) for s, a in pts]
+    for (s0, a0), (s1, a1) in zip(knots, knots[1:]):
+        if s1 <= s0 + 1e-6 or a1 <= a0 + 1e-6:
+            return _LINEAR_SHAPE
+    return tuple(knots)
+
+
+LINKAGE_SHAPE: Dict[str, Tuple[Tuple[float, float], ...]] = {
+    "left": build_linkage_shape(STEERING_LINKAGE_LEFT),
+    "right": build_linkage_shape(STEERING_LINKAGE_RIGHT),
+}
+LINKAGE_SOURCE = "cad" if any(len(v) > 2 for v in LINKAGE_SHAPE.values()) else "linear"
+
+
+def _interp(knots: Tuple[Tuple[float, float], ...], x: float, inverse: bool) -> float:
+    xi, yi = (1, 0) if inverse else (0, 1)
+    x = _clamp(x, 0.0, 1.0)
+    for k0, k1 in zip(knots, knots[1:]):
+        if x <= k1[xi]:
+            t = (x - k0[xi]) / max(1e-9, k1[xi] - k0[xi])
+            return k0[yi] + t * (k1[yi] - k0[yi])
+    return 1.0
+
+
+def linkage_angle_frac(side: str, travel_frac: float) -> float:
+    """Fraction of the lock angle reached at this fraction of lock servo travel."""
+    return _interp(LINKAGE_SHAPE.get(side, _LINEAR_SHAPE), travel_frac, inverse=False)
+
+
+def linkage_travel_frac(side: str, angle_frac: float) -> float:
+    """Fraction of lock servo travel needed for this fraction of the lock angle."""
+    return _interp(LINKAGE_SHAPE.get(side, _LINEAR_SHAPE), angle_frac, inverse=True)
 
 
 def compute_hybrid_ackermann(
@@ -241,6 +333,90 @@ def compute_expected_front_speed_ratio(
     return abs(v_out / v_in)
 
 
+def compute_command_endpoints(
+    center_us: float,
+    min_us: float,
+    max_us: float,
+    left_deg: float,
+    right_deg: float,
+    lock_left: Optional[Tuple[float, float]] = None,
+    lock_right: Optional[Tuple[float, float]] = None,
+) -> Tuple[float, float]:
+    """
+    Returns the (min, max) PWM the ESP32 should treat as full steering command.
+
+    The ESP32 scales commands by a single symmetric max_steer = min(left_deg,
+    right_deg). Sending the physical lock PWM of the wider side would make that
+    side over-steer, so its span is shortened to the PWM that produces the lower
+    angle, found through the CAD linkage curve. lock_left / lock_right are the
+    physical (lock_span_us, lock_angle_deg); they default to the usable ones.
+    """
+    eff_deg = min(left_deg, right_deg)
+    out = []
+    for side, span, deg, lock in (
+        ("left", float(center_us) - float(min_us), left_deg, lock_left),
+        ("right", float(max_us) - float(center_us), right_deg, lock_right),
+    ):
+        lock_span, lock_deg = lock if lock is not None else (span, deg)
+        travel = linkage_travel_frac(side, eff_deg / max(1e-3, lock_deg))
+        out.append(_clamp(travel * lock_span, MIN_SIDE_SPAN_US, max(MIN_SIDE_SPAN_US, span)))
+    return round(float(center_us) - out[0], 1), round(float(center_us) + out[1], 1)
+
+
+def compute_esp_curve(
+    side: str,
+    eff_deg: float,
+    cmd_span_us: float,
+    lock_span_us: float,
+    lock_deg: float,
+) -> List[List[float]]:
+    """
+    Interior knots [[n, s], ...] for the ESP32's per-side steering curve, where
+    n = commanded angle / max_steer and s = fraction of the command span. The
+    CAD linkage knots are mapped straight across, so the ESP32's piecewise-linear
+    interpolation reproduces the CAD curve exactly. Empty list = straight line.
+    """
+    knots: List[List[float]] = []
+    prev_n = prev_s = 0.0
+    shape = LINKAGE_SHAPE.get(side, _LINEAR_SHAPE)
+    if len(shape) > ESP_CURVE_MAX_KNOTS + 2:
+        # Too many CAD rows for the ESP32: resample evenly in n
+        pts = []
+        for k in range(1, ESP_CURVE_MAX_KNOTS + 1):
+            n = k / (ESP_CURVE_MAX_KNOTS + 1)
+            pts.append((linkage_travel_frac(side, n * eff_deg / max(1e-3, lock_deg)), n * eff_deg / max(1e-3, lock_deg)))
+    else:
+        pts = list(shape[1:-1])
+    for travel, angle in pts:
+        n = angle * lock_deg / max(1e-3, eff_deg)
+        s = travel * lock_span_us / max(1e-3, cmd_span_us)
+        if not (prev_n + 0.01 < n < 0.99 and prev_s + 0.005 < s < 0.995):
+            continue
+        knots.append([round(n, 4), round(s, 4)])
+        prev_n, prev_s = n, s
+    return knots
+
+
+def ackermann_lock_angles(center_angle_deg: float, ackermann_pct: float) -> Dict[str, float]:
+    """Inner/outer knuckle angles (deg) the ESP32 model assumes for a given centerline angle and Ackermann %."""
+    delta_deg = abs(float(center_angle_deg))
+    in_100_rad, out_100_rad = compute_ackermann_100_angles(math.radians(delta_deg))
+    in_100_deg = math.degrees(in_100_rad)
+    out_100_deg = math.degrees(out_100_rad)
+    p = _clamp(ackermann_pct, 0.0, 150.0) / 100.0
+    return {
+        "inner_lock_deg": round(delta_deg + p * (in_100_deg - delta_deg), 2),
+        "outer_lock_deg": round(delta_deg + p * (out_100_deg - delta_deg), 2),
+        "inner_100_deg": round(in_100_deg, 2),
+        "outer_100_deg": round(out_100_deg, 2),
+    }
+
+
+def _turn_radius_m(angle_deg: float) -> float:
+    t = math.tan(math.radians(abs(float(angle_deg))))
+    return round(WHEELBASE / t, 3) if t > 1e-4 else 999.0
+
+
 def default_servo_calibration(center_us: Optional[float] = None) -> Dict[str, Any]:
     """Returns default steering calibration dictionary derived from vehicle_params."""
     ctr = round(
@@ -255,8 +431,8 @@ def default_servo_calibration(center_us: Optional[float] = None) -> Dict[str, An
     r_span = round(BASE_SERVO_MAX_US - BASE_SERVO_NEUTRAL_US, 1)
     min_u = round(_clamp(ctr - l_span, SERVO_HARD_MIN_US, ctr - MIN_SIDE_SPAN_US), 1)
     max_u = round(_clamp(ctr + r_span, ctr + MIN_SIDE_SPAN_US, SERVO_HARD_MAX_US), 1)
-    ack_info = compute_hybrid_ackermann(NOMINAL_MAX_STEER_DEG, default_inner_deg=NOMINAL_INNER_LOCK_DEG)
-    r_min = round(WHEELBASE / math.tan(MAX_STEERING_RAD), 3) if MAX_STEERING_RAD > 1e-4 else 0.0
+    ack_info = ackermann_lock_angles(NOMINAL_MAX_STEER_DEG, float(ACKERMANN_PERCENT) * 100.0)
+    r_min = _turn_radius_m(NOMINAL_MAX_STEER_DEG)
     return {
         "servo_center_us": ctr,
         "servo_min_us": min_u,
@@ -267,6 +443,13 @@ def default_servo_calibration(center_us: Optional[float] = None) -> Dict[str, An
         "right_angle_deg": round(NOMINAL_MAX_STEER_DEG, 2),
         "effective_max_steer_deg": round(NOMINAL_MAX_STEER_DEG, 2),
         "effective_max_steer_rad": round(float(MAX_STEERING_RAD), 6),
+        "cmd_min_us": min_u,
+        "cmd_max_us": max_u,
+        "lock_left_span_us": round(ctr - min_u, 1),
+        "lock_right_span_us": round(max_u - ctr, 1),
+        "lock_left_angle_deg": round(NOMINAL_MAX_STEER_DEG, 2),
+        "lock_right_angle_deg": round(NOMINAL_MAX_STEER_DEG, 2),
+        "endpoint_warning": "",
         "us_per_deg_left": round((ctr - min_u) / NOMINAL_MAX_STEER_DEG, 3),
         "us_per_deg_right": round((max_u - ctr) / NOMINAL_MAX_STEER_DEG, 3),
         "ackermann_percent": round(float(ACKERMANN_PERCENT) * 100.0, 1),
@@ -318,8 +501,27 @@ def normalize_servo_calibration(
 
     l_deg = _clamp(float(raw.get("left_angle_deg", base["left_angle_deg"])), 3.0, 65.0)
     r_deg = _clamp(float(raw.get("right_angle_deg", base["right_angle_deg"])), 3.0, 65.0)
-    eff_deg = float(raw.get("effective_max_steer_deg", min(l_deg, r_deg)))
-    eff_deg = _clamp(eff_deg, 3.0, 65.0)
+    # Symmetric steering limit = the lower of the two measured lock angles.
+    eff_deg = min(l_deg, r_deg)
+
+    # Physical lock (span from center + angle) as measured/tested. The usable
+    # endpoints can be shorter if a center shift pushed them into 500/2500 us.
+    def _lock(side: str, span: float, deg: float) -> Tuple[float, float]:
+        raw_span = raw.get(f"lock_{side}_span_us")
+        if raw_span is None or float(raw_span) <= span + 0.05:
+            # Not clamped: the usable endpoint IS the physical lock
+            return round(span, 1), round(deg, 2)
+        raw_deg = _clamp(float(raw.get(f"lock_{side}_angle_deg", deg)), 3.0, 65.0)
+        return round(float(raw_span), 1), round(max(deg, raw_deg), 2)
+
+    lock_l_span, lock_l_deg = _lock("left", l_span, l_deg)
+    lock_r_span, lock_r_deg = _lock("right", r_span, r_deg)
+
+    cmd_min_u, cmd_max_u = compute_command_endpoints(
+        ctr, min_u, max_u, l_deg, r_deg, (lock_l_span, lock_l_deg), (lock_r_span, lock_r_deg)
+    )
+    esp_curve_l = compute_esp_curve("left", eff_deg, ctr - cmd_min_u, lock_l_span, lock_l_deg)
+    esp_curve_r = compute_esp_curve("right", eff_deg, cmd_max_u - ctr, lock_r_span, lock_r_deg)
 
     out = dict(base)
     out.update(
@@ -333,6 +535,16 @@ def normalize_servo_calibration(
             "right_angle_deg": round(r_deg, 2),
             "effective_max_steer_deg": round(eff_deg, 2),
             "effective_max_steer_rad": round(math.radians(eff_deg), 6),
+            "cmd_min_us": cmd_min_u,
+            "cmd_max_us": cmd_max_u,
+            "esp_curve_left": esp_curve_l,
+            "esp_curve_right": esp_curve_r,
+            "linkage_curve": LINKAGE_SOURCE,
+            "lock_left_span_us": lock_l_span,
+            "lock_right_span_us": lock_r_span,
+            "lock_left_angle_deg": lock_l_deg,
+            "lock_right_angle_deg": lock_r_deg,
+            "endpoint_warning": str(raw.get("endpoint_warning", "") or ""),
             "us_per_deg_left": round(float(raw.get("us_per_deg_left", l_span / max(1.0, l_deg))), 3),
             "us_per_deg_right": round(float(raw.get("us_per_deg_right", r_span / max(1.0, r_deg))), 3),
             "ackermann_percent": round(_clamp(float(raw.get("ackermann_percent", base["ackermann_percent"])), 0.0, 150.0), 1),
@@ -357,34 +569,75 @@ def shift_calibration_for_new_center(
     new_center_us: float,
 ) -> Tuple[Dict[str, Any], float]:
     """
-    Shifts servo_min_us and servo_max_us by delta_center = new_center_us - old_center_us
-    while preserving the saved left/right turning angles and spans (horn offset compensation).
-    Returns (updated_cal, delta_us).
+    Horn re-seat compensation. Re-seating the horn on the spline rotates it by a
+    fixed angle, i.e. a constant PWM offset, while the steering stops stay put.
+    So both physical lock PWMs move by exactly delta_center = new - old center.
+
+    Each endpoint is rebuilt from the saved physical lock span. If it would land
+    past the servo's 500/2500 us range it is clamped there, that side's usable
+    angle is reduced in proportion, and a warning is stored in
+    "endpoint_warning". The physical lock is kept, so moving the horn back
+    restores the full angle. Returns (updated_cal, delta_us).
     """
     cur = normalize_servo_calibration(cal)
     old_center = float(cur["servo_center_us"])
+    req_center = float(new_center_us)
     new_center = round(
-        _clamp(float(new_center_us), SERVO_HARD_MIN_US + MIN_SIDE_SPAN_US, SERVO_HARD_MAX_US - MIN_SIDE_SPAN_US),
+        _clamp(req_center, SERVO_HARD_MIN_US + MIN_SIDE_SPAN_US, SERVO_HARD_MAX_US - MIN_SIDE_SPAN_US),
         1,
     )
     delta_us = round(new_center - old_center, 1)
-
-    l_span = max(MIN_SIDE_SPAN_US, float(cur["left_span_us"]))
-    r_span = max(MIN_SIDE_SPAN_US, float(cur["right_span_us"]))
-    new_min = round(_clamp(new_center - l_span, SERVO_HARD_MIN_US, new_center - MIN_SIDE_SPAN_US), 1)
-    new_max = round(_clamp(new_center + r_span, new_center + MIN_SIDE_SPAN_US, SERVO_HARD_MAX_US), 1)
+    warnings: List[str] = []
+    if abs(new_center - req_center) >= 0.05:
+        warnings.append(
+            f"Requested center {req_center:.1f} us is outside the servo's "
+            f"{SERVO_HARD_MIN_US:.0f}-{SERVO_HARD_MAX_US:.0f} us range; clamped to {new_center:.1f} us."
+        )
+    if abs(new_center - BASE_SERVO_NEUTRAL_US) > 500.0:
+        warnings.append(
+            f"Center {new_center:.1f} us is more than 500 us from the {BASE_SERVO_NEUTRAL_US:.0f} us "
+            f"firmware neutral; the ESP32 trim is limited to +/-500 us. Re-seat the servo horn."
+        )
 
     updated = dict(cur)
+    for side in ("left", "right"):
+        lock_span = max(MIN_SIDE_SPAN_US, float(cur[f"lock_{side}_span_us"]))
+        lock_deg = float(cur[f"lock_{side}_angle_deg"])
+        if side == "left":
+            wanted = new_center - lock_span
+            end = round(min(max(wanted, SERVO_HARD_MIN_US), new_center - MIN_SIDE_SPAN_US), 1)
+            span = new_center - end
+            limit_us = SERVO_HARD_MIN_US
+        else:
+            wanted = new_center + lock_span
+            end = round(max(min(wanted, SERVO_HARD_MAX_US), new_center + MIN_SIDE_SPAN_US), 1)
+            span = end - new_center
+            limit_us = SERVO_HARD_MAX_US
+        deg = lock_deg
+        if span < lock_span - 0.05:
+            deg = lock_deg * linkage_angle_frac(side, span / lock_span)
+            warnings.append(
+                f"{side.capitalize()} lock needs {wanted:.1f} us, past the servo's {limit_us:.0f} us limit: "
+                f"clamped to {end:.1f} us, {side} angle reduced {lock_deg:.1f}° -> {deg:.1f}°. "
+                f"Re-seat the servo horn one spline tooth closer to center to get the full angle back."
+            )
+            updated[f"{side}_turn_radius_m"] = _turn_radius_m(deg)
+        elif abs(deg - float(cur[f"{side}_angle_deg"])) >= 0.005:
+            updated[f"{side}_turn_radius_m"] = _turn_radius_m(deg)
+        updated["servo_min_us" if side == "left" else "servo_max_us"] = end
+        updated[f"{side}_span_us"] = round(span, 1)
+        updated[f"{side}_angle_deg"] = round(deg, 2)
+        updated[f"lock_{side}_span_us"] = round(lock_span, 1)
+        updated[f"lock_{side}_angle_deg"] = round(lock_deg, 2)
+
     updated["servo_center_us"] = new_center
-    updated["servo_min_us"] = new_min
-    updated["servo_max_us"] = new_max
-    updated["left_span_us"] = round(new_center - new_min, 1)
-    updated["right_span_us"] = round(new_max - new_center, 1)
+    updated["endpoint_warning"] = " ".join(warnings)
     updated["last_center_shift_us"] = delta_us
     if cur["calibrated"] and abs(delta_us) >= 0.5:
         updated["endpoints_verified_at_center"] = False
     updated["updated_at"] = round(time.time(), 2)
-    return updated, delta_us
+    # Re-derive cmd_min_us / cmd_max_us from the shifted endpoints
+    return normalize_servo_calibration(updated), delta_us
 
 
 def build_esp_servo_cal_commands(cal: Dict[str, Any], save_nvs: bool = True) -> List[bytes]:
@@ -395,12 +648,26 @@ def build_esp_servo_cal_commands(cal: Dict[str, Any], save_nvs: bool = True) -> 
     """
     c = normalize_servo_calibration(cal)
     trim_offset = _clamp(c["servo_center_us"] - BASE_SERVO_NEUTRAL_US, -500.0, 500.0)
+    # Send the command endpoints (both sides map to effective_max_steer_deg),
+    # not the physical lock PWMs, so equal +/- commands give equal angles.
     cmds = [
         f"TRIM {trim_offset:.1f}\n".encode("utf-8"),
         (
-            f"SERVO_CAL {c['servo_min_us']:.1f} {c['servo_center_us']:.1f} "
-            f"{c['servo_max_us']:.1f} {c['effective_max_steer_deg']:.2f} "
+            f"SERVO_CAL {c['cmd_min_us']:.1f} {c['servo_center_us']:.1f} "
+            f"{c['cmd_max_us']:.1f} {c['effective_max_steer_deg']:.2f} "
             f"{c['ackermann_percent']:.1f}\n"
+        ).encode("utf-8"),
+        # Per-side linkage curve: SERVO_CURVE <kL> (n s)*kL <kR> (n s)*kR
+        # (n = steer / max_steer, s = fraction of command span; k = 0 -> straight line)
+        (
+            "SERVO_CURVE "
+            + " ".join(
+                [str(len(c["esp_curve_left"]))]
+                + [f"{n:.4f} {s:.4f}" for n, s in c["esp_curve_left"]]
+                + [str(len(c["esp_curve_right"]))]
+                + [f"{n:.4f} {s:.4f}" for n, s in c["esp_curve_right"]]
+            )
+            + "\n"
         ).encode("utf-8"),
     ]
     if save_nvs:
@@ -442,6 +709,11 @@ class AutoSteeringCalibrator:
 
     MIN_FRONT_TOF_M = 0.25
     MIN_SIDE_TOF_M = 0.16
+
+    # SERVO_CAL on the ESP32 only accepts max_steer_deg in this range
+    ESP_MIN_STEER_DEG = 10.0
+    ESP_MAX_STEER_DEG = 60.0
+    PRAW_CONFIRM_TIMEOUT_SEC = 0.6
 
     def __init__(
         self,
@@ -709,6 +981,19 @@ class AutoSteeringCalibrator:
                 return {"started": False, "error": "Outer lock angle must be between 5 and 65 deg"}
             if in_deg is not None and out_deg is not None and in_deg <= out_deg:
                 return {"started": False, "error": "Inner lock angle must be greater than outer lock angle"}
+            if (in_deg is None) != (out_deg is None):
+                return {
+                    "started": False,
+                    "error": (
+                        "Enter both inner and outer wheel lock angles to measure Ackermann %, "
+                        f"or leave both blank to keep the current {cal['ackermann_percent']:.1f}%"
+                    ),
+                }
+
+            if mode_clean == "retarget_saved_angles":
+                # Never search outward past the saved (shifted) physical limits.
+                min_u = max(min_u, float(cal["servo_min_us"]))
+                max_u = min(max_u, float(cal["servo_max_us"]))
 
             telem = self._get_telemetry() or {}
             err = self._preflight_check(telem, arc_dist, min_u, center_us, max_u)
@@ -770,6 +1055,40 @@ class AutoSteeringCalibrator:
             except Exception:
                 return False
         return False
+
+    @staticmethod
+    def _retune_note(ret: Dict[str, Any], meas_deg: float, target_deg: float) -> str:
+        if ret.get("converged"):
+            return ""
+        if ret.get("at_limit") and meas_deg < target_deg:
+            return f", held at tested limit - lock is {target_deg - meas_deg:.2f}° short, saved {meas_deg:.2f}°"
+        return f", not converged - saved measured {meas_deg:.2f}°"
+
+    def _esp_angle_range_error(self, eff_deg: float) -> Optional[str]:
+        if self.ESP_MIN_STEER_DEG <= eff_deg <= self.ESP_MAX_STEER_DEG:
+            return None
+        return (
+            f"lower lock angle {eff_deg:.1f}° is outside the {self.ESP_MIN_STEER_DEG:.0f}-"
+            f"{self.ESP_MAX_STEER_DEG:.0f}° range the ESP32 accepts (it would keep its old max steer). "
+            f"Check the min/max PWM values."
+        )
+
+    def _confirm_praw_support(self) -> None:
+        """
+        The A+TRIM fallback assumes old firmware's compile-time spans, which is
+        wrong on current firmware. If PRAW support isn't confirmed yet (e.g. the
+        SERVO_CAL_GET reply at connect was missed), ask again and wait briefly
+        before falling back.
+        """
+        if self._supports_praw is None or self._use_praw():
+            return
+        self._send_cmd(b"SERVO_CAL_GET\n")
+        t_end = self._now() + self.PRAW_CONFIRM_TIMEOUT_SEC
+        while self._now() < t_end and not self._stop_event.is_set():
+            if self._use_praw():
+                return
+            self._sleep(0.03)
+        self._update_status(message="ESP32 did not confirm PRAW support - using legacy A+TRIM servo commands")
 
     def _apply_servo_pwm(self, pwm_us: float, est_steer_deg: float) -> float:
         """
@@ -1209,10 +1528,17 @@ class AutoSteeringCalibrator:
         max_iters: int,
         history: List[Dict[str, Any]],
         iter_offset: int,
+        outer_limit_us: Optional[float] = None,
     ) -> Dict[str, Any]:
-        pwm_us = round(initial_pwm_us, 1)
-        min_bound = SERVO_HARD_MIN_US if side == "left" else (center_us + MIN_SIDE_SPAN_US)
-        max_bound = (center_us - MIN_SIDE_SPAN_US) if side == "left" else SERVO_HARD_MAX_US
+        # outer_limit_us = saved physical lock PWM. The search may only move from
+        # there toward center, never outward into the steering stop.
+        if side == "left":
+            min_bound = max(SERVO_HARD_MIN_US, float(outer_limit_us if outer_limit_us is not None else SERVO_HARD_MIN_US))
+            max_bound = center_us - MIN_SIDE_SPAN_US
+        else:
+            min_bound = center_us + MIN_SIDE_SPAN_US
+            max_bound = min(SERVO_HARD_MAX_US, float(outer_limit_us if outer_limit_us is not None else SERVO_HARD_MAX_US))
+        pwm_us = round(_clamp(initial_pwm_us, min_bound, max_bound), 1)
         slope_sign = -1.0 if side == "left" else +1.0
 
         prev_u: Optional[float] = None
@@ -1343,16 +1669,20 @@ class AutoSteeringCalibrator:
             )
 
             if abs(applied_step) < 0.05:
+                at_limit = True
                 break
 
             prev_u = pwm_us
             prev_e = err_deg
             pwm_us = next_pwm
+        else:
+            at_limit = False
 
         best = min(side_trials, key=lambda t: abs(float(t["entry"]["err_deg"])))
         return {
             "ok": True,
             "converged": False,
+            "at_limit": at_limit,
             "pwm_us": float(best["entry"]["pwm_us"]),
             "meas": best["meas"],
         }
@@ -1374,6 +1704,7 @@ class AutoSteeringCalibrator:
         history: List[Dict[str, Any]] = []
 
         try:
+            self._confirm_praw_support()
             self._send_cmd(b"MOTORS\n")
             self._send_cmd(b"GYRO 0\n")
             self._send_cmd(b"TV 0\n")
@@ -1478,12 +1809,26 @@ class AutoSteeringCalibrator:
                 l_deg = float(left_res["angle_deg"])
                 r_deg = float(right_res["angle_deg"])
                 eff_deg = min(l_deg, r_deg)
+                range_err = self._esp_angle_range_error(eff_deg)
+                if range_err:
+                    self._update_status(phase="ERROR", message=f"Not saved: {range_err}")
+                    return
                 mean_deg = 0.5 * (l_deg + r_deg)
-                ack = compute_hybrid_ackermann(
-                    center_angle_deg=mean_deg,
-                    inner_lock_deg=inner_lock_deg,
-                    outer_lock_deg=outer_lock_deg,
-                )
+                if inner_lock_deg is not None and outer_lock_deg is not None:
+                    # Measured inner + outer wheel lock: well-conditioned Ackermann %
+                    ack = compute_hybrid_ackermann(
+                        center_angle_deg=mean_deg,
+                        inner_lock_deg=inner_lock_deg,
+                        outer_lock_deg=outer_lock_deg,
+                    )
+                else:
+                    # No wheel lock angles measured: keep the current %. Estimating it
+                    # from the gyro angle + an assumed inner lock swings 40-95% per
+                    # +/-1 deg of angle error, so it would just save noise.
+                    kept_pct = float(initial_cal["ackermann_percent"])
+                    ack = ackermann_lock_angles(mean_deg, kept_pct)
+                    ack["ackermann_percent"] = round(kept_pct, 1)
+                    ack["ackermann_source"] = str(initial_cal.get("ackermann_source", "vehicle_config_default"))
 
                 l_span = round(center_us - float(left_res["pwm_us"]), 1)
                 r_span = round(float(right_res["pwm_us"]) - center_us, 1)
@@ -1508,6 +1853,12 @@ class AutoSteeringCalibrator:
                         "outer_100_deg": ack["outer_100_deg"],
                         "left_turn_radius_m": left_res["turn_radius_m"],
                         "right_turn_radius_m": right_res["turn_radius_m"],
+                        # The tested PWMs are the physical locks
+                        "lock_left_span_us": l_span,
+                        "lock_right_span_us": r_span,
+                        "lock_left_angle_deg": round(l_deg, 2),
+                        "lock_right_angle_deg": round(r_deg, 2),
+                        "endpoint_warning": "",
                         "calibrated": True,
                         "endpoints_verified_at_center": True,
                         "last_center_shift_us": 0.0,
@@ -1564,6 +1915,7 @@ class AutoSteeringCalibrator:
                     max_iters=max_iters,
                     history=history,
                     iter_offset=0,
+                    outer_limit_us=float(initial_cal["servo_min_us"]),
                 )
                 if not left_ret["ok"]:
                     if not self._stop_event.is_set():
@@ -1583,6 +1935,7 @@ class AutoSteeringCalibrator:
                     max_iters=max_iters,
                     history=history,
                     iter_offset=max_iters,
+                    outer_limit_us=float(initial_cal["servo_max_us"]),
                 )
                 if not right_ret["ok"]:
                     if not self._stop_event.is_set():
@@ -1595,6 +1948,15 @@ class AutoSteeringCalibrator:
                 r_span = round(new_max - center_us, 1)
                 meas_l = float(left_ret["meas"]["angle_deg"])
                 meas_r = float(right_ret["meas"]["angle_deg"])
+                # Converged: keep the target (measurement is within tolerance of it).
+                # Not converged: save what the saved PWM actually produces.
+                save_l = target_l if left_ret["converged"] else meas_l
+                save_r = target_r if right_ret["converged"] else meas_r
+
+                range_err = self._esp_angle_range_error(min(save_l, save_r))
+                if range_err:
+                    self._update_status(phase="ERROR", history=history, message=f"Not saved: {range_err}")
+                    return
 
                 updated_cal = dict(initial_cal)
                 updated_cal.update(
@@ -1604,6 +1966,8 @@ class AutoSteeringCalibrator:
                         "servo_max_us": new_max,
                         "left_span_us": l_span,
                         "right_span_us": r_span,
+                        "left_angle_deg": round(save_l, 2),
+                        "right_angle_deg": round(save_r, 2),
                         "us_per_deg_left": round(l_span / max(1.0, meas_l), 3),
                         "us_per_deg_right": round(r_span / max(1.0, meas_r), 3),
                         "left_turn_radius_m": left_ret["meas"]["turn_radius_m"],
@@ -1613,6 +1977,14 @@ class AutoSteeringCalibrator:
                         "updated_at": round(time.time(), 2),
                     }
                 )
+                # A side still clamped at 500/2500 us keeps its saved physical lock;
+                # otherwise the re-tuned endpoint becomes the new lock.
+                for side, span, deg in (("left", l_span, save_l), ("right", r_span, save_r)):
+                    if float(initial_cal[f"lock_{side}_span_us"]) <= float(initial_cal[f"{side}_span_us"]) + 0.05:
+                        updated_cal[f"lock_{side}_span_us"] = span
+                        updated_cal[f"lock_{side}_angle_deg"] = round(deg, 2)
+                if not initial_cal.get("endpoint_warning"):
+                    updated_cal["endpoint_warning"] = ""
                 saved = self._save_calibration(normalize_servo_calibration(updated_cal))
                 for cmd in build_esp_servo_cal_commands(saved, save_nvs=True):
                     self._send_cmd(cmd)
@@ -1636,9 +2008,13 @@ class AutoSteeringCalibrator:
                     endpoints_verified_at_center=True,
                     history=history,
                     message=(
-                        f"Endpoints re-tuned to saved angles! "
-                        f"Min={new_min:.1f} us ({meas_l:.2f}°/{target_l:.2f}° L), "
-                        f"Max={new_max:.1f} us ({meas_r:.2f}°/{target_r:.2f}° R)"
+                        ("Endpoints re-tuned to saved angles! " if both_ok else "Re-tune finished (best result saved): ")
+                        + f"Min={new_min:.1f} us ({meas_l:.2f}°/{target_l:.2f}° L"
+                        + self._retune_note(left_ret, meas_l, target_l)
+                        + f"), Max={new_max:.1f} us ({meas_r:.2f}°/{target_r:.2f}° R"
+                        + self._retune_note(right_ret, meas_r, target_r)
+                        + ")"
+                        + (f" WARNING: {saved['endpoint_warning']}" if saved.get("endpoint_warning") else "")
                     ),
                 )
         except Exception as exc:

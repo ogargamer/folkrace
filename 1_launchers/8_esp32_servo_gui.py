@@ -5,7 +5,9 @@
   Connects over USB serial to the ESP32D N4 running the 333Hz servo firmware.
   Features:
     - Dedicated 333 Hz / 3.0 ms cycle timing
-    - 1229 µs to 1771 µs pulse range with 1500 µs neutral calibration
+    - Selectable min/max pulse limits anywhere in 500-2500 µs (defaults to the
+      vehicle_config.json servo range; neutral from config). Needs the servo
+      test firmware with the LIM command: pio run -e esp32s3_servo_test -t upload
     - 2 µs deadband fine-nudge testing
     - Real-time 180° visual servo dial & horn simulation
     - Automated sweep & burn-in endurance test

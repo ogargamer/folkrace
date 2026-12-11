@@ -8,8 +8,9 @@ Servo Specifications:
   - Modulation:       Digital
   - Rotational Range: 180°
   - Pulse Cycle:      3 ms (Refresh Rate: 333 Hz)
-  - Pulse Width:      1229 µs - 1771 µs (Left 35°/30° = 1229 µs, Right 35°/30° = 1771 µs; 35° inner, 30° outer)
-  - Neutral Position: 1500 µs (Center / 90°)
+  - Pulse Width:      user-selectable min/max inside 500-2500 µs (defaults to
+                      servo.pulse_min/max_us from vehicle_config.json; last choice is remembered)
+  - Neutral Position: servo.pulse_neutral_us from vehicle_config.json (Center / 90°)
   - Dead Band:        2 µs
   - Control System:   Hardware PWM (LEDC)
 
@@ -31,7 +32,7 @@ from PyQt5.QtWidgets import (
     QGridLayout, QLabel, QPushButton, QComboBox, QFrame, QSizePolicy,
     QSlider, QDoubleSpinBox, QSpinBox, QTextEdit, QGroupBox, QSplitter
 )
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QThread, QPointF, QRectF
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QThread, QPointF, QRectF, QSettings
 from PyQt5.QtGui import (
     QColor, QFont, QPainter, QBrush, QPen, QLinearGradient, QRadialGradient,
     QPolygonF, QPainterPath
@@ -53,11 +54,21 @@ from brain.vehicle_params import (
     SERVO_PULSE_MAX_US,
 )
 
+# Config range = boot default of the firmware. The GUI can widen it at runtime
+# (LIM command) anywhere inside the servo's electrical 500-2500 µs range.
 PULSE_MIN_US = int(round(SERVO_PULSE_MIN_US))
 PULSE_NEUTRAL_US = int(round(SERVO_PULSE_NEUTRAL_US))
 PULSE_MAX_US = int(round(SERVO_PULSE_MAX_US))
-PULSE_45_US = int(round((PULSE_MIN_US + PULSE_NEUTRAL_US) / 2.0))
-PULSE_135_US = int(round((PULSE_NEUTRAL_US + PULSE_MAX_US) / 2.0))
+PULSE_HARD_MIN_US = 500
+PULSE_HARD_MAX_US = 2500
+LIMIT_MIN_GAP_US = 10  # min/max must stay this far from neutral (matches firmware)
+
+
+def clamp_limits(min_us, max_us):
+    """Clamp a (min, max) pair to what the firmware's LIM command accepts."""
+    min_us = max(PULSE_HARD_MIN_US, min(PULSE_NEUTRAL_US - LIMIT_MIN_GAP_US, int(min_us)))
+    max_us = min(PULSE_HARD_MAX_US, max(PULSE_NEUTRAL_US + LIMIT_MIN_GAP_US, int(max_us)))
+    return min_us, max_us
 
 
 # =============================================================================
@@ -178,6 +189,11 @@ class ServoArcWidget(QWidget):
         self.neutral_us = PULSE_NEUTRAL_US
         self.max_us = PULSE_MAX_US
 
+    def set_limits(self, min_us, max_us):
+        self.min_us = min_us
+        self.max_us = max_us
+        self.update()
+
     def update_state(self, angle_deg, pulse_us, is_enabled=True):
         self.angle_deg = angle_deg
         self.pulse_us = pulse_us
@@ -222,12 +238,14 @@ class ServoArcWidget(QWidget):
         font_tick = QFont("Consolas", 8, QFont.Bold)
         painter.setFont(font_tick)
 
+        pulse_45 = int(round((self.min_us + self.neutral_us) / 2.0))
+        pulse_135 = int(round((self.neutral_us + self.max_us) / 2.0))
         angles_to_mark = [
-            (0, f"LEFT (0°)\n{PULSE_MIN_US}µs"),
-            (45, f"45°\n{PULSE_45_US}µs"),
-            (90, f"90° (NEUTRAL)\n{PULSE_NEUTRAL_US}µs"),
-            (135, f"135°\n{PULSE_135_US}µs"),
-            (180, f"RIGHT (180°)\n{PULSE_MAX_US}µs"),
+            (0, f"LEFT (0°)\n{self.min_us}µs"),
+            (45, f"45°\n{pulse_45}µs"),
+            (90, f"90° (NEUTRAL)\n{self.neutral_us}µs"),
+            (135, f"135°\n{pulse_135}µs"),
+            (180, f"RIGHT (180°)\n{self.max_us}µs"),
         ]
 
         for mark_deg, label in angles_to_mark:
@@ -337,19 +355,29 @@ class ServoBenchGUI(QMainWindow):
         self.current_pulse = PULSE_NEUTRAL_US
         self.is_enabled = True
 
+        # Pulse limits (remembered between runs; firmware boots with the config range)
+        self.settings = QSettings("Folkrace", "ServoBench")
+        self.min_us, self.max_us = clamp_limits(
+            self.settings.value("pulse_min_us", PULSE_MIN_US, type=int),
+            self.settings.value("pulse_max_us", PULSE_MAX_US, type=int),
+        )
+        self._lim_sync_attempts = 0
+        self._warned_old_firmware = False
+
         # Sweep Automation State
         self.sweep_timer = QTimer(self)
         self.sweep_timer.timeout.connect(self.on_sweep_tick)
         self.sweep_running = False
         self.sweep_direction = 1
-        self.sweep_min_us = PULSE_MIN_US
-        self.sweep_max_us = PULSE_MAX_US
+        self.sweep_min_us = self.min_us
+        self.sweep_max_us = self.max_us
         self.sweep_step_us = 10
         self.sweep_interval_ms = 30
 
         self.init_ui()
         self.apply_dark_theme()
         self.refresh_ports()
+        self.apply_limits_to_ui()
 
     def init_ui(self):
         central_widget = QWidget(self)
@@ -372,10 +400,7 @@ class ServoBenchGUI(QMainWindow):
         title_lbl.setStyleSheet("color: #38bdf8; letter-spacing: 1px;")
         top_layout.addWidget(title_lbl)
 
-        spec_badge = QLabel(
-            f"{SERVO_PWM_FREQ_HZ} Hz | {1000.0 / SERVO_PWM_FREQ_HZ:.1f} ms Cycle | "
-            f"{PULSE_MIN_US}-{PULSE_MAX_US} µs | Neutral {PULSE_NEUTRAL_US} µs"
-        )
+        self.spec_badge = spec_badge = QLabel()
         spec_badge.setFont(QFont("Segoe UI", 9))
         spec_badge.setStyleSheet("color: #94a3b8; background: #1e293b; padding: 4px 8px; border-radius: 4px;")
         top_layout.addWidget(spec_badge)
@@ -435,6 +460,54 @@ class ServoBenchGUI(QMainWindow):
         ctrl_layout = QVBoxLayout(ctrl_group)
         ctrl_layout.setSpacing(10)
 
+        # Pulse limits row (min/max the slider, presets and sweep may reach)
+        limit_row = QHBoxLayout()
+        limit_lbl = QLabel("Limits:")
+        limit_lbl.setFixedWidth(65)
+        limit_lbl.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        limit_row.addWidget(limit_lbl)
+
+        limit_row.addWidget(QLabel("Min"))
+        self.limit_min_spin = QSpinBox()
+        self.limit_min_spin.setRange(PULSE_HARD_MIN_US, PULSE_NEUTRAL_US - LIMIT_MIN_GAP_US)
+        self.limit_min_spin.setValue(self.min_us)
+        self.limit_min_spin.setSuffix(" µs")
+        self.limit_min_spin.setFixedWidth(95)
+        self.limit_min_spin.setKeyboardTracking(False)
+        limit_row.addWidget(self.limit_min_spin)
+
+        limit_row.addWidget(QLabel("Max"))
+        self.limit_max_spin = QSpinBox()
+        self.limit_max_spin.setRange(PULSE_NEUTRAL_US + LIMIT_MIN_GAP_US, PULSE_HARD_MAX_US)
+        self.limit_max_spin.setValue(self.max_us)
+        self.limit_max_spin.setSuffix(" µs")
+        self.limit_max_spin.setFixedWidth(95)
+        self.limit_max_spin.setKeyboardTracking(False)
+        limit_row.addWidget(self.limit_max_spin)
+
+        btn_apply_lim = QPushButton("Apply")
+        btn_apply_lim.clicked.connect(
+            lambda: self.set_limits(self.limit_min_spin.value(), self.limit_max_spin.value()))
+        limit_row.addWidget(btn_apply_lim)
+
+        btn_cfg_lim = QPushButton(f"Config ({PULSE_MIN_US}/{PULSE_MAX_US})")
+        btn_cfg_lim.clicked.connect(lambda: self.set_limits(PULSE_MIN_US, PULSE_MAX_US))
+        limit_row.addWidget(btn_cfg_lim)
+
+        btn_full_lim = QPushButton(f"Full ({PULSE_HARD_MIN_US}/{PULSE_HARD_MAX_US})")
+        btn_full_lim.clicked.connect(lambda: self.set_limits(PULSE_HARD_MIN_US, PULSE_HARD_MAX_US))
+        limit_row.addWidget(btn_full_lim)
+        limit_row.addStretch()
+        ctrl_layout.addLayout(limit_row)
+
+        self.limit_warn_lbl = QLabel(
+            "⚠ Limits are wider than the config range: the linkage can hit its hard stops. "
+            "Approach the locks with the nudge buttons and back off as soon as it binds."
+        )
+        self.limit_warn_lbl.setWordWrap(True)
+        self.limit_warn_lbl.setStyleSheet("color: #f59e0b; font-size: 11px;")
+        ctrl_layout.addWidget(self.limit_warn_lbl)
+
         # Angle Slider + SpinBox
         angle_row = QHBoxLayout()
         angle_lbl = QLabel("Angle:")
@@ -468,13 +541,13 @@ class ServoBenchGUI(QMainWindow):
         pulse_row.addWidget(pulse_lbl)
 
         self.pulse_slider = QSlider(Qt.Horizontal)
-        self.pulse_slider.setRange(PULSE_MIN_US, PULSE_MAX_US)
+        self.pulse_slider.setRange(self.min_us, self.max_us)
         self.pulse_slider.setValue(PULSE_NEUTRAL_US)
         self.pulse_slider.valueChanged.connect(self.on_pulse_slider_changed)
         pulse_row.addWidget(self.pulse_slider)
 
         self.pulse_spin = QSpinBox()
-        self.pulse_spin.setRange(PULSE_MIN_US, PULSE_MAX_US)
+        self.pulse_spin.setRange(self.min_us, self.max_us)
         self.pulse_spin.setSingleStep(1)
         self.pulse_spin.setValue(PULSE_NEUTRAL_US)
         self.pulse_spin.setSuffix(" µs")
@@ -513,12 +586,12 @@ class ServoBenchGUI(QMainWindow):
 
         # Quick Presets Buttons
         preset_row = QHBoxLayout()
-        btn_0 = QPushButton(f"LEFT ({PULSE_MIN_US}µs)")
-        btn_0.clicked.connect(lambda: self.set_preset_pulse(PULSE_MIN_US))
+        self.btn_0 = btn_0 = QPushButton()
+        btn_0.clicked.connect(lambda: self.set_preset_pulse(self.min_us))
         preset_row.addWidget(btn_0)
 
-        btn_45 = QPushButton(f"45° ({PULSE_45_US}µs)")
-        btn_45.clicked.connect(lambda: self.set_preset_pulse(PULSE_45_US))
+        self.btn_45 = btn_45 = QPushButton()
+        btn_45.clicked.connect(lambda: self.set_preset_pulse(self.pulse_45_us()))
         preset_row.addWidget(btn_45)
 
         btn_neutral = QPushButton(f"★ NEUTRAL ({PULSE_NEUTRAL_US}µs / 90°)")
@@ -526,12 +599,12 @@ class ServoBenchGUI(QMainWindow):
         btn_neutral.clicked.connect(lambda: self.set_preset_pulse(PULSE_NEUTRAL_US))
         preset_row.addWidget(btn_neutral)
 
-        btn_135 = QPushButton(f"135° ({PULSE_135_US}µs)")
-        btn_135.clicked.connect(lambda: self.set_preset_pulse(PULSE_135_US))
+        self.btn_135 = btn_135 = QPushButton()
+        btn_135.clicked.connect(lambda: self.set_preset_pulse(self.pulse_135_us()))
         preset_row.addWidget(btn_135)
 
-        btn_180 = QPushButton(f"RIGHT ({PULSE_MAX_US}µs)")
-        btn_180.clicked.connect(lambda: self.set_preset_pulse(PULSE_MAX_US))
+        self.btn_180 = btn_180 = QPushButton()
+        btn_180.clicked.connect(lambda: self.set_preset_pulse(self.max_us))
         preset_row.addWidget(btn_180)
 
         ctrl_layout.addLayout(preset_row)
@@ -566,15 +639,15 @@ class ServoBenchGUI(QMainWindow):
 
         sweep_layout.addWidget(QLabel("Min Pulse:"), 0, 0)
         self.sweep_min_spin = QSpinBox()
-        self.sweep_min_spin.setRange(PULSE_MIN_US, PULSE_MAX_US)
-        self.sweep_min_spin.setValue(PULSE_MIN_US)
+        self.sweep_min_spin.setRange(self.min_us, self.max_us)
+        self.sweep_min_spin.setValue(self.min_us)
         self.sweep_min_spin.setSuffix(" µs")
         sweep_layout.addWidget(self.sweep_min_spin, 0, 1)
 
         sweep_layout.addWidget(QLabel("Max Pulse:"), 0, 2)
         self.sweep_max_spin = QSpinBox()
-        self.sweep_max_spin.setRange(PULSE_MIN_US, PULSE_MAX_US)
-        self.sweep_max_spin.setValue(PULSE_MAX_US)
+        self.sweep_max_spin.setRange(self.min_us, self.max_us)
+        self.sweep_max_spin.setValue(self.max_us)
         self.sweep_max_spin.setSuffix(" µs")
         sweep_layout.addWidget(self.sweep_max_spin, 0, 3)
 
@@ -816,7 +889,10 @@ class ServoBenchGUI(QMainWindow):
                 self.append_log("Please select a valid COM port.", "ERROR")
                 return
             baud = int(self.baud_combo.currentText())
-            self.worker.connect_port(port, baud)
+            self._warned_old_firmware = False
+            self._lim_sync_attempts = 0
+            if self.worker.connect_port(port, baud):
+                self.send_limits()
 
     def on_connection_status(self, connected, message):
         if connected:
@@ -831,6 +907,26 @@ class ServoBenchGUI(QMainWindow):
             self.status_led.setStyleSheet("color: #ef4444; padding-left: 6px;")
 
     def on_telemetry_received(self, data):
+        if "min_us" in data and "max_us" in data:
+            fw_limits = (int(data["min_us"]), int(data["max_us"]))
+            if fw_limits == (self.min_us, self.max_us):
+                self._lim_sync_attempts = 0
+            elif self._lim_sync_attempts < 3:
+                # Firmware rebooted (or missed LIM): push the GUI's limits again.
+                self._lim_sync_attempts += 1
+                self.send_limits()
+            elif self._lim_sync_attempts == 3:
+                self._lim_sync_attempts += 1
+                self.append_log(
+                    f"Firmware keeps reporting limits {fw_limits[0]}-{fw_limits[1]} µs, "
+                    f"GUI wants {self.min_us}-{self.max_us} µs.", "ERROR")
+        elif not self._warned_old_firmware:
+            self._warned_old_firmware = True
+            self.append_log(
+                "Firmware does not report pulse limits: it is an old build clamped to "
+                f"{PULSE_MIN_US}-{PULSE_MAX_US} µs. Re-flash with "
+                "'pio run -e esp32s3_servo_test -t upload' to use custom min/max.", "ERROR")
+
         if "pulse_us" in data:
             self.current_pulse = data["pulse_us"]
         if "angle" in data:
@@ -882,14 +978,75 @@ class ServoBenchGUI(QMainWindow):
     def set_preset_pulse(self, pulse_us):
         self.set_pulse(pulse_us)
 
-    def set_pulse(self, pulse_us):
-        pulse_us = max(PULSE_MIN_US, min(PULSE_MAX_US, int(pulse_us)))
-        self.current_pulse = pulse_us
-        # Piecewise calculation for display (PULSE_MIN_US = 0 deg, PULSE_NEUTRAL_US = 90 deg, PULSE_MAX_US = 180 deg)
+    # -------------------------------------------------------------------------
+    # PULSE LIMITS
+    # -------------------------------------------------------------------------
+    def pulse_45_us(self):
+        return int(round((self.min_us + PULSE_NEUTRAL_US) / 2.0))
+
+    def pulse_135_us(self):
+        return int(round((PULSE_NEUTRAL_US + self.max_us) / 2.0))
+
+    def set_limits(self, min_us, max_us):
+        self.min_us, self.max_us = clamp_limits(min_us, max_us)
+        self.settings.setValue("pulse_min_us", self.min_us)
+        self.settings.setValue("pulse_max_us", self.max_us)
+        self.apply_limits_to_ui()
+        self.append_log(f"Pulse limits set to {self.min_us}-{self.max_us} µs", "INFO")
+        self._lim_sync_attempts = 0
+        self.send_limits()
+        # Keep the held pulse inside the new range (the firmware clamps the same way).
+        if not (self.min_us <= self.current_pulse <= self.max_us):
+            self.current_pulse = max(self.min_us, min(self.max_us, self.current_pulse))
+            self.current_angle = self.pulse_to_angle(self.current_pulse)
+        self.sync_controls_from_state()
+
+    def send_limits(self):
+        self.worker.send_command(f"LIM {self.min_us} {self.max_us}")
+
+    def apply_limits_to_ui(self):
+        for w in (self.limit_min_spin, self.limit_max_spin):
+            w.blockSignals(True)
+        self.limit_min_spin.setValue(self.min_us)
+        self.limit_max_spin.setValue(self.max_us)
+        for w in (self.limit_min_spin, self.limit_max_spin):
+            w.blockSignals(False)
+
+        for w in (self.pulse_slider, self.pulse_spin):
+            w.blockSignals(True)
+            w.setRange(self.min_us, self.max_us)
+            w.blockSignals(False)
+
+        sweep_lo, sweep_hi = self.sweep_min_spin.value(), self.sweep_max_spin.value()
+        for w in (self.sweep_min_spin, self.sweep_max_spin):
+            w.setRange(self.min_us, self.max_us)
+        # Old sweep values outside the new range snap to the new limits.
+        if not (self.min_us <= sweep_lo <= self.max_us):
+            self.sweep_min_spin.setValue(self.min_us)
+        if not (self.min_us <= sweep_hi <= self.max_us):
+            self.sweep_max_spin.setValue(self.max_us)
+
+        self.btn_0.setText(f"LEFT ({self.min_us}µs)")
+        self.btn_45.setText(f"45° ({self.pulse_45_us()}µs)")
+        self.btn_135.setText(f"135° ({self.pulse_135_us()}µs)")
+        self.btn_180.setText(f"RIGHT ({self.max_us}µs)")
+        self.spec_badge.setText(
+            f"{SERVO_PWM_FREQ_HZ} Hz | {1000.0 / SERVO_PWM_FREQ_HZ:.1f} ms Cycle | "
+            f"{self.min_us}-{self.max_us} µs | Neutral {PULSE_NEUTRAL_US} µs"
+        )
+        self.limit_warn_lbl.setVisible(self.min_us < PULSE_MIN_US or self.max_us > PULSE_MAX_US)
+        self.arc_dial.set_limits(self.min_us, self.max_us)
+
+    def pulse_to_angle(self, pulse_us):
+        # Piecewise display mapping: min = 0°, neutral = 90°, max = 180°
         if pulse_us <= PULSE_NEUTRAL_US:
-            self.current_angle = ((pulse_us - PULSE_MIN_US) / float(PULSE_NEUTRAL_US - PULSE_MIN_US)) * 90.0
-        else:
-            self.current_angle = 90.0 + ((pulse_us - PULSE_NEUTRAL_US) / float(PULSE_MAX_US - PULSE_NEUTRAL_US)) * 90.0
+            return ((pulse_us - self.min_us) / float(PULSE_NEUTRAL_US - self.min_us)) * 90.0
+        return 90.0 + ((pulse_us - PULSE_NEUTRAL_US) / float(self.max_us - PULSE_NEUTRAL_US)) * 90.0
+
+    def set_pulse(self, pulse_us):
+        pulse_us = max(self.min_us, min(self.max_us, int(pulse_us)))
+        self.current_pulse = pulse_us
+        self.current_angle = self.pulse_to_angle(pulse_us)
 
         self.sync_controls_from_state()
         self.worker.send_command(f"P{pulse_us}")
@@ -898,9 +1055,9 @@ class ServoBenchGUI(QMainWindow):
         angle_deg = max(0.0, min(180.0, float(angle_deg)))
         self.current_angle = angle_deg
         if angle_deg <= 90.0:
-            self.current_pulse = int(PULSE_MIN_US + (angle_deg / 90.0) * (PULSE_NEUTRAL_US - PULSE_MIN_US) + 0.5)
+            self.current_pulse = int(self.min_us + (angle_deg / 90.0) * (PULSE_NEUTRAL_US - self.min_us) + 0.5)
         else:
-            self.current_pulse = int(PULSE_NEUTRAL_US + ((angle_deg - 90.0) / 90.0) * (PULSE_MAX_US - PULSE_NEUTRAL_US) + 0.5)
+            self.current_pulse = int(PULSE_NEUTRAL_US + ((angle_deg - 90.0) / 90.0) * (self.max_us - PULSE_NEUTRAL_US) + 0.5)
 
         self.sync_controls_from_state()
         self.worker.send_command(f"A{angle_deg:.2f}")

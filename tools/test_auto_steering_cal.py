@@ -19,7 +19,15 @@ for path_dir in (ROOT_DIR, PI4_DIR):
 from auto_servo_center import BASE_SERVO_NEUTRAL_US, AutoServoCenterCalibrator  # noqa: E402
 from auto_steering_cal import (  # noqa: E402
     AutoSteeringCalibrator,
+    ACKERMANN_PERCENT,
     RPM_TO_MPS,
+    LINKAGE_SHAPE,
+    STEERING_LINKAGE_LEFT,
+    STEERING_LINKAGE_RIGHT,
+    ackermann_lock_angles,
+    fit_centerline_angle,
+    linkage_angle_frac,
+    linkage_travel_frac,
     build_esp_servo_cal_commands,
     compute_ackermann_100_angles,
     compute_expected_front_speed_ratio,
@@ -349,32 +357,35 @@ def _wait_done(obj: Any, timeout_s: float = 4.0) -> Dict[str, Any]:
 
 class TestAutoSteeringCal(unittest.TestCase):
     def test_hybrid_ackermann_math_and_fallback(self) -> None:
+        # Formula regression at fixed reference geometry (L=132.5 mm, W_k=62 mm),
+        # independent of vehicle_config.json
+        geo = {"wheelbase_m": 0.1325, "track_kingpin_m": 0.062}
         # 1. Exact 100% geometric Ackermann angles at 32.22 deg
-        in_100, out_100 = compute_ackermann_100_angles(math.radians(32.2166))
+        in_100, out_100 = compute_ackermann_100_angles(math.radians(32.2166), 0.1325, 0.062)
         self.assertAlmostEqual(math.degrees(in_100), 36.47, delta=0.1)
         self.assertAlmostEqual(math.degrees(out_100), 28.77, delta=0.1)
 
         # 2. Hybrid with default MAX_SERVO_RAD (35.0 deg) at 32.22 deg center angle
-        hyb = compute_hybrid_ackermann(32.2166, default_inner_deg=35.0)
+        hyb = compute_hybrid_ackermann(32.2166, default_inner_deg=35.0, **geo)
         self.assertEqual(hyb["ackermann_source"], "hybrid_max_servo")
         self.assertAlmostEqual(hyb["ackermann_percent"], 65.4, delta=1.0)
         self.assertAlmostEqual(hyb["inner_lock_deg"], 35.0, delta=0.05)
         self.assertLess(hyb["outer_lock_deg"], 32.2166)
 
         # 3. Explicit measured inner & outer angles (35 deg in, 30 deg out)
-        meas = compute_hybrid_ackermann(32.2166, inner_lock_deg=35.0, outer_lock_deg=30.0)
+        meas = compute_hybrid_ackermann(32.2166, inner_lock_deg=35.0, outer_lock_deg=30.0, **geo)
         self.assertEqual(meas["ackermann_source"], "measured_inner_outer")
         expected_pct = 100.0 * (35.0 - 30.0) / (math.degrees(in_100) - math.degrees(out_100))
         self.assertAlmostEqual(meas["ackermann_percent"], expected_pct, delta=0.2)
 
         # 4. Fallback when measured center angle exceeds default 35 deg inner lock
-        fb = compute_hybrid_ackermann(38.0, default_inner_deg=35.0, default_ack_pct=45.0)
+        fb = compute_hybrid_ackermann(38.0, default_inner_deg=35.0, default_ack_pct=45.0, **geo)
         self.assertEqual(fb["ackermann_source"], "config_fallback_inner_exceeded")
         self.assertAlmostEqual(fb["ackermann_percent"], 45.0, delta=0.1)
         self.assertGreater(fb["inner_lock_deg"], 38.0)
 
         # 5. Expected front outer/inner speed ratio > 1.0 in turn
-        ratio = compute_expected_front_speed_ratio(math.radians(32.2166), 45.0)
+        ratio = compute_expected_front_speed_ratio(math.radians(32.2166), 45.0, 0.1325, 0.098, 0.062)
         self.assertAlmostEqual(ratio, 1.398, delta=0.01)
 
     def test_legacy_normalization_and_center_shift_preserves_angles(self) -> None:
@@ -409,7 +420,19 @@ class TestAutoSteeringCal(unittest.TestCase):
 
         cmds = [c.decode("utf-8").strip() for c in build_esp_servo_cal_commands(shifted, save_nvs=True)]
         self.assertTrue(any(c.startswith("TRIM +48.0") or c.startswith("TRIM 48.0") for c in cmds), cmds)
-        self.assertTrue(any(c.startswith("SERVO_CAL 1268.0 1558.0 1843.0") for c in cmds), cmds)
+        # Physical lock PWMs stay stored; ESP gets command endpoints where both
+        # sides reach the lower angle (31.8 deg). Left is the wider side: its
+        # command endpoint is where the linkage curve reaches 31.8 deg.
+        self.assertEqual(shifted["effective_max_steer_deg"], 31.8)
+        exp_l_span = 290.0 * linkage_travel_frac("left", 31.8 / 33.4)
+        self.assertAlmostEqual(shifted["cmd_min_us"], round(1558.0 - exp_l_span, 1), delta=0.05)
+        self.assertAlmostEqual(33.4 * linkage_angle_frac("left", (1558.0 - shifted["cmd_min_us"]) / 290.0), 31.8, delta=0.02)
+        self.assertAlmostEqual(shifted["cmd_max_us"], 1843.0, delta=0.05)
+        self.assertTrue(
+            any(c.startswith(f"SERVO_CAL {shifted['cmd_min_us']:.1f} 1558.0 1843.0 31.80") for c in cmds), cmds
+        )
+        self.assertTrue(any(c.startswith("SERVO_CURVE ") for c in cmds), cmds)
+        self.assertLess(cmds.index(next(c for c in cmds if c.startswith("SERVO_CURVE "))), cmds.index("SERVO_CAL_SAVE"))
         self.assertIn("TRIM_SAVE", cmds)
         self.assertIn("SERVO_CAL_SAVE", cmds)
 
@@ -439,7 +462,6 @@ class TestAutoSteeringCal(unittest.TestCase):
             max_pwm_us=1770.0,
             arc_distance_m=0.55,
             cruise_speed=0.40,
-            inner_lock_deg=35.0,
         )
         self.assertTrue(res["started"], res)
         st = _wait_done(cal)
@@ -448,7 +470,15 @@ class TestAutoSteeringCal(unittest.TestCase):
         self.assertAlmostEqual(st["left_angle_deg"], 33.5, delta=0.5)
         self.assertAlmostEqual(st["right_angle_deg"], 30.5, delta=0.5)
         self.assertAlmostEqual(st["effective_max_steer_deg"], 30.5, delta=0.5)
-        self.assertGreater(st["ackermann_percent"], 0.0)
+        # No wheel lock angles entered -> Ackermann % kept (config value), not estimated
+        self.assertEqual(st["ackermann_percent"], round(float(ACKERMANN_PERCENT) * 100.0, 1))
+        saved = sim.get_calibration()
+        # Tested PWMs are the physical locks; ESP gets the left side shortened to 30.5 deg
+        self.assertEqual(saved["servo_min_us"], 1220.0)
+        self.assertEqual(saved["lock_left_span_us"], 290.0)
+        self.assertLess(saved["cmd_min_us"] - 1220.0, 30.0)
+        self.assertGreater(saved["cmd_min_us"], 1220.0)
+        self.assertEqual(saved["endpoint_warning"], "")
         self.assertEqual(len(st["history"]), 2)
         # Verify legacy firmware protocol restored TRIM to 0.0 and assists enabled
         self.assertIn("GYRO 0", sim.commands)
@@ -460,50 +490,32 @@ class TestAutoSteeringCal(unittest.TestCase):
         self.assertTrue(sim.tv_enabled)
         self.assertAlmostEqual(sim.trim_us, 0.0, delta=0.1)
 
-    def test_servo_horn_offset_center_shift_and_nonlinear_retune_chain(self) -> None:
+    def _calibrate_then_reseat_horn(self, horn_shift: float, arm_phase_shift: float):
         """
-        Full real-world workflow:
-          1. Calibrate min/max PWM (1239 / 1781) at original horn position (center=1510) -> saves exact L/R angles.
-          2. User removes servo horn and reinstalls it +52 us off-center with crank cosine nonlinearity.
-          3. User runs Auto Center with retune_endpoints=True.
-          4. Auto Center finds 1562 us, immediately shifts min/max PWM to 1291 / 1833 us,
-             and automatically chains into closed-loop retuning so physical turning angles at the
-             re-tuned min/max PWM match the original saved L/R angles within <= 0.5 deg!
+        Calibrate at 1239/1781 us, then move the servo center by horn_shift and
+        run Auto Center with the chained re-tune. arm_phase_shift != 0 models a
+        linkage geometry change (arm angle at straight-ahead moved), which a pure
+        horn re-seat does NOT do.
         """
         sim = SimulatedSteeringVehicle(
             true_center_us=1510.0,
             horn_offset_us=0.0,
             left_gain_deg_per_us=32.5 / 271.0,
             right_gain_deg_per_us=31.5 / 271.0,
-            crank_nonlinearity=0.0020,  # noticeable servo-arm cosine foreshortening when offset
+            crank_nonlinearity=0.0020,
             supports_praw=True,
         )
         steer_cal = VirtualSteeringCalibrator(sim)
-
-        # Step 1: Initial calibration at nominal horn position
         self.assertTrue(
             steer_cal.start(mode="calibrate_endpoints", min_pwm_us=1239.0, max_pwm_us=1781.0)["started"]
         )
         st1 = _wait_done(steer_cal)
         self.assertEqual(st1["phase"], "CALIBRATED", st1)
-        orig_left_deg = st1["left_angle_deg"]
-        orig_right_deg = st1["right_angle_deg"]
-        self.assertGreater(orig_left_deg, 28.0)
-        self.assertGreater(orig_right_deg, 28.0)
 
-        # Step 2: Simulate removing servo horn and reinstalling +52 us off-center
-        horn_shift = 52.0
         sim.true_center_us = 1510.0 + horn_shift
-        sim.horn_offset_us = horn_shift
+        sim.horn_offset_us = arm_phase_shift
+        n_cmds_before = len(sim.commands)
 
-        # Verify naive linear shift alone produces asymmetric angle error due to cosine foreshortening
-        naive_min = 1239.0 + horn_shift
-        naive_max = 1781.0 + horn_shift
-        naive_left_err = abs(math.degrees(sim.physical_steer_rad(naive_min)) - orig_left_deg)
-        naive_right_err = abs(-math.degrees(sim.physical_steer_rad(naive_max)) - orig_right_deg)
-        self.assertGreater(max(naive_left_err, naive_right_err), 0.7)
-
-        # Step 3: Run Auto Center with auto-chained endpoint retuning
         chain_started = threading.Event()
 
         def on_center_saved(_saved_center: float, do_retune: bool) -> None:
@@ -520,28 +532,125 @@ class TestAutoSteeringCal(unittest.TestCase):
         self.assertTrue(center_cal.start(max_iterations=6, tolerance_deg_per_m=0.8, retune_endpoints=True)["started"])
         st_ctr = _wait_done(center_cal)
         self.assertEqual(st_ctr["phase"], "CONVERGED", st_ctr)
-        self.assertAlmostEqual(st_ctr["servo_center_us"], 1562.0, delta=1.5)
+        self.assertAlmostEqual(st_ctr["servo_center_us"], 1510.0 + horn_shift, delta=1.5)
 
-        # Wait for chained retuning to start & finish
+        shifted = sim.saved_cals[-1]  # calibration right after the center shift
         self.assertTrue(chain_started.wait(timeout=2.0), "Chained endpoint retune did not start")
         st_ret = _wait_done(steer_cal)
-        self.assertEqual(st_ret["phase"], "RETUNED", st_ret)
 
+        # The re-tune never commanded a PWM past the shifted (tested) limits
+        praw_us = [float(c.split()[1]) for c in sim.commands[n_cmds_before:] if c.startswith("PRAW ")]
+        self.assertTrue(praw_us)
+        self.assertGreaterEqual(min(praw_us), shifted["servo_min_us"] - 0.05)
+        self.assertLessEqual(max(praw_us), shifted["servo_max_us"] + 0.05)
+        return sim, st1, shifted, st_ret
+
+    def test_horn_reseat_shift_preserves_angles_exactly(self) -> None:
+        """
+        Pure horn re-seat (+52 us): the steering stops and the arm angle at
+        straight-ahead don't move, so shifting min/max by delta_center is exact
+        and the verifying re-tune converges without moving outward.
+        """
+        sim, st1, shifted, st_ret = self._calibrate_then_reseat_horn(horn_shift=52.0, arm_phase_shift=0.0)
+        self.assertAlmostEqual(shifted["servo_min_us"], 1239.0 + 52.0, delta=1.5)
+        self.assertAlmostEqual(shifted["servo_max_us"], 1781.0 + 52.0, delta=1.5)
+        self.assertEqual(shifted["left_angle_deg"], st1["left_angle_deg"])
+        self.assertEqual(shifted["right_angle_deg"], st1["right_angle_deg"])
+        self.assertEqual(shifted["endpoint_warning"], "")
+
+        self.assertEqual(st_ret["phase"], "RETUNED", st_ret)
         final_cal = sim.get_calibration()
         self.assertTrue(final_cal["endpoints_verified_at_center"])
-        # Target angles stayed locked to original saved angles!
-        self.assertEqual(final_cal["left_angle_deg"], orig_left_deg)
-        self.assertEqual(final_cal["right_angle_deg"], orig_right_deg)
-
-        # Physical turning angles at the re-tuned PWM match original saved angles within 0.5 deg!
+        self.assertEqual(final_cal["left_angle_deg"], st1["left_angle_deg"])
+        self.assertEqual(final_cal["right_angle_deg"], st1["right_angle_deg"])
         actual_left_deg = math.degrees(sim.physical_steer_rad(final_cal["servo_min_us"]))
         actual_right_deg = -math.degrees(sim.physical_steer_rad(final_cal["servo_max_us"]))
-        self.assertAlmostEqual(actual_left_deg, orig_left_deg, delta=0.55)
-        self.assertAlmostEqual(actual_right_deg, orig_right_deg, delta=0.55)
-        # Verify PRAW and SERVO_CAL commands were used on updated ESP32 firmware
-        self.assertTrue(any(c.startswith("PRAW ") for c in sim.commands))
+        self.assertAlmostEqual(actual_left_deg, st1["left_angle_deg"], delta=0.55)
+        self.assertAlmostEqual(actual_right_deg, st1["right_angle_deg"], delta=0.55)
         self.assertTrue(any(c.startswith("SERVO_CAL ") for c in sim.commands))
         self.assertIn("SERVO_CAL_SAVE", sim.commands)
+
+    def test_retune_holds_at_tested_limit_and_saves_measured_angle(self) -> None:
+        """
+        Linkage geometry change (not a pure horn re-seat): the left lock now
+        gives less angle at the shifted limit. The re-tune must NOT push past
+        that limit; it holds there and saves the angle it actually measured.
+        """
+        sim, st1, shifted, st_ret = self._calibrate_then_reseat_horn(horn_shift=52.0, arm_phase_shift=52.0)
+        self.assertEqual(st_ret["phase"], "DONE_BEST", st_ret)
+        self.assertIn("held at tested limit", st_ret["message"])
+        final_cal = sim.get_calibration()
+        self.assertGreaterEqual(final_cal["servo_min_us"], shifted["servo_min_us"] - 0.05)
+        self.assertLess(final_cal["left_angle_deg"], st1["left_angle_deg"] - 0.5)
+        actual_left_deg = math.degrees(sim.physical_steer_rad(final_cal["servo_min_us"]))
+        self.assertAlmostEqual(final_cal["left_angle_deg"], actual_left_deg, delta=0.55)
+        self.assertEqual(final_cal["effective_max_steer_deg"], min(final_cal["left_angle_deg"], final_cal["right_angle_deg"]))
+
+    def test_center_shift_clamps_at_servo_limit_with_warning_and_recovers(self) -> None:
+        cal = normalize_servo_calibration(
+            {
+                "servo_center_us": 1510.0,
+                "servo_min_us": 700.0,
+                "servo_max_us": 2300.0,
+                "left_angle_deg": 40.0,
+                "right_angle_deg": 40.0,
+                "calibrated": True,
+            }
+        )
+        # Center -210 us: left lock would need 490 us -> clamped to 500, angle reduced
+        shifted, delta = shift_calibration_for_new_center(cal, 1300.0)
+        self.assertAlmostEqual(delta, -210.0, delta=0.05)
+        self.assertEqual(shifted["servo_min_us"], 500.0)
+        self.assertEqual(shifted["servo_max_us"], 2090.0)
+        # Reduced along the linkage curve, not linearly
+        exp_left = 40.0 * linkage_angle_frac("left", 800.0 / 810.0)
+        self.assertAlmostEqual(shifted["left_angle_deg"], exp_left, delta=0.01)
+        self.assertEqual(shifted["right_angle_deg"], 40.0)
+        self.assertIn("500 us limit", shifted["endpoint_warning"])
+        self.assertIn("Left", shifted["endpoint_warning"])
+        # Physical lock is remembered
+        self.assertEqual(shifted["lock_left_span_us"], 810.0)
+        self.assertEqual(shifted["lock_left_angle_deg"], 40.0)
+        # Symmetric limit follows the reduced side, and survives a save round-trip
+        resaved = normalize_servo_calibration(json.loads(json.dumps(shifted)))
+        self.assertAlmostEqual(resaved["effective_max_steer_deg"], exp_left, delta=0.01)
+        self.assertEqual(resaved["lock_left_span_us"], 810.0)
+
+        # Horn moved back: full angle restored, warning cleared
+        back, _ = shift_calibration_for_new_center(resaved, 1510.0)
+        self.assertEqual(back["servo_min_us"], 700.0)
+        self.assertEqual(back["left_angle_deg"], 40.0)
+        self.assertEqual(back["endpoint_warning"], "")
+
+        # Right side into 2500 us, and center too far from the 1510 us firmware neutral
+        far, _ = shift_calibration_for_new_center(cal, 2050.0)
+        self.assertEqual(far["servo_max_us"], 2500.0)
+        self.assertIn("2500 us limit", far["endpoint_warning"])
+        self.assertIn("+/-500 us", far["endpoint_warning"])
+
+    def test_ackermann_needs_both_lock_angles(self) -> None:
+        sim = SimulatedSteeringVehicle(supports_praw=True)
+        cal = VirtualSteeringCalibrator(sim)
+        res = cal.start(mode="calibrate_endpoints", min_pwm_us=1239.0, max_pwm_us=1781.0, inner_lock_deg=35.0)
+        self.assertFalse(res["started"])
+        self.assertIn("both inner and outer", res["error"])
+
+        res = cal.start(
+            mode="calibrate_endpoints", min_pwm_us=1239.0, max_pwm_us=1781.0,
+            inner_lock_deg=35.0, outer_lock_deg=30.0,
+        )
+        self.assertTrue(res["started"], res)
+        st = _wait_done(cal)
+        self.assertEqual(st["phase"], "CALIBRATED", st)
+        self.assertEqual(st["ackermann_source"], "measured_inner_outer")
+        self.assertEqual(st["inner_lock_deg"], 35.0)
+        self.assertEqual(st["outer_lock_deg"], 30.0)
+
+    def test_default_calibration_ackermann_fields_consistent(self) -> None:
+        d = default_servo_calibration()
+        expect = ackermann_lock_angles(d["left_angle_deg"], d["ackermann_percent"])
+        self.assertAlmostEqual(d["inner_lock_deg"], expect["inner_lock_deg"], delta=0.02)
+        self.assertAlmostEqual(d["outer_lock_deg"], expect["outer_lock_deg"], delta=0.02)
 
     def test_preflight_guards_and_mid_arc_obstacle_abort(self) -> None:
         sim = SimulatedSteeringVehicle()
@@ -649,6 +758,79 @@ class TestAutoSteeringCal(unittest.TestCase):
                 self.assertEqual(persisted["ackermann_percent"], 49.0)
             finally:
                 debug_server.SERVO_TRIM_CFG_PATH = orig_path
+
+    # --------------------------------------------------------------------- #
+    # CAD steering linkage curve
+    # --------------------------------------------------------------------- #
+    @staticmethod
+    def _esp_curve_interp(knots, n: float) -> float:
+        """Python mirror of curveInterp() in ESP32_Main/src/electronic_diff.cpp."""
+        xs = [0.0] + [k[0] for k in knots] + [1.0]
+        ys = [0.0] + [k[1] for k in knots] + [1.0]
+        n = max(0.0, min(1.0, n))
+        for i in range(len(xs) - 1):
+            if n <= xs[i + 1]:
+                return ys[i] + (n - xs[i]) / max(1e-6, xs[i + 1] - xs[i]) * (ys[i + 1] - ys[i])
+        return 1.0
+
+    def test_cad_linkage_table_loaded_and_fitted(self) -> None:
+        self.assertEqual(len(STEERING_LINKAGE_LEFT), 3)
+        self.assertEqual(len(STEERING_LINKAGE_RIGHT), 3)
+        self.assertEqual(len(LINKAGE_SHAPE["left"]), 4)  # (0,0) + 3 CAD rows
+        # Lock rows: centerline ~36.8 L / ~37.2 R, ESP-model Ackermann ~29-30%
+        l_deg, l_pct = fit_centerline_angle(38.55, 35.38)
+        r_deg, r_pct = fit_centerline_angle(39.01, 35.75)
+        self.assertAlmostEqual(l_deg, 36.77, delta=0.05)
+        self.assertAlmostEqual(r_deg, 37.18, delta=0.05)
+        self.assertAlmostEqual(l_pct, 29.4, delta=0.5)
+        self.assertAlmostEqual(r_pct, 29.7, delta=0.5)
+        self.assertAlmostEqual(float(ACKERMANN_PERCENT), 0.30, delta=1e-6)
+        # Left linkage is progressive (under-steers mid-travel vs a straight line)
+        self.assertLess(linkage_angle_frac("left", 20.0 / 27.0), 20.0 / 27.0 - 0.03)
+        # Right is essentially linear
+        self.assertAlmostEqual(linkage_angle_frac("right", 20.0 / 30.0), 20.0 / 30.0, delta=0.01)
+        # Forward/inverse round-trip
+        for side in ("left", "right"):
+            for k in range(1, 20):
+                x = k / 20.0
+                self.assertAlmostEqual(linkage_angle_frac(side, linkage_travel_frac(side, x)), x, delta=1e-9)
+
+    def test_esp_curve_reproduces_cad_steering_angle(self) -> None:
+        """Commanded angle -> ESP32 pulse (curve) -> CAD linkage -> real angle == commanded."""
+        l_lock = fit_centerline_angle(38.55, 35.38)[0]
+        r_lock = fit_centerline_angle(39.01, 35.75)[0]
+        for l_span, r_span in ((270.0, 300.0), (300.0, 270.0), (255.0, 255.0)):
+            cal = normalize_servo_calibration(
+                {
+                    "servo_center_us": 1510.0,
+                    "servo_min_us": 1510.0 - l_span,
+                    "servo_max_us": 1510.0 + r_span,
+                    "left_angle_deg": l_lock,
+                    "right_angle_deg": r_lock,
+                    "calibrated": True,
+                }
+            )
+            self.assertEqual(cal["linkage_curve"], "cad")
+            eff = cal["effective_max_steer_deg"]
+            for side, lock_span, lock_deg, cmd_span, knots in (
+                ("left", l_span, cal["left_angle_deg"], 1510.0 - cal["cmd_min_us"], cal["esp_curve_left"]),
+                ("right", r_span, cal["right_angle_deg"], cal["cmd_max_us"] - 1510.0, cal["esp_curve_right"]),
+            ):
+                self.assertTrue(0 < len(knots) <= 6, knots)
+                worst = 0.0
+                for k in range(1, 101):
+                    n = k / 100.0
+                    span_us = self._esp_curve_interp(knots, n) * cmd_span
+                    real = lock_deg * linkage_angle_frac(side, span_us / lock_span)
+                    worst = max(worst, abs(real - n * eff))
+                self.assertLess(worst, 0.1, f"{side} spans {l_span}/{r_span}: worst {worst:.3f} deg")
+
+            cmd = next(c.decode().strip() for c in build_esp_servo_cal_commands(cal) if c.startswith(b"SERVO_CURVE "))
+            parts = cmd.split()[1:]
+            k_l = int(parts[0])
+            self.assertEqual(k_l, len(cal["esp_curve_left"]))
+            self.assertEqual(int(parts[1 + 2 * k_l]), len(cal["esp_curve_right"]))
+            self.assertEqual(len(parts), 2 + 2 * k_l + 2 * len(cal["esp_curve_right"]))
 
 
 if __name__ == "__main__":

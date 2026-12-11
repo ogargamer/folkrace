@@ -7,17 +7,17 @@
 // =============================================================================
 
 // --- Vehicle Dimensions & Geometry ---
-#define VEHICLE_REAR_AXLE_OFFSET_M  -0.0700f
-#define VEHICLE_FRONT_AXLE_OFFSET_M 0.0625f
-#define VEHICLE_WHEELBASE_M         0.1325f
-#define VEHICLE_TRACK_REAR_M        0.1130f
-#define VEHICLE_TRACK_FRONT_M       0.0980f
-#define VEHICLE_TRACK_KINGPIN_M     0.0620f
+#define VEHICLE_REAR_AXLE_OFFSET_M  -0.068993f
+#define VEHICLE_FRONT_AXLE_OFFSET_M 0.062056f
+#define VEHICLE_WHEELBASE_M         0.131049f
+#define VEHICLE_TRACK_REAR_M        0.113000f
+#define VEHICLE_TRACK_FRONT_M       0.099000f
+#define VEHICLE_TRACK_KINGPIN_M     0.068000f
 #define VEHICLE_WHEEL_RADIUS_M      0.0275f
 #define VEHICLE_MASS_KG             1.000f
 
 // --- Steering Kinematics & Limits ---
-#define VEHICLE_ACKERMANN_PCT       0.45f
+#define VEHICLE_ACKERMANN_PCT       0.30f
 #define VEHICLE_MAX_SERVO_RAD       0.610865f
 #define VEHICLE_MAX_STEER_RAD       0.562285f
 #define VEHICLE_SERVO_MAX_RATE      22.00f
@@ -33,8 +33,8 @@
 #define ACCEL_FWD_MAX               7.453f
 #define BRAKE_DECEL_MAX             7.845f
 #define LAT_ACCEL_MAX               7.845f
-#define R_MIN_TURN_M                0.2103f
-#define V_MIN_CRUISE_MPS            1.2844f
+#define R_MIN_TURN_M                0.2080f
+#define V_MIN_CRUISE_MPS            1.2773f
 #define SLIP_GATE_SPEED_MPS         0.30f
 #define SLIP_THRESH_SPIN_RAD_S      0.45f
 

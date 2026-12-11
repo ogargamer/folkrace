@@ -22,6 +22,7 @@ import sys
 import time
 import signal
 import json
+import math
 import zlib
 import base64
 import hashlib
@@ -69,6 +70,7 @@ HOST_BIND = "0.0.0.0"
 HTML_PATH = os.path.join(CURR_DIR, "web_debug_gui.html")
 SERVO_TRIM_CFG_PATH = os.path.join(CURR_DIR, "servo_trim.json")
 BASE_SERVO_NEUTRAL_US = float(_CFG_SERVO_NEUTRAL_US)
+SERVO_MOUNT_NEUTRAL_US = 1510.0  # Servo's own mid position, for mounting the horn
 SERVO_PULSE_MIN_US = 500.0
 SERVO_PULSE_MAX_US = 2500.0
 
@@ -262,6 +264,8 @@ class DebugServerState:
                 f"min/ctr/max = {saved['servo_min_us']:.1f}/{saved['servo_center_us']:.1f}/{saved['servo_max_us']:.1f} us "
                 f"(preserved {saved['left_angle_deg']:.1f}° L / {saved['right_angle_deg']:.1f}° R)"
             )
+        if saved.get("endpoint_warning"):
+            print(f"[DebugServer] WARNING: {saved['endpoint_warning']}")
         return float(saved["servo_center_us"])
 
     def _on_auto_center_saved(self, saved_center_us: float, retune_endpoints: bool) -> None:
@@ -286,9 +290,16 @@ class DebugServerState:
                 cfg = json.load(f)
             cfg.setdefault("servo", {})
             cfg.setdefault("vehicle", {})
-            cfg["servo"]["pulse_min_us"] = round(float(cal["servo_min_us"]), 1)
-            cfg["servo"]["pulse_neutral_us"] = round(float(cal["servo_center_us"]), 1)
-            cfg["servo"]["pulse_max_us"] = round(float(cal["servo_max_us"]), 1)
+            # pulse_neutral_us stays the firmware neutral (servo's 1510 us): the
+            # ESP32 stores its center as a trim RELATIVE to it in NVS, so writing
+            # the calibrated center here would apply the trim twice after a
+            # re-flash. Write only the command spans (both sides map to
+            # max_steering_rad, the lower lock angle) around that neutral.
+            neutral = float(cfg["servo"].get("pulse_neutral_us", BASE_SERVO_NEUTRAL_US))
+            ctr = float(cal["servo_center_us"])
+            cfg["servo"]["pulse_neutral_us"] = round(neutral, 1)
+            cfg["servo"]["pulse_min_us"] = round(neutral - (ctr - float(cal["cmd_min_us"])), 1)
+            cfg["servo"]["pulse_max_us"] = round(neutral + (float(cal["cmd_max_us"]) - ctr), 1)
             cfg["vehicle"]["max_steering_rad"] = round(float(cal["effective_max_steer_rad"]), 6)
             cfg["vehicle"]["ackermann_percent"] = round(float(cal["ackermann_percent"]) / 100.0, 4)
             with open(cfg_path, "w", encoding="utf-8") as f:
@@ -808,6 +819,15 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
             elif action == "pulse":
                 pulse = float(data.get("pulse", BASE_SERVO_NEUTRAL_US))
                 cmd_str = f"P {pulse:.0f}\n"
+            elif action == "servo_hold_neutral":
+                # Hold the servo at exactly SERVO_MOUNT_NEUTRAL_US, ignoring trim, so the
+                # horn can be mounted at the servo's true middle. RESET / any steer
+                # command / Auto Center releases it.
+                if STATE.esp_supports_servo_cal():
+                    cmd_str = f"PRAW {SERVO_MOUNT_NEUTRAL_US:.1f} 0.0\n"
+                else:
+                    # Old firmware: A 90 = compiled neutral (1510), TRIM 0 removes the offset
+                    cmd_str = "TRIM 0.0\nA 90.0\n"
             elif action == "bench":
                 if "enabled" in data:
                     STATE.fake_data_active = bool(data["enabled"])
@@ -916,7 +936,7 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Unknown action: {action}"}, 400)
                 return
 
-            if action in ("estop", "reset", "speed", "steer", "pulse", "bench") or (action == "motors" and not data.get("enable", True)) or (action == "planner" and data.get("enable", False)):
+            if action in ("estop", "reset", "speed", "steer", "pulse", "bench", "servo_hold_neutral") or (action == "motors" and not data.get("enable", True)) or (action == "planner" and data.get("enable", False)):
                 if STATE.auto_servo_center.is_running():
                     STATE.auto_servo_center.stop(f"Aborted due to {action}")
                 if STATE.auto_steering_cal.is_running():
@@ -962,6 +982,10 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 ok = True
                 for cal_cmd in build_esp_servo_cal_commands(STATE.get_servo_calibration(), save_nvs=True):
                     ok = send_mcu_cmd(cal_cmd) and ok
+            elif action == "servo_hold_neutral":
+                ok = True
+                for line in cmd_str.splitlines():
+                    ok = send_mcu_cmd(f"{line}\n".encode("utf-8")) and ok
             else:
                 ok = send_mcu_cmd(cmd_str.encode("utf-8"))
 

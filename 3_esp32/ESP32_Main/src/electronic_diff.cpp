@@ -108,7 +108,67 @@ ElectronicDifferential4WD::ElectronicDifferential4WD(
     tv_max_vff_(kDefaultTvMaxVff),
     mu_os_cap_(kDefaultOversteerMuCap),
     servo_left_span_us_(SERVO_PULSE_NEUTRAL_US - SERVO_PULSE_MIN_US),
-    servo_right_span_us_(SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US) {}
+    servo_right_span_us_(SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US),
+    steer_cap_override_rad_(0.0f),
+    curve_count_{0, 0},
+    curve_n_{},
+    curve_s_{} {}
+
+bool ElectronicDifferential4WD::setServoCurve(bool left_side, int count, const float* n, const float* s) {
+    if (count < 0 || count > kServoCurveMaxKnots) return false;
+    float prev_n = 0.0f;
+    float prev_s = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        if (!(n[i] > prev_n && n[i] < 1.0f && s[i] > prev_s && s[i] < 1.0f)) return false;
+        prev_n = n[i];
+        prev_s = s[i];
+    }
+    const int side = left_side ? 0 : 1;
+    // Collapse to linear first so the 400 Hz loop never sees a half-written curve
+    // with a stale count (it may see the old or the new curve for one cycle).
+    curve_count_[side] = 0;
+    for (int i = 0; i < count; ++i) {
+        curve_n_[side][i] = n[i];
+        curve_s_[side][i] = s[i];
+    }
+    curve_count_[side] = count;
+    return true;
+}
+
+void ElectronicDifferential4WD::getServoCurve(bool left_side, int* count, float* n, float* s) const {
+    const int side = left_side ? 0 : 1;
+    *count = curve_count_[side];
+    for (int i = 0; i < curve_count_[side]; ++i) {
+        n[i] = curve_n_[side][i];
+        s[i] = curve_s_[side][i];
+    }
+}
+
+static IRAM_ATTR float curveInterp(const float* xs, const float* ys, int count, float x) {
+    x = fmaxf(0.0f, fminf(1.0f, x));
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    for (int i = 0; i <= count; ++i) {
+        const float x1 = (i < count) ? xs[i] : 1.0f;
+        const float y1 = (i < count) ? ys[i] : 1.0f;
+        if (x <= x1) {
+            return y0 + (x - x0) / fmaxf(1e-6f, x1 - x0) * (y1 - y0);
+        }
+        x0 = x1;
+        y0 = y1;
+    }
+    return 1.0f;
+}
+
+float IRAM_ATTR ElectronicDifferential4WD::steerNormToSpanFrac(float n, bool left_side) const {
+    const int side = left_side ? 0 : 1;
+    return curveInterp(curve_n_[side], curve_s_[side], curve_count_[side], n);
+}
+
+float ElectronicDifferential4WD::spanFracToSteerNorm(float s, bool left_side) const {
+    const int side = left_side ? 0 : 1;
+    return curveInterp(curve_s_[side], curve_n_[side], curve_count_[side], s);
+}
 
 void ElectronicDifferential4WD::reset() {
     current_steer_rad_ = 0.0f;
@@ -187,14 +247,16 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // -------------------------------------------------------------------------
     // 1. Driver Steering Intent (Speed-Capped & Asymmetric Slew)
     // -------------------------------------------------------------------------
-    float target_delta = fmaxf(-max_steer_rad_, fminf(target_steer_rad, max_steer_rad_));
+    // Steering-angle limit: calibrated max, or the raw-PWM calibration override if larger
+    const float steer_lim = fmaxf(max_steer_rad_, steer_cap_override_rad_);
+    float target_delta = fmaxf(-steer_lim, fminf(target_steer_rad, steer_lim));
     float max_d_steer = max_servo_rate_ * safe_dt;
 
     float v_for_steer = fmaxf(fabsf(v_curr), fabsf(rate_limited_speed_));
-    float steer_cap_rad = max_steer_rad_;
+    float steer_cap_rad = steer_lim;
     if (v_for_steer > 0.50f) {
         float delta_grip = atanf((kSteerGripMargin * safe_mu * GRAVITY_G_CONST * L_) / (v_for_steer * v_for_steer));
-        steer_cap_rad = fminf(max_steer_rad_, delta_grip + kPeakFrontSlipRad);
+        steer_cap_rad = fminf(steer_lim, delta_grip + kPeakFrontSlipRad);
     }
     float capped_target_delta = fmaxf(-steer_cap_rad, fminf(target_delta, steer_cap_rad));
 
@@ -213,7 +275,7 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     } else {
         driver_steer_rad_ += copysignf(max_d_driver, driver_diff);
     }
-    driver_steer_rad_ = fmaxf(-max_steer_rad_, fminf(driver_steer_rad_, max_steer_rad_));
+    driver_steer_rad_ = fmaxf(-steer_lim, fminf(driver_steer_rad_, steer_lim));
     out.driver_steer_rad = driver_steer_rad_;
     out.driver_steer_deg = driver_steer_rad_ * (180.0f / PI_F);
 
@@ -319,23 +381,24 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     out.delta_gyro_rad = delta_gyro;
 
     // Physical servo dynamics (22.0 rad/s)
-    float stabilized_target = fmaxf(-max_steer_rad_, fminf(driver_steer_rad_ + delta_gyro, max_steer_rad_));
+    float stabilized_target = fmaxf(-steer_lim, fminf(driver_steer_rad_ + delta_gyro, steer_lim));
     float steer_diff = stabilized_target - current_steer_rad_;
     if (fabsf(steer_diff) <= max_d_steer) {
         current_steer_rad_ = stabilized_target;
     } else {
         current_steer_rad_ += copysignf(max_d_steer, steer_diff);
     }
-    current_steer_rad_ = fmaxf(-max_steer_rad_, fminf(current_steer_rad_, max_steer_rad_));
+    current_steer_rad_ = fmaxf(-steer_lim, fminf(current_steer_rad_, steer_lim));
 
     out.steer_rad = current_steer_rad_;
     out.steer_deg = current_steer_rad_ * (180.0f / PI_F);
 
     float norm_steer = fmaxf(-1.0f, fminf(1.0f, current_steer_rad_ / fmaxf(1e-4f, max_steer_rad_)));
+    // Per-side CAD linkage curve: steer fraction -> servo span fraction
     if (norm_steer >= 0.0f) {
-        out.servo_pulse_us = SERVO_PULSE_NEUTRAL_US - norm_steer * servo_left_span_us_;
+        out.servo_pulse_us = SERVO_PULSE_NEUTRAL_US - steerNormToSpanFrac(norm_steer, true) * servo_left_span_us_;
     } else {
-        out.servo_pulse_us = SERVO_PULSE_NEUTRAL_US + (-norm_steer) * servo_right_span_us_;
+        out.servo_pulse_us = SERVO_PULSE_NEUTRAL_US + steerNormToSpanFrac(-norm_steer, false) * servo_right_span_us_;
     }
     out.servo_pulse_us = fmaxf(500.0f, fminf(2500.0f, out.servo_pulse_us));
 
@@ -427,7 +490,7 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         float L_sin = L_ * sin_d;
         float steer_left_true = atan2f(L_sin, L_cos - half_Wk_sin);
         float steer_right_true = atan2f(L_sin, L_cos + half_Wk_sin);
-        float knuckle_cap = fmaxf(VEHICLE_MAX_SERVO_RAD, max_steer_rad_ * 1.25f);
+        float knuckle_cap = fmaxf(VEHICLE_MAX_SERVO_RAD, steer_lim * 1.25f);
         out.steer_left_rad = fmaxf(-knuckle_cap, fminf(knuckle_cap, current_steer_rad_ + ackermann_percent_ * (steer_left_true - current_steer_rad_)));
         out.steer_right_rad = fmaxf(-knuckle_cap, fminf(knuckle_cap, current_steer_rad_ + ackermann_percent_ * (steer_right_true - current_steer_rad_)));
     } else {

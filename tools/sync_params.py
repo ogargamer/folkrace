@@ -93,6 +93,11 @@ def compute_derived_params(cfg: dict) -> dict:
     }
 
 
+def _linkage_rows(cfg: dict, side: str) -> tuple:
+    rows = (cfg.get("steering_linkage") or {}).get(side) or []
+    return tuple(tuple(float(x) for x in row) for row in rows)
+
+
 def generate_python(cfg: dict, derived: dict) -> str:
     v = cfg["vehicle"]
     d = cfg["dynamics"]
@@ -128,6 +133,11 @@ def generate_python(cfg: dict, derived: dict) -> str:
         f'MOTOR_DIR: float = {v["motor_dir"]}',
         f'V_MAX_WHEEL: float = {v["v_max_wheel_mps"]}',
         f'V_MAX_CRUISE: float = {v["v_max_cruise_mps"]}',
+        '',
+        '# Steering linkage (CAD): rows of (servo_deg, inner_wheel_deg, outer_wheel_deg),',
+        '# servo_deg measured from straight-ahead, last row = steering stop. Empty = linear.',
+        f'STEERING_LINKAGE_LEFT: tuple = {_linkage_rows(cfg, "left")}',
+        f'STEERING_LINKAGE_RIGHT: tuple = {_linkage_rows(cfg, "right")}',
         '',
         '# ============================================================================== #',
         '# 2. TIRE & VEHICLE DYNAMICS LIMITS                                              #',
@@ -199,12 +209,12 @@ def generate_c_header(cfg: dict, derived: dict) -> str:
         '// =============================================================================',
         '',
         '// --- Vehicle Dimensions & Geometry ---',
-        f'#define VEHICLE_REAR_AXLE_OFFSET_M  {v["rear_axle_offset_m"]:.4f}f',
-        f'#define VEHICLE_FRONT_AXLE_OFFSET_M {v["front_axle_offset_m"]:.4f}f',
-        f'#define VEHICLE_WHEELBASE_M         {derived["wheelbase_m"]:.4f}f',
-        f'#define VEHICLE_TRACK_REAR_M        {v["track_rear_m"]:.4f}f',
-        f'#define VEHICLE_TRACK_FRONT_M       {v["track_front_m"]:.4f}f',
-        f'#define VEHICLE_TRACK_KINGPIN_M     {v["track_kingpin_m"]:.4f}f',
+        f'#define VEHICLE_REAR_AXLE_OFFSET_M  {v["rear_axle_offset_m"]:.6f}f',
+        f'#define VEHICLE_FRONT_AXLE_OFFSET_M {v["front_axle_offset_m"]:.6f}f',
+        f'#define VEHICLE_WHEELBASE_M         {derived["wheelbase_m"]:.6f}f',
+        f'#define VEHICLE_TRACK_REAR_M        {v["track_rear_m"]:.6f}f',
+        f'#define VEHICLE_TRACK_FRONT_M       {v["track_front_m"]:.6f}f',
+        f'#define VEHICLE_TRACK_KINGPIN_M     {v["track_kingpin_m"]:.6f}f',
         f'#define VEHICLE_WHEEL_RADIUS_M      {v["wheel_radius_m"]:.4f}f',
         f'#define VEHICLE_MASS_KG             {v["vehicle_mass_kg"]:.3f}f',
         '',

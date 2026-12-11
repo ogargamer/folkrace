@@ -2102,13 +2102,13 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
         }
 
         float target_mech = (float)i * step_mech_rad;
-        float target_elec = _3PI_2 + (float)dir_sign * (float)MOTOR_POLE_PAIRS * target_mech;
+        float target_elec = _3PI_2 + (float)MOTOR_POLE_PAIRS * target_mech;
 
         // Smooth micro-stepping transition (16 micro-steps)
         if (i > 0) {
             const int INTERP = 16;
             float prev_mech = (float)(i - 1) * step_mech_rad;
-            float prev_elec = _3PI_2 + (float)dir_sign * (float)MOTOR_POLE_PAIRS * prev_mech;
+            float prev_elec = _3PI_2 + (float)MOTOR_POLE_PAIRS * prev_mech;
             for (int s = 1; s <= INTERP; s++) {
                 if (checkCalibrationAbort()) {
                     motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
@@ -2174,6 +2174,8 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
                         delayMicroseconds(100);
                     }
                     fwd_measured[i] = normalizeAngleRad(atan2f(r_sin, r_cos));
+                    tracking_lag = fabsf(wrapAngleRad(fwd_measured[i] - expected_mech));
+                    step_prog = wrapAngleRad(fwd_measured[i] - fwd_measured[i - 1]) * (float)dir_sign;
                 }
             } else {
                 fwd_stall_consecutive = 0;
@@ -2203,7 +2205,7 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
 
     // Re-engage at end of travel before reverse sweep
     float rev_start_mech = (float)(TOTAL_STEPS - 1) * step_mech_rad;
-    float rev_start_elec = _3PI_2 + (float)dir_sign * (float)MOTOR_POLE_PAIRS * rev_start_mech;
+    float rev_start_elec = _3PI_2 + (float)MOTOR_POLE_PAIRS * rev_start_mech;
     motor.setPhaseVoltage(align_voltage, 0.0f, rev_start_elec);
     if (safeDelayWithAbort(100)) return false;
     motor.setPhaseVoltage(hold_voltage, 0.0f, rev_start_elec);
@@ -2218,12 +2220,12 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
         }
 
         float target_mech = (float)i * step_mech_rad;
-        float target_elec = _3PI_2 + (float)dir_sign * (float)MOTOR_POLE_PAIRS * target_mech;
+        float target_elec = _3PI_2 + (float)MOTOR_POLE_PAIRS * target_mech;
 
         if (i < TOTAL_STEPS - 1) {
             const int INTERP = 16;
             float prev_mech = (float)(i + 1) * step_mech_rad;
-            float prev_elec = _3PI_2 + (float)dir_sign * (float)MOTOR_POLE_PAIRS * prev_mech;
+            float prev_elec = _3PI_2 + (float)MOTOR_POLE_PAIRS * prev_mech;
             for (int s = 1; s <= INTERP; s++) {
                 if (checkCalibrationAbort()) {
                     motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
@@ -2285,6 +2287,8 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
                         delayMicroseconds(100);
                     }
                     rev_measured[i] = normalizeAngleRad(atan2f(r_sin, r_cos));
+                    tracking_lag = fabsf(wrapAngleRad(rev_measured[i] - expected_rev));
+                    step_prog = wrapAngleRad(rev_measured[i + 1] - rev_measured[i]) * (float)dir_sign;
                 }
             } else {
                 rev_stall_consecutive = 0;
@@ -2498,12 +2502,14 @@ bool runComprehensiveElectricalAlignment(int motor_id, float align_voltage, bool
         motor.setPhaseVoltage(hold_voltage, 0.0f, target_el);
         if (safeDelayWithAbort(60)) return false;
 
-        float mech = 0.0f;
+        float sum_s = 0.0f, sum_c = 0.0f;
         for (int s = 0; s < CALIB_ALIGN_OVERSAMPLE_COUNT; s++) {
-            mech += encoder.getCalibratedAngleRad();
+            float a = encoder.getCalibratedAngleRad();
+            sum_s += sinf(a);
+            sum_c += cosf(a);
             delayMicroseconds(200);
         }
-        mech /= (float)CALIB_ALIGN_OVERSAMPLE_COUNT;
+        float mech = normalizeAngleRad(atan2f(sum_s, sum_c));
         fwd_mechs[p] = mech;
         fwd_zeros[p] = normalizeAngleRad((float)((int)sensor_dir * num_poles) * mech);
 
@@ -2562,12 +2568,14 @@ bool runComprehensiveElectricalAlignment(int motor_id, float align_voltage, bool
         motor.setPhaseVoltage(hold_voltage, 0.0f, target_el);
         if (safeDelayWithAbort(60)) return false;
 
-        float mech = 0.0f;
+        float sum_s = 0.0f, sum_c = 0.0f;
         for (int s = 0; s < CALIB_ALIGN_OVERSAMPLE_COUNT; s++) {
-            mech += encoder.getCalibratedAngleRad();
+            float a = encoder.getCalibratedAngleRad();
+            sum_s += sinf(a);
+            sum_c += cosf(a);
             delayMicroseconds(200);
         }
-        mech /= (float)CALIB_ALIGN_OVERSAMPLE_COUNT;
+        float mech = normalizeAngleRad(atan2f(sum_s, sum_c));
         rev_mechs[p] = mech;
         rev_zeros[p] = normalizeAngleRad((float)((int)sensor_dir * num_poles) * mech);
 

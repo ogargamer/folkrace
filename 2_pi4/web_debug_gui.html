@@ -1411,6 +1411,10 @@
                 style="border-color:var(--accent-gold);color:var(--accent-gold);"
                 title="Automatically drive fwd/bwd, brake to standstill, measure gyro curvature, and trim servo until straight">Auto
                 Center</button>
+              <button class="btn-preset" onclick="holdServoNeutral()"
+                style="border-color:var(--accent-green);color:var(--accent-green);"
+                title="Hold the servo at exactly 1510 µs (its own middle, trim ignored) so you can mount the horn as straight as possible. Then run Auto Center; it shifts min/max to keep the saved angles. Any steer command, Reset or Auto Center releases the hold.">Hold
+                1510 µs</button>
             </div>
             <div
               style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:6px;font-size:10px;color:var(--text-secondary);">
@@ -1432,9 +1436,9 @@
               </label>
             </div>
             <label style="display:flex;align-items:center;gap:6px;margin-top:5px;font-size:10px;color:var(--text-secondary);cursor:pointer;"
-              title="Centering always shifts saved min/max PWM by delta_center immediately. Check this to also run closed-loop L/R arc retuning after centering to eliminate servo-horn spline nonlinearity.">
+              title="Centering always shifts saved min/max PWM by delta_center, which keeps the saved angles exactly (horn offset = constant PWM offset). Check this to also verify with L/R arcs afterwards; the re-tune only moves endpoints toward center, never past your tested limits.">
               <input type="checkbox" id="autoCenterRetuneChk" style="accent-color:var(--accent-cyan);">
-              <span>Re-tune L/R PWM arcs after centering to hit exact saved angles</span>
+              <span>Verify L/R angles with arcs after centering (only moves toward center)</span>
             </label>
             <div id="autoCenterStatusBox"
               style="display:none;background:#0e121a;border:1px solid var(--border-color);padding:6px 8px;border-radius:4px;margin-top:6px;font-size:11px;line-height:1.4;">
@@ -1484,6 +1488,9 @@
                 (<span id="steerCalKnuckleTxt">In 34.1° / Out 30.7°</span>)
                 · R<sub>min</sub>: <span id="steerCalRadiusTxt">0.21m / 0.21m</span>
               </div>
+              <div id="steerCalWarnTxt"
+                style="display:none;background:#2a1215;border:1px solid var(--accent-red, #ff5252);color:var(--accent-red, #ff5252);padding:5px 8px;border-radius:4px;font-size:10px;line-height:1.4;margin-bottom:6px;">
+              </div>
               <div
                 style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;font-size:10px;color:var(--text-secondary);">
                 <label style="display:flex;flex-direction:column;gap:2px;">Min PWM (L, µs)
@@ -1504,13 +1511,13 @@
                 </label>
                 <label style="display:flex;flex-direction:column;gap:2px;">Inner Lock (°)
                   <input type="number" id="steerCalInnerInput" class="pid-input" style="padding:3px 6px;font-size:11px;"
-                    min="5" max="65" step="0.5" value="35.0"
-                    title="Physical inner-wheel lock angle (default MAX_SERVO_RAD = 35.0°) used for hybrid Ackermann %">
+                    min="5" max="65" step="0.5" placeholder="keep %"
+                    title="Measured inner-wheel angle at full lock (protractor). Fill in BOTH inner and outer to measure Ackermann %; leave both blank to keep the current %.">
                 </label>
-                <label style="display:flex;flex-direction:column;gap:2px;">Outer (° opt)
+                <label style="display:flex;flex-direction:column;gap:2px;">Outer Lock (°)
                   <input type="number" id="steerCalOuterInput" class="pid-input" style="padding:3px 6px;font-size:11px;"
-                    min="5" max="65" step="0.5" placeholder="auto"
-                    title="Optional measured outer-wheel lock angle; leave blank for hybrid Ackermann %">
+                    min="5" max="65" step="0.5" placeholder="keep %"
+                    title="Measured outer-wheel angle at full lock (protractor). Fill in BOTH inner and outer to measure Ackermann %; leave both blank to keep the current %.">
                 </label>
               </div>
               <div class="preset-row" style="margin-top:6px;">
@@ -3849,6 +3856,21 @@
     let steerCalWasRunning = false;
     let steerCalInputsInitialized = false;
     let latestServoCal = null;
+    let lastServoCalWarning = "";
+
+    async function holdServoNeutral() {
+      try {
+        const res = await fetch("/api/mcu/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "servo_hold_neutral" })
+        });
+        const data = await res.json();
+        appendMcuConsole(`>>> Servo held at exactly 1510 µs (trim ignored) — mount the horn straight, then run Auto Center. [${data.cmd || ""}]`);
+      } catch (err) {
+        appendMcuConsole(`[ERROR] Hold 1510 µs failed: ${err.message}`);
+      }
+    }
 
     function applyServoCalibrationUI(cal, overwriteInputs = false) {
       if (!cal || typeof cal !== "object") return;
@@ -3873,10 +3895,26 @@
       const retuneBtn = document.getElementById("btnSteerCalRetune");
 
       if (pwmTxt) {
-        pwmTxt.innerText = `${formatUs(cal.servo_min_us)} / ${formatUs(cal.servo_center_us)} / ${formatUs(cal.servo_max_us)} µs`;
+        let pwmLine = `${formatUs(cal.servo_min_us)} / ${formatUs(cal.servo_center_us)} / ${formatUs(cal.servo_max_us)} µs`;
+        if (cal.cmd_min_us != null && cal.cmd_max_us != null &&
+            (Math.abs(cal.cmd_min_us - cal.servo_min_us) >= 0.5 || Math.abs(cal.cmd_max_us - cal.servo_max_us) >= 0.5)) {
+          pwmLine += ` (ESP ${formatUs(cal.cmd_min_us)} / ${formatUs(cal.cmd_max_us)} µs)`;
+        }
+        pwmTxt.innerText = pwmLine;
       }
+      const warnEl = document.getElementById("steerCalWarnTxt");
+      const warnMsg = String(cal.endpoint_warning || "");
+      if (warnEl) {
+        warnEl.style.display = warnMsg ? "block" : "none";
+        warnEl.innerText = warnMsg ? `⚠ ${warnMsg}` : "";
+      }
+      if (warnMsg && warnMsg !== lastServoCalWarning) {
+        appendMcuConsole(`[WARNING] Servo endpoints: ${warnMsg}`);
+      }
+      lastServoCalWarning = warnMsg;
       if (angleTxt) {
-        angleTxt.innerText = `${Number(cal.left_angle_deg).toFixed(1)}° L / ${Number(cal.right_angle_deg).toFixed(1)}° R (eff ${Number(cal.effective_max_steer_deg).toFixed(1)}°)`;
+        const curveNote = cal.linkage_curve === "cad" ? " · CAD curve" : " · linear";
+        angleTxt.innerText = `${Number(cal.left_angle_deg).toFixed(1)}° L / ${Number(cal.right_angle_deg).toFixed(1)}° R (eff ${Number(cal.effective_max_steer_deg).toFixed(1)}°)${curveNote}`;
       }
       if (ackTxt) {
         ackTxt.innerText = `${Number(cal.ackermann_percent).toFixed(1)}%`;

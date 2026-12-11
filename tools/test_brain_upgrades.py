@@ -47,14 +47,14 @@ def test_synced_sl_mpc_params():
     with open(hpp_path, "r", encoding="utf-8") as f:
         hpp = f.read()
 
-    for token in ("1.000", "0.004500", "0.062500", "0.070000", "0.132500"):
+    for token in ("1.000", "0.004500", "0.062056", "0.068993", "0.131049"):
         assert token in hpp, f"Expected {token} in sl_mpc_vehicle_params.hpp"
 
     assert math.isclose(vp.VEHICLE_MASS, 1.0, rel_tol=1e-6)
     assert math.isclose(vp.VEHICLE_IZ_KG_M2, 0.0045, rel_tol=1e-6)
-    assert math.isclose(vp.FRONT_AXLE_OFFSET_M, 0.0625, rel_tol=1e-6)
-    assert math.isclose(vp.REAR_AXLE_OFFSET_M, -0.0700, rel_tol=1e-6)
-    assert math.isclose(vp.WHEELBASE, 0.1325, rel_tol=1e-6)
+    assert math.isclose(vp.FRONT_AXLE_OFFSET_M, 0.062056, rel_tol=1e-6)
+    assert math.isclose(vp.REAR_AXLE_OFFSET_M, -0.068993, rel_tol=1e-6)
+    assert math.isclose(vp.WHEELBASE, 0.131049, rel_tol=1e-6)  # CAD v121
     print("  -> PASSED")
 
 

@@ -123,6 +123,30 @@ public:
     void setAckermannPercent(float ackermann_pct) {
         ackermann_percent_ = fmaxf(0.0f, fminf(1.50f, ackermann_pct));
     }
+    /**
+     * @brief Temporarily raise the steering-angle limit above max_steer_rad_
+     * (0 = off). Used while the servo is driven by raw PRAW pulses (steering
+     * calibration), so wheel speeds follow the real angle being tested even when
+     * it exceeds the currently calibrated max steer.
+     */
+    void setSteerCapOverrideRad(float cap_rad) {
+        steer_cap_override_rad_ = fmaxf(0.0f, fminf(1.05f, cap_rad));
+    }
+
+    /**
+     * @brief Per-side steering linkage curve (CAD). Up to kServoCurveMaxKnots
+     * interior knots (n, s): n = |steer| / max_steer, s = fraction of that side's
+     * servo span. (0,0) and (1,1) are implied; count 0 = straight line.
+     * Knots must be strictly increasing in both n and s inside (0,1).
+     * @return false (curve unchanged) if the knots are invalid.
+     */
+    static constexpr int kServoCurveMaxKnots = 6;
+    bool setServoCurve(bool left_side, int count, const float* n, const float* s);
+    void getServoCurve(bool left_side, int* count, float* n, float* s) const;
+    /** |steer| / max_steer (0..1) -> fraction of servo span (0..1) */
+    float steerNormToSpanFrac(float n, bool left_side) const;
+    /** fraction of servo span (0..1) -> |steer| / max_steer (0..1) */
+    float spanFracToSteerNorm(float s, bool left_side) const;
 
     bool isGyroAssistEnabled() const { return gyro_assist_enabled_; }
     bool isRearTVEnabled() const { return rear_tv_enabled_; }
@@ -180,6 +204,12 @@ private:
     float mu_os_cap_;
     float servo_left_span_us_;
     float servo_right_span_us_;
+    float steer_cap_override_rad_;
+
+    // Steering linkage curves [0] = left, [1] = right
+    int curve_count_[2];
+    float curve_n_[2][kServoCurveMaxKnots];
+    float curve_s_[2][kServoCurveMaxKnots];
 };
 
 #endif // ELECTRONIC_DIFF_H

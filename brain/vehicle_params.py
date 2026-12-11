@@ -7,17 +7,17 @@ import math
 # ============================================================================== #
 # 1. PHYSICAL VEHICLE & ACTUATOR SPECIFICATIONS                                  #
 # ============================================================================== #
-REAR_AXLE_OFFSET_M: float = -0.07
-FRONT_AXLE_OFFSET_M: float = 0.0625
-WHEELBASE: float = 0.1325
+REAR_AXLE_OFFSET_M: float = -0.068993
+FRONT_AXLE_OFFSET_M: float = 0.062056
+WHEELBASE: float = 0.131049
 TRACK_REAR: float = 0.113
-TRACK_FRONT: float = 0.098
-TRACK_KINGPIN: float = 0.062
+TRACK_FRONT: float = 0.099
+TRACK_KINGPIN: float = 0.068
 WHEEL_RADIUS: float = 0.0275
 VEHICLE_MASS: float = 1.0
 VEHICLE_IZ_KG_M2: float = 0.0045
 
-ACKERMANN_PERCENT: float = 0.45
+ACKERMANN_PERCENT: float = 0.3
 MAX_SERVO_RAD: float = 0.610865
 MAX_STEERING_RAD: float = 0.562285
 SERVO_MAX_SPEED_RAD_S: float = 22.0
@@ -25,6 +25,11 @@ SERVO_MAX_SPEED_RAD_S: float = 22.0
 MOTOR_DIR: float = 1.0
 V_MAX_WHEEL: float = 3.84
 V_MAX_CRUISE: float = 3.84
+
+# Steering linkage (CAD): rows of (servo_deg, inner_wheel_deg, outer_wheel_deg),
+# servo_deg measured from straight-ahead, last row = steering stop. Empty = linear.
+STEERING_LINKAGE_LEFT: tuple = ((10.0, 12.67, 12.37), (20.0, 26.54, 25.16), (27.0, 38.55, 35.38))
+STEERING_LINKAGE_RIGHT: tuple = ((10.0, 12.63, 12.33), (20.0, 25.68, 24.4), (30.0, 39.01, 35.75))
 
 # ============================================================================== #
 # 2. TIRE & VEHICLE DYNAMICS LIMITS                                              #
@@ -38,8 +43,8 @@ LAT_ACCEL_RATIO: float = 1.0
 ACCEL_FWD_MAX: float = 7.453054
 BRAKE_DECEL_MAX: float = 7.84532
 LAT_ACCEL_MAX: float = 7.84532
-R_MIN_TURN: float = 0.210271646984119
-V_MIN_CRUISE: float = 1.2843863739223678
+R_MIN_TURN: float = 0.20796897408016457
+V_MIN_CRUISE: float = 1.2773343930743417
 SLIP_GATE_SPEED_MPS: float = 0.3
 SLIP_THRESH_SPIN_RAD_S: float = 0.45
 

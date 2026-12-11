@@ -69,10 +69,12 @@ from brain.planner_config import (
 
 TARGET_HZ = 60.0
 DT_STEP = 1.0 / TARGET_HZ
+IDLE_DT_STEP = 0.1             # 10 Hz idle loop when stopped & no browser HUD attached
 LINK_TIMEOUT_S = 0.25  # 250ms link-loss failsafe (matches MCU bridge & ESP32-STM32)
 BRAKE_DURATION_S = 2.0  # Active braking hold duration before disabling motor drivers
 HUD_TELEM_DECIMATION = 4     # 15 Hz live HUD stream only while browser client is attached
 HEARTBEAT_DECIMATION = 30    # 2 Hz lean status heartbeat when no live browser client is attached
+IDLE_HEARTBEAT_DECIMATION = 5  # 2 Hz heartbeat while running at 10 Hz idle loop
 DEBUG_UDP_PORT = int(os.environ.get("DEBUG_UDP_PORT", 9876))
 DEBUG_UDP_HOST = os.environ.get("DEBUG_UDP_HOST", "127.0.0.1")
 SENSOR_UDP_PORT = int(os.environ.get("SENSOR_UDP_PORT", 9875))
@@ -212,6 +214,7 @@ def run_path_planner():
     was_mcu_main_connected = False
     was_driving_links_ok = False
     was_logging_active = False
+    was_idle_loop = False
     prev_drive_mode_tag = "NONE"
     brake_until = 0.0
     hud_active_until = 0.0
@@ -542,8 +545,9 @@ def run_path_planner():
             t_ctrl_ms = (time.perf_counter() - t_step_start) * 1000.0
 
             # 3b. Ultra-Lightweight 60 Hz Binary Flight Logging (.flog)
+            # Gate on brain_stepped (not planner_running) so STANDBY with offline ToF/MCU doesn't record empty frames
             active_log = (
-                planner_running
+                brain_stepped
                 or (run_mode_val == 1)
                 or abs(v_cmd) > 0.01
                 or abs(v_actual) > 0.05
@@ -632,7 +636,9 @@ def run_path_planner():
             was_logging_active = active_log
 
             # 4. Compose & Dispatch HUD Telemetry (15 Hz when browser attached, else 2 Hz lean status heartbeat)
-            if need_full_telem or (not hud_attached and step_counter % HEARTBEAT_DECIMATION == 0):
+            is_idle_loop = (not planner_running) and (brake_until <= 0.0) and (not hud_attached) and (not active_log)
+            hb_decim = IDLE_HEARTBEAT_DECIMATION if is_idle_loop else HEARTBEAT_DECIMATION
+            if need_full_telem or (not hud_attached and step_counter % hb_decim == 0):
                 if need_full_telem:
                     telemetry = dict(brain_telem)
                 else:
@@ -738,8 +744,13 @@ def run_path_planner():
                 except Exception:
                     pass
 
-            # 8. Deterministic 60 Hz Rate Keeper
-            t_loop_next += DT_STEP
+            # 8. Deterministic 60 Hz Rate Keeper (throttles to 10 Hz when completely idle)
+            step_dt = IDLE_DT_STEP if is_idle_loop else DT_STEP
+            if is_idle_loop != was_idle_loop:
+                was_idle_loop = is_idle_loop
+                t_loop_next = time.perf_counter() + step_dt
+            else:
+                t_loop_next += step_dt
             t_sleep = t_loop_next - time.perf_counter()
             if t_sleep > 0:
                 time.sleep(t_sleep)

@@ -489,6 +489,7 @@ class MCU_UART_Bridge:
         self.latest_tof_target1_status = [255] * 16
         self.last_tof_sensor_rx: Dict[int, float] = {sid: 0.0 for sid in SENSOR_CHANNEL_SLOTS}
         self._last_debug_dispatch = 0.0
+        self._last_planner_dispatch = 0.0
 
     def _is_link_fresh(self, label: str, now: Optional[float] = None) -> bool:
         """True only when valid packets have arrived within LINK_TIMEOUT_S (mirrors STM32Channel::isConnected)."""
@@ -823,14 +824,14 @@ class MCU_UART_Bridge:
                             self.link_active[label] = True
 
                         if needs_dispatch:
-                            self._dispatch_telemetry(now)
+                            self._dispatch_telemetry(now, force_planner=is_tof)
 
                     # Fast link-loss safeguard (250 ms): mark offline and clear stale state immediately
                     if self.link_active.get(label, False) and (now - self.last_rx_timestamp.get(label, 0.0) > LINK_TIMEOUT_S):
                         print(f"[MCU Bridge] Failsafe: {label} telemetry timed out (>{int(LINK_TIMEOUT_S*1000)}ms). Marking OFFLINE.")
                         self.link_active[label] = False
                         self._clear_link_state(label)
-                        self._dispatch_telemetry(now)
+                        self._dispatch_telemetry(now, force_planner=True)
 
                     # Per-ToF front sensor watchdog: if either front ToF (2 or 4) stalls/never boots,
                     # zero its slots immediately and auto-reboot ESP32_ToF (respecting boot grace & cooldown).
@@ -880,7 +881,7 @@ class MCU_UART_Bridge:
                 self.last_rx_timestamp[label] = 0.0
                 self.assigned_ports[label] = None
                 self._clear_link_state(label)
-                self._dispatch_telemetry(time.monotonic())
+                self._dispatch_telemetry(time.monotonic(), force_planner=True)
                 print(f"[MCU Bridge] {label} disconnected. Re-probing in 0.25s...")
                 time.sleep(0.25)
 
@@ -998,11 +999,17 @@ class MCU_UART_Bridge:
                 return True
         return False
 
-    def _dispatch_telemetry(self, now: float):
-        """Composes and dispatches telemetry once per read batch to Core 1 Planner and Core 2 Debug Server."""
+    def _dispatch_telemetry(self, now: float, force_planner: bool = False):
+        """Composes and dispatches telemetry to Core 1 Planner and Core 2 Debug Server (rate-limited for non-ToF bursts)."""
         send_debug = (now - self._last_debug_dispatch >= 0.05)
         main_fresh = self._is_link_fresh("ESP32_Main", now)
         tof_fresh = self._is_link_fresh("ESP32_ToF", now)
+        planner_min_dt = 0.012 if tof_fresh else 0.05
+        send_planner = force_planner or (now - self._last_planner_dispatch >= planner_min_dt)
+        if not send_planner and not send_debug:
+            return
+        if send_planner:
+            self._last_planner_dispatch = now
         front_tofs_ok = tof_fresh and self._are_front_tofs_fresh(now)
         with self.lock:
             telemetry = dict(self.latest_chassis) if main_fresh else {}
@@ -1097,8 +1104,9 @@ class MCU_UART_Bridge:
                 debug_telemetry["tof_anchor_proj"] = list(self.compensator.compute_projected_anchor(v_curr, w_curr, 0.01667))
 
         try:
-            raw = json.dumps(telemetry).encode("utf-8")
-            self.udp_sock.sendto(raw, (self.udp_host, 9875))  # Real-time feed to Path Planner Core 1 (unchanged)
+            if send_planner:
+                raw = json.dumps(telemetry).encode("utf-8")
+                self.udp_sock.sendto(raw, (self.udp_host, 9875))  # Real-time feed to Path Planner Core 1
             if debug_telemetry is not None:
                 debug_raw = json.dumps(debug_telemetry).encode("utf-8")
                 self.udp_sock.sendto(debug_raw, self.udp_target)

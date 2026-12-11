@@ -1,20 +1,25 @@
 {
   "vehicle": {
-    "rear_axle_offset_m": -0.0700,
-    "front_axle_offset_m": 0.0625,
+    "rear_axle_offset_m": -0.068993,
+    "front_axle_offset_m": 0.062056,
     "track_rear_m": 0.1130,
-    "track_front_m": 0.0980,
-    "track_kingpin_m": 0.0620,
+    "track_front_m": 0.0990,
+    "track_kingpin_m": 0.0680,
     "wheel_radius_m": 0.0275,
     "vehicle_mass_kg": 1.000,
     "vehicle_iz_kg_m2": 0.0045,
-    "ackermann_percent": 0.45,
+    "ackermann_percent": 0.30,
     "max_servo_rad": 0.610865,
     "max_steering_rad": 0.562285,
     "servo_max_speed_rad_s": 22.00,
     "motor_dir": 1.0,
     "v_max_wheel_mps": 3.84,
     "v_max_cruise_mps": 3.84
+  },
+  "steering_linkage": {
+    "source": "Polaris_Main_Assembly v121 CAD: [servo_deg, inner_wheel_deg, outer_wheel_deg], last row = steering stop",
+    "left": [[10.0, 12.67, 12.37], [20.0, 26.54, 25.16], [27.0, 38.55, 35.38]],
+    "right": [[10.0, 12.63, 12.33], [20.0, 25.68, 24.40], [30.0, 39.01, 35.75]]
   },
   "dynamics": {
     "tire_mu": 0.80,

@@ -33,6 +33,7 @@ struct SharedSensorInputs {
   float rr_rpm;               // Rear-Right motor actual RPM
   bool override_active;       // Manual override flag
   bool fake_data_mode;        // Synthetic benchmark mode
+  bool raw_servo_mode;        // Servo driven by raw PRAW pulses (steering calibration)
 };
 
 struct SharedControlOutputs {
@@ -172,15 +173,40 @@ static inline float servoAngleToPulse(float angle_deg) {
     angle_deg = 0.0f;
   if (angle_deg > 180.0f)
     angle_deg = 180.0f;
+  // Dial is linear in steering ANGLE (0 = full left, 90 = center, 180 = full
+  // right); the per-side linkage curve maps that angle to servo span.
   float left_span = fmaxf(30.0f, s_servo_left_span_us);
   float right_span = fmaxf(30.0f, s_servo_right_span_us);
   if (angle_deg <= 90.0f) {
-    return (SERVO_PULSE_NEUTRAL_US - left_span) +
-           (angle_deg / 90.0f) * left_span;
+    float n = (90.0f - angle_deg) / 90.0f;
+    return SERVO_PULSE_NEUTRAL_US - s_ediff.steerNormToSpanFrac(n, true) * left_span;
   } else {
-    return SERVO_PULSE_NEUTRAL_US +
-           ((angle_deg - 90.0f) / 90.0f) * right_span;
+    float n = (angle_deg - 90.0f) / 90.0f;
+    return SERVO_PULSE_NEUTRAL_US + s_ediff.steerNormToSpanFrac(n, false) * right_span;
   }
+}
+
+// Pulse offset from center (us, + = left) -> steering angle (rad, + = left) via linkage curve
+static inline float servoOffsetToSteerRad(float left_offset_us) {
+  float max_rad = s_ediff.getMaxSteerRad();
+  if (left_offset_us >= 0.0f) {
+    float s = left_offset_us / fmaxf(30.0f, s_servo_left_span_us);
+    return fminf(1.05f, s_ediff.spanFracToSteerNorm(fminf(1.0f, s), true) * max_rad * fmaxf(1.0f, s));
+  }
+  float s = -left_offset_us / fmaxf(30.0f, s_servo_right_span_us);
+  return fmaxf(-1.05f, -s_ediff.spanFracToSteerNorm(fminf(1.0f, s), false) * max_rad * fmaxf(1.0f, s));
+}
+
+static void sendServoCurveJson(bool left_side) {
+  int count = 0;
+  float n[ElectronicDifferential4WD::kServoCurveMaxKnots];
+  float s[ElectronicDifferential4WD::kServoCurveMaxKnots];
+  s_ediff.getServoCurve(left_side, &count, n, s);
+  Serial.print('[');
+  for (int i = 0; i < count; ++i) {
+    Serial.printf("%s[%.4f,%.4f]", i ? "," : "", n[i], s[i]);
+  }
+  Serial.print(']');
 }
 
 static void sendServoCalibrationJson() {
@@ -193,9 +219,13 @@ static void sendServoCalibrationJson() {
       "{\"servo_cal\":1,\"servo_min_us\":%.1f,\"servo_center_us\":%.1f,"
       "\"servo_max_us\":%.1f,\"servo_trim_us\":%.1f,\"servo_neutral_us\":%.1f,"
       "\"servo_left_span_us\":%.1f,\"servo_right_span_us\":%.1f,"
-      "\"max_steer_deg\":%.2f,\"ackermann_pct\":%.1f}\n",
+      "\"max_steer_deg\":%.2f,\"ackermann_pct\":%.1f,\"curve_l\":",
       eff_min, eff_center, eff_max, s_servo_trim_us, SERVO_PULSE_NEUTRAL_US,
       s_servo_left_span_us, s_servo_right_span_us, max_steer_deg, ack_pct);
+  sendServoCurveJson(true);
+  Serial.print(",\"curve_r\":");
+  sendServoCurveJson(false);
+  Serial.print("}\n");
 }
 
 static void sendServoTelemetry() {
@@ -604,6 +634,10 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     }
 
     // 3. Execute 4WD/3WD/2WD Electronic Differential, Axle Envelopes & Rear TV
+    //    While PRAW drives the servo (steering calibration), let the diff follow
+    //    the real tested angle (PRAW's steer arg, up to 60 deg) instead of
+    //    clamping it to the currently calibrated max steer.
+    s_ediff.setSteerCapOverrideRad(inputs.raw_servo_mode ? 1.05f : 0.0f);
     ElectronicDiffOutputs diff =
         s_ediff.update(target_v, target_steer, gyro_z, CONTROL_LOOP_DT_S,
                        s_road_mu.load(std::memory_order_relaxed), s_last_v_est,
@@ -816,12 +850,7 @@ static void handleAsciiCommand(const char *raw_line) {
         (void)max_rad;
       } else {
         float eff_center = SERVO_PULSE_NEUTRAL_US + s_servo_trim_us;
-        float max_rad = s_ediff.getMaxSteerRad();
-        if (abs_us <= eff_center) {
-          s_manual_steer = fminf(1.05f, ((eff_center - abs_us) / fmaxf(30.0f, s_servo_left_span_us)) * max_rad);
-        } else {
-          s_manual_steer = fmaxf(-1.05f, -((abs_us - eff_center) / fmaxf(30.0f, s_servo_right_span_us)) * max_rad);
-        }
+        s_manual_steer = servoOffsetToSteerRad(eff_center - abs_us);
       }
       if (s_cli_override_active) {
         s_manual_override = true;
@@ -846,16 +875,7 @@ static void handleAsciiCommand(const char *raw_line) {
           SERVO_HARD_MIN_US,
           fminf(SERVO_HARD_MAX_US, s_direct_servo_pulse + s_servo_trim_us));
       s_servo.setPulseUs(trimmed_us);
-      float max_rad = s_ediff.getMaxSteerRad();
-      if (us <= SERVO_PULSE_NEUTRAL_US) {
-        s_manual_steer = ((SERVO_PULSE_NEUTRAL_US - us) /
-                          fmaxf(30.0f, s_servo_left_span_us)) *
-                         max_rad;
-      } else {
-        s_manual_steer = -((us - SERVO_PULSE_NEUTRAL_US) /
-                           fmaxf(30.0f, s_servo_right_span_us)) *
-                         max_rad;
-      }
+      s_manual_steer = servoOffsetToSteerRad(SERVO_PULSE_NEUTRAL_US - us);
       if (s_cli_override_active) {
         s_manual_override = true;
       }
@@ -1157,15 +1177,58 @@ static void handleAsciiCommand(const char *raw_line) {
       s_servo_left_span_us = fmaxf(30.0f, fminf(900.0f, center_us - min_us));
       s_servo_right_span_us = fmaxf(30.0f, fminf(900.0f, max_us - center_us));
       s_ediff.setServoSpans(s_servo_left_span_us, s_servo_right_span_us);
-      if (parsed >= 4 && max_steer_deg >= 10.0f && max_steer_deg <= 60.0f) {
-        s_ediff.setMaxSteerRad(max_steer_deg * (3.14159265358979323846f / 180.0f));
+      if (parsed >= 4) {
+        if (max_steer_deg >= 10.0f && max_steer_deg <= 60.0f) {
+          s_ediff.setMaxSteerRad(max_steer_deg * (3.14159265358979323846f / 180.0f));
+        } else {
+          Serial.printf("{\"warning\":\"SERVO_CAL max_steer_deg %.2f outside 10-60, kept %.2f\"}\n",
+                        max_steer_deg, s_ediff.getMaxSteerRad() * (180.0f / 3.14159265358979323846f));
+        }
       }
-      if (parsed >= 5 && ack_pct >= 0.0f && ack_pct <= 150.0f) {
-        s_ediff.setAckermannPercent(ack_pct / 100.0f);
+      if (parsed >= 5) {
+        if (ack_pct >= 0.0f && ack_pct <= 150.0f) {
+          s_ediff.setAckermannPercent(ack_pct / 100.0f);
+        } else {
+          Serial.printf("{\"warning\":\"SERVO_CAL ackermann_pct %.1f outside 0-150, kept %.1f\"}\n",
+                        ack_pct, s_ediff.getAckermannPercent() * 100.0f);
+        }
       }
       sendServoCalibrationJson();
     } else {
       Serial.println(F("{\"error\":\"Invalid SERVO_CAL args (min center max [max_steer_deg] [ack_pct])\"}"));
+    }
+  } else if (line.startsWith("SERVO_CURVE ") || line.startsWith("servo_curve ")) {
+    // SERVO_CURVE <kL> (n s)*kL <kR> (n s)*kR   (k = 0 -> straight line)
+    constexpr int kMax = ElectronicDifferential4WD::kServoCurveMaxKnots;
+    float n[2][kMax];
+    float s[2][kMax];
+    int count[2] = {0, 0};
+    bool ok = true;
+    const char *p = line.c_str() + 12;
+    char *end = nullptr;
+    for (int side = 0; side < 2 && ok; ++side) {
+      long k = strtol(p, &end, 10);
+      if (end == p || k < 0 || k > kMax) { ok = false; break; }
+      p = end;
+      count[side] = (int)k;
+      for (int i = 0; i < count[side] && ok; ++i) {
+        n[side][i] = strtof(p, &end);
+        if (end == p) { ok = false; break; }
+        p = end;
+        s[side][i] = strtof(p, &end);
+        if (end == p) { ok = false; break; }
+        p = end;
+      }
+    }
+    // Validate both sides before applying either
+    ElectronicDifferential4WD probe;
+    if (ok && probe.setServoCurve(true, count[0], n[0], s[0]) &&
+        probe.setServoCurve(false, count[1], n[1], s[1])) {
+      s_ediff.setServoCurve(true, count[0], n[0], s[0]);
+      s_ediff.setServoCurve(false, count[1], n[1], s[1]);
+      sendServoCalibrationJson();
+    } else {
+      Serial.println(F("{\"error\":\"Invalid SERVO_CURVE (kL n s ... kR n s ...; k<=6, n and s strictly increasing in (0,1))\"}"));
     }
   } else if (line.equalsIgnoreCase("SERVO_CAL_SAVE")) {
     Preferences prefs;
@@ -1175,6 +1238,13 @@ static void handleAsciiCommand(const char *raw_line) {
     prefs.putFloat("right_span_us", s_servo_right_span_us);
     prefs.putFloat("max_steer_rad", s_ediff.getMaxSteerRad());
     prefs.putFloat("ackermann_pct", s_ediff.getAckermannPercent());
+    for (int side = 0; side < 2; ++side) {
+      int cnt = 0;
+      float buf[2 * ElectronicDifferential4WD::kServoCurveMaxKnots];
+      s_ediff.getServoCurve(side == 0, &cnt, buf, buf + ElectronicDifferential4WD::kServoCurveMaxKnots);
+      prefs.putInt(side == 0 ? "curve_l_n" : "curve_r_n", cnt);
+      prefs.putBytes(side == 0 ? "curve_l" : "curve_r", buf, sizeof(buf));
+    }
     prefs.end();
     sendServoCalibrationJson();
   } else if (line.equalsIgnoreCase("SERVO_CAL_GET")) {
@@ -1458,6 +1528,7 @@ static void ioTask(void *pvParameters) {
     inputs.override_active = s_manual_override;
     inputs.target_v = s_manual_v;
     inputs.target_steer_rad = s_manual_steer;
+    inputs.raw_servo_mode = s_manual_servo_direct && s_manual_servo_raw_abs;
 
     if (!s_fake_data_active) {
       if (s_imu.isInitialized()) {
@@ -1628,6 +1699,15 @@ void setup() {
     float saved_rspan = prefs.getFloat("right_span_us", SERVO_PULSE_MAX_US - SERVO_PULSE_NEUTRAL_US);
     float saved_max_steer = prefs.getFloat("max_steer_rad", VEHICLE_MAX_STEER_RAD);
     float saved_ack = prefs.getFloat("ackermann_pct", VEHICLE_ACKERMANN_PCT);
+    for (int side = 0; side < 2; ++side) {
+      constexpr int kMax = ElectronicDifferential4WD::kServoCurveMaxKnots;
+      int cnt = prefs.getInt(side == 0 ? "curve_l_n" : "curve_r_n", 0);
+      float buf[2 * kMax] = {};
+      if (cnt > 0 && cnt <= kMax &&
+          prefs.getBytes(side == 0 ? "curve_l" : "curve_r", buf, sizeof(buf)) == sizeof(buf)) {
+        s_ediff.setServoCurve(side == 0, cnt, buf, buf + kMax);  // rejected if invalid -> linear
+      }
+    }
     prefs.end();
     if (!isnan(saved_trim)) {
       s_servo_trim_us = fmaxf(-500.0f, fminf(500.0f, saved_trim));
