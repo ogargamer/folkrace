@@ -30,6 +30,7 @@
  *
  * SERIAL COMMAND PROTOCOL (921600 Baud, LF / \n terminated):
  *   - P<us>        : Set pulse width in microseconds (e.g. "P1510"), must be within LIM
+ *   - PRAW <us>    : Same as P<us> (the main firmware's untrimmed command; the GUI sends this)
  *   - LIM <min> <max> : Set runtime pulse limits (500 <= min < neutral < max <= 2500)
  *   - A<deg>       : Set angle in degrees (e.g. "A90.0", "A0", "A180")
  *   - D or DISABLE : Cut PWM output (0% duty) so servo motor rests without holding torque
@@ -254,8 +255,9 @@ void processCommand(String line) {
         }
     }
     else if (line.charAt(0) == 'P' || line.charAt(0) == 'p') {
-        // Direct pulse width command, e.g. "P1500"
-        long us = line.substring(1).toInt();
+        // Direct pulse width command, e.g. "P1500" or "PRAW 1500"
+        bool raw = line.substring(0, 4).equalsIgnoreCase("PRAW");
+        long us = line.substring(raw ? 4 : 1).toInt();
         if (us >= PULSE_MIN_US && us <= PULSE_MAX_US) {
             setPwmEnabled(true);
             setPulseWidth((uint16_t)us);

@@ -362,7 +362,7 @@ class ServoBenchGUI(QMainWindow):
             self.settings.value("pulse_max_us", PULSE_MAX_US, type=int),
         )
         self._lim_sync_attempts = 0
-        self._warned_old_firmware = False
+        self._noted_no_limits = False
 
         # Sweep Automation State
         self.sweep_timer = QTimer(self)
@@ -898,7 +898,7 @@ class ServoBenchGUI(QMainWindow):
                 self.append_log("Please select a valid COM port.", "ERROR")
                 return
             baud = int(self.baud_combo.currentText())
-            self._warned_old_firmware = False
+            self._noted_no_limits = False
             self._lim_sync_attempts = 0
             if self.worker.connect_port(port, baud):
                 self.send_limits()
@@ -929,19 +929,17 @@ class ServoBenchGUI(QMainWindow):
                 self.append_log(
                     f"Firmware keeps reporting limits {fw_limits[0]}-{fw_limits[1]} µs, "
                     f"GUI wants {self.min_us}-{self.max_us} µs.", "ERROR")
-        elif not self._warned_old_firmware:
-            self._warned_old_firmware = True
+        elif not self._noted_no_limits:
+            self._noted_no_limits = True
             self.append_log(
-                "Firmware does not report pulse limits: it is an old build clamped to "
-                f"{PULSE_MIN_US}-{PULSE_MAX_US} µs. Re-flash with "
-                "'pio run -e esp32s3_servo_test -t upload' to use custom min/max.", "ERROR")
+                "Main firmware detected: the Min/Max limits are enforced by this GUI only.", "INFO")
 
         self.update_pin_readback(data)
 
         if "pulse_us" in data:
             self.current_pulse = data["pulse_us"]
-        if "angle" in data:
-            self.current_angle = data["angle"]
+            # Not data["angle"]: the main firmware centres its angle on the trimmed neutral.
+            self.current_angle = max(0.0, min(180.0, self.pulse_to_angle(self.current_pulse)))
         if "enabled" in data:
             self.is_enabled = bool(data["enabled"])
 
@@ -950,7 +948,8 @@ class ServoBenchGUI(QMainWindow):
 
     def update_pin_readback(self, data):
         if "meas_pulse_us" not in data:
-            self.hw_lbl.setText("Pin readback: not supported by this firmware build (re-flash servo test).")
+            self.hw_lbl.setText("Pin readback: only in the servo test firmware. "
+                                "Pulse shown is what the ESP32 reports it is sending.")
             return
         meas = data.get("meas_pulse_us")
         per = data.get("meas_period_us")
@@ -1078,7 +1077,7 @@ class ServoBenchGUI(QMainWindow):
         self.current_angle = self.pulse_to_angle(pulse_us)
 
         self.sync_controls_from_state()
-        self.worker.send_command(f"P{pulse_us}")
+        self.send_pulse()
 
     def set_angle(self, angle_deg):
         angle_deg = max(0.0, min(180.0, float(angle_deg)))
@@ -1089,7 +1088,12 @@ class ServoBenchGUI(QMainWindow):
             self.current_pulse = int(PULSE_NEUTRAL_US + ((angle_deg - 90.0) / 90.0) * (self.max_us - PULSE_NEUTRAL_US) + 0.5)
 
         self.sync_controls_from_state()
-        self.worker.send_command(f"A{angle_deg:.2f}")
+        self.send_pulse()
+
+    def send_pulse(self):
+        # PRAW = the pin gets exactly this pulse. The main firmware's P and A commands
+        # add the saved servo trim (A also the linkage curve), so never use them here.
+        self.worker.send_command(f"PRAW {self.current_pulse}")
 
     def sync_controls_from_state(self):
         # Update arc dial

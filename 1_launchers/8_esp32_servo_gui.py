@@ -6,8 +6,9 @@
   Features:
     - Dedicated 333 Hz / 3.0 ms cycle timing
     - Selectable min/max pulse limits anywhere in 500-2500 µs (defaults to the
-      vehicle_config.json servo range; neutral from config). Needs the servo
-      test firmware with the LIM command: pio run -e esp32s3_servo_test -t upload
+      vehicle_config.json servo range; neutral from config). Sends PRAW, so the
+      shown pulse is what the pin gets (no trim). Works with the main firmware or
+      the servo test firmware (esp32s3_servo_test, adds measured pin readback)
     - 2 µs deadband fine-nudge testing
     - Real-time 180° visual servo dial & horn simulation
     - Automated sweep & burn-in endurance test
