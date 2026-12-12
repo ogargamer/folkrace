@@ -194,7 +194,7 @@ MPC_CENTER_BIAS: float = 0.0           # Corridor centering blend in [0.0, 1.0] 
 # 5.3 Traction Circle & Dynamic Speeds
 MPC_MU_FRICTION: float = TIRE_MU       # Tire friction coefficient governing grip envelope (0.86)
 MPC_V_CORNER_FACTOR: float = 0.843     # Friction circle cornering speed scaling factor
-MPC_V_CRUISE_MAX: float = V_MAX_CRUISE # m/s top cruising speed ceiling (5.0 m/s)
+MPC_V_CRUISE_MAX: float = V_MAX_CRUISE # m/s top cruising speed ceiling (4.0 m/s)
 MPC_V_CRUISE_MIN: float = V_MIN_CRUISE # m/s cornering / crawl speed floor (~1.20 m/s)
 
 # 5.4 Challenger Aliases

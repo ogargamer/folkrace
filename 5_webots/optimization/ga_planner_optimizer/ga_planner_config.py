@@ -112,8 +112,8 @@ FITNESS_DURATION_BONUS_MAX: float = 0.10     # Max bonus fraction (+10%) for run
 # Format: (gene_name, min_val, max_val, type, default_val, description)
 
 OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
-    # Speeds & Limits (Real-world physical wheel ceiling = 3.84 m/s from vehicle_config.json)
-    ("v_cruise_max",         3.84,   3.84,   float,  3.84,   "Max straight clearing speed (m/s, real-world physical limit)"),
+    # Speeds & Limits (Real-world physical wheel ceiling = 4.00 m/s from vehicle_config.json)
+    ("v_cruise_max",         4.00,   4.00,   float,  4.00,   "Max straight clearing speed (m/s, real-world physical limit)"),
     ("v_cruise_min",         1.223,   1.223,   float,  1.223,  "Min corner crawl speed (m/s)"),
     # Horizon & Discretization (Fixed at N=30, dt=1/60s to match native C++ OSQP codegen & 60 Hz Pi/ToF loop)
     ("horizon_N",           30.0,   30.0,    int,   30.0,    "MPC prediction horizon steps (fixed at 30 in native QP tables)"),
@@ -303,7 +303,7 @@ def generate_logical_initial_population(
     archetypes = [
         # 0. Cyan Champion Calibrated Baseline
         {
-            "v_cruise_max": 3.84, "v_cruise_min": 1.223,
+            "v_cruise_max": 4.00, "v_cruise_min": 1.223,
             "horizon_N": 30, "dt": 0.016667,
             "mu_friction": 0.80, "r_inflation_m": 0.075,
             "q_progress": 15.0, "q_cte": 18.0, "q_heading": 8.0,
@@ -323,7 +323,7 @@ def generate_logical_initial_population(
         },
         # 1. High-Momentum Apex Striker
         {
-            "v_cruise_max": 3.84, "v_cruise_min": 1.50,
+            "v_cruise_max": 4.00, "v_cruise_min": 1.50,
             "horizon_N": 30, "dt": 0.016667,
             "mu_friction": 0.80, "r_inflation_m": 0.075,
             "q_progress": 18.0, "q_cte": 14.0, "q_heading": 6.0,
@@ -343,7 +343,7 @@ def generate_logical_initial_population(
         },
         # 2. Safe High-Clearance Sentinel
         {
-            "v_cruise_max": 3.84, "v_cruise_min": 1.15,
+            "v_cruise_max": 4.00, "v_cruise_min": 1.15,
             "horizon_N": 30, "dt": 0.016667,
             "mu_friction": 0.80, "r_inflation_m": 0.075,
             "q_progress": 10.0, "q_cte": 22.0, "q_heading": 10.0,
@@ -401,7 +401,7 @@ def compute_efficiency_multiplier(gene_dict: Optional[Dict[str, Any]]) -> float:
     return 1.0
 
 
-SPEED_PHYSICAL_MAX_MPS: float = 3.84
+SPEED_PHYSICAL_MAX_MPS: float = 4.00
 DISTANCE_VALID_MIN_M: float = 0.10
 
 

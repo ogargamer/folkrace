@@ -93,7 +93,7 @@ except ImportError:
         GRID_Y_MIN = 0.00
         GRID_RES = 0.015
         V_MIN_CRUISE = 1.284
-        V_MAX_CRUISE = 3.84
+        V_MAX_CRUISE = 4.00
 
 
 class WrongWayOptionMode(str, Enum):
@@ -149,7 +149,7 @@ class BreadcrumbWatchdog:
 
     # Speed limits anchored to vehicle operational envelope from planner_config:
     _V_MIN_MPS: float = float(V_MIN_CRUISE)   # m/s dynamic cornering floor (~1.17 m/s)
-    _V_MAX_MPS: float = float(V_MAX_CRUISE)   # m/s maximum straight-line cruising speed (5.00 m/s)
+    _V_MAX_MPS: float = float(V_MAX_CRUISE)   # m/s maximum straight-line cruising speed (4.00 m/s)
 
     def __init__(
         self,

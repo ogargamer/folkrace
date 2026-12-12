@@ -29,7 +29,7 @@ Values extracted directly from the physical vehicle design:
 | **Kingpin Pivot Track**| `W_k` | `0.0620 m` | `62.0 mm` | Distance between front steering kingpin pivot axes |
 | **Wheel Rolling Radius**| `R_w` | `0.0275 m` | `27.5 mm` | Effective rolling radius of tires |
 | **Max Steering Angle** | `MAX_STEER`| `0.5236 rad` | `30.0 deg` | Physical steering lock limit |
-| **Max Wheel Speed** | `v_max_wheel`| `3.85 m/s` | `140 rad/s` | Motor hardware RPM ceiling |
+| **Max Wheel Speed** | `v_max_wheel`| `4.00 m/s` | `145.5 rad/s` (1389 RPM) | Motor hardware RPM ceiling |
 | **Slip Detection Gate**| `v_slip_gate`| `0.30 m/s` | ~1.1 km/h | Low-speed threshold to bypass IMU noise |
 | **Spinout Threshold** | `thresh_spin`| `0.45 rad/s` | ~25.8 deg/s | Gross yaw rate divergence limit for oversteer |
 
@@ -177,7 +177,7 @@ public:
     float R_w;              // Wheel Radius: 0.0275 m
     float max_steer_rad;    // Physical limit: +/- 0.5236 rad (30 deg)
     float motor_dir;        // Direction scalar (+1.0 or -1.0)
-    float v_max_wheel;      // Motor velocity ceiling: 4.32 m/s (1500 RPM)
+    float v_max_wheel;      // Motor velocity ceiling: 4.00 m/s (1389 RPM)
 
     // Slip Detection Thresholds
     float v_slip_gate;      // Minimum speed: 0.30 m/s
@@ -190,7 +190,7 @@ public:
                                float wheel_radius = 0.0275f,
                                float max_steer = 0.5236f,
                                float motor_direction = -1.0f,
-                               float v_max = 4.32f,
+                               float v_max = 4.00f,
                                float slip_gate = 0.30f,
                                float spin_thresh = 0.45f)
         : L(wheelbase), W_r(track_rear), W_f(track_front), W_k(track_kingpin),

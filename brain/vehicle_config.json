@@ -13,8 +13,8 @@
     "max_steering_rad": 0.359538,
     "servo_max_speed_rad_s": 22.00,
     "motor_dir": 1.0,
-    "v_max_wheel_mps": 3.84,
-    "v_max_cruise_mps": 3.84
+    "v_max_wheel_mps": 4.00,
+    "v_max_cruise_mps": 4.00
   },
   "steering_linkage": {
     "source": "Polaris_Main_Assembly v121 CAD: [servo_deg, inner_wheel_deg, outer_wheel_deg], last row = steering stop",

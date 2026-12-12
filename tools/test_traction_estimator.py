@@ -478,7 +478,7 @@ def test_8_cpp_dll_mu_scaling() -> None:
         costmap_engine=cm,
         mu_friction=0.80,
         v_cruise_min=1.223,
-        v_cruise_max=3.84,
+        v_cruise_max=4.00,
         v_corner_factor=0.752,
         brake_decel_scale=1.084,
         shield_mode=2,

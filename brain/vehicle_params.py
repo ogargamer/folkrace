@@ -23,8 +23,8 @@ MAX_STEERING_RAD: float = 0.359538
 SERVO_MAX_SPEED_RAD_S: float = 22.0
 
 MOTOR_DIR: float = 1.0
-V_MAX_WHEEL: float = 3.84
-V_MAX_CRUISE: float = 3.84
+V_MAX_WHEEL: float = 4.0
+V_MAX_CRUISE: float = 4.0
 
 # Steering linkage (CAD): rows of (servo_deg, inner_wheel_deg, outer_wheel_deg),
 # servo_deg measured from straight-ahead, last row = steering stop. Empty = linear.
