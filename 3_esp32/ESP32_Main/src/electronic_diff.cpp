@@ -56,7 +56,7 @@ constexpr float kDefaultTvMaxVff = 1.65f;         // Max rear TV feedforward tor
 constexpr float kDefaultOversteerMuCap = 1.20f;   // Oversteer reference grip cap for Shore A22 silicone
 constexpr float kTvSlipRatioMax = 0.10f;          // 10% wheel speed slip ceiling (8-12% Shore A22 peak)
 constexpr float kTvSlipFloorRadS = 4.0f;          // 3-5 rad/s low-speed TV slip floor
-constexpr float kFrontTurnMinFrac = 0.15f;        // Reserve ~85% front friction circle at full steering lock
+constexpr float kFrontTurnMinFrac = 0.25f;        // Reserve ~75% front friction circle at full steering lock
 constexpr float kFrontTurnMinFracFwd2wd = 0.45f;  // Retain cornering drive authority in 2WD FWD fallback
 } // namespace
 

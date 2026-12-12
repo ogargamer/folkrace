@@ -86,7 +86,7 @@ DEFAULT_TV_MAX_VFF = 1.65                 # Max rear TV feedforward torque volta
 DEFAULT_OVERSTEER_MU_CAP = 1.20           # Oversteer reference grip cap for Shore A22 silicone
 TV_SLIP_RATIO_MAX = 0.10                  # 10% wheel speed slip ceiling
 TV_SLIP_FLOOR_RAD_S = 4.0                 # Low-speed TV slip floor (rad/s)
-FRONT_TURN_MIN_FRAC = 0.15                # Reserve ~85% front friction circle at full steering lock
+FRONT_TURN_MIN_FRAC = 0.25                # Reserve ~75% front friction circle at full steering lock
 
 SLIP_NORMAL = "NORMAL"
 SLIP_OVERSTEER = "OVERSTEER"
