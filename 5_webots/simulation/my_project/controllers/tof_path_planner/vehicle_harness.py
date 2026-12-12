@@ -238,7 +238,7 @@ class FolkraceVehicle:
                 try:
                     self.motor_max_vel[k] = float(m.getMaxVelocity())
                 except Exception:
-                    self.motor_max_vel[k] = 139.64
+                    self.motor_max_vel[k] = V_MAX_WHEEL / WHEEL_RADIUS
 
         self.servos = {
             "left": robot.getDevice("servo left"),
@@ -530,7 +530,7 @@ class FolkraceVehicle:
                 try:
                     self.motor_max_vel[k] = float(m.getMaxVelocity())
                 except Exception:
-                    self.motor_max_vel[k] = 139.64
+                    self.motor_max_vel[k] = V_MAX_WHEEL / WHEEL_RADIUS
         for s in self.servos.values():
             if s:
                 s.setPosition(0.0)
@@ -1036,7 +1036,7 @@ class FolkraceVehicle:
         for k, omega_key in (("FL", "omega_FL"), ("FR", "omega_FR"), ("RL", "omega_RL"), ("RR", "omega_RR")):
             m = self.motors.get(k)
             if m:
-                lim = self.motor_max_vel.get(k, 139.64)
+                lim = self.motor_max_vel.get(k, V_MAX_WHEEL / WHEEL_RADIUS)
                 w_cmd = max(-lim, min(lim, float(diff_res[omega_key])))
                 m.setVelocity(w_cmd)
 

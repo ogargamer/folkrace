@@ -14,7 +14,7 @@ PROTO only_front_tofs [
   field SFFloat    bodyMass        0.6
   field SFFloat    wheelMass       0.1
   field SFFloat    motorMaxTorque  0.3
-  field SFFloat    motorMaxVel     139.64
+  field SFFloat    motorMaxVel     145.45
   field SFColor    badgeColor      0.0 0.9 1.0
 ]
 {
