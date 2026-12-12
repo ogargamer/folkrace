@@ -245,7 +245,7 @@ SHIELD_REV_CONFIRM_FRAMES: int = 2                            # Consecutive reve
 # ==============================================================================
 
 # 6.1 Recovery Kinematics & Speed Limits
-RECOVERY_STEER_ANGLE_RAD: float = MAX_STEERING_RAD     # radians (~32.22 deg) steering lock during reverse arc
+RECOVERY_STEER_ANGLE_RAD: float = MAX_STEERING_RAD     # radians, steering lock during reverse arc
 RECOVERY_REVERSE_SPEED_MPS: float = min(V_MIN_CRUISE, 1.28)  # m/s; capped because the car has no rear sensors
 RECOVERY_CORRECTIVE_180_SPEED_MPS: float = V_MIN_CRUISE  # m/s full traction-circle U-turn speed (~1.33 m/s)
 RECOVERY_SERVO_SLEW_RAD_S: float = SERVO_MAX_SPEED_RAD_S  # rad/s centering slew rate (15.4 rad/s at 8.4V)
@@ -254,6 +254,7 @@ RECOVERY_ARC_LOOKAHEAD_M: float = 0.146                # meters length of kinema
 # 6.1b Braking for a wall ahead (caps the planner's forward speed, never raises it)
 WALL_BRAKE_DECEL: float = 6.0                # m/s^2 the car reliably delivers under full braking (flight logs: 5-7)
 WALL_BRAKE_LAG_S: float = 0.06               # seconds from command to braking force
+WALL_TURN_RADIUS_M: float = 0.35             # meters, turn radius the approach speed is planned for (wider than full lock)
 WALL_TURN_ROOM_M: float = 0.40               # meters to leave in front of the wall for the turn itself
 WALL_BRAKE_FIRM_DECEL: float = 4.0           # m/s^2 needed deceleration above which braking is firm and not interrupted
 WALL_BRAKE_HOLD_FRAMES: int = 4              # frames a lower speed target survives the planner's target jumping back up
@@ -318,7 +319,13 @@ AWW_EARLY_EXIT_MIN_HALF_WIDTH_M: float = 0.08       # meters min close-range lat
 # ==============================================================================
 
 ENABLE_RAMP_DETECTION: bool = True
-RAMP_SPEED_LIMIT_MPS: float = 2.5       # Cruising speed limit (m/s) when robot is on a ramp
+RAMP_SPEED_LIMIT_MPS: float = 2.7       # Speed limit (m/s) on the inclines
+# Deck limit: past the crest the car flies 2*v^2*tan(12 deg)/g, 0.4 m at 3.0 m/s, onto a 1.1 m descent. Above
+# ~3.3 m/s too little of the descent is left to brake for the hairpin. ESP32 Main caps at the same speed (kRampSpeedLimitMps).
+BRIDGE_SPEED_LIMIT_MPS: float = 3.0     # Speed limit (m/s) on the flat deck between the climb and the descent
+BRIDGE_MAX_TIME_S: float = 0.80         # The deck limit always ends after this time, whatever the IMU says
+BRIDGE_MIN_CLIMB_S: float = 0.20        # Only an incline held this long counts as a climb (bumps do not)
+BRIDGE_REARM_S: float = 3.0             # An opposite incline this soon after a climb is its descent, not a new climb
 RAMP_ENTER_PITCH_DEG: float = 8.0       # Pitch angle (deg) threshold to trigger ramp mode
 RAMP_ENTER_TILT_DEG: float = 9.0        # Combined tilt hypot(roll, pitch) (deg) threshold
 RAMP_EXIT_PITCH_DEG: float = 5.0        # Pitch hysteresis exit floor (deg)

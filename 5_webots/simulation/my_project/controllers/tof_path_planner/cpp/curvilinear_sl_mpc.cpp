@@ -35,14 +35,19 @@ static constexpr double C_AR_CONST = 38.0;
 static constexpr double TIRE_MU_CONST = SL_MPC_TIRE_MU;
 static constexpr double GRAVITY_G_CONST = SL_MPC_GRAVITY_G;
 static constexpr double MAX_STEERING_RAD_CONST =
-    SL_MPC_MAX_STEERING_RAD; // ~32.22 deg 45% Ackermann center limit (yields 35.0 deg
-                             // inner, 30.0 deg outer)
+    SL_MPC_MAX_STEERING_RAD; // Virtual center limit (max_steering_rad in vehicle_config.json)
 static constexpr double MAX_SERVO_RATE_RAD_S_CONST =
     SL_MPC_MAX_SERVO_RATE_RAD_S; // Full PTK 9497 servo slew rate (matches SERVO_MAX_SPEED_RAD_S)
 static constexpr double MPC_WEIGHT_SLACK_EPS_CONST = 500.0;
 static constexpr double MPC_FRICTION_OCTAGON_C1_CONST = 1.2;
 static constexpr double MPC_TARGET_SPEED_MPS_CONST = 4.50;
 static constexpr double V_MIN_CRUISE_CONST = 0.60;
+// Shield side choice in a corner (gap this far to the side; smaller offsets are gaps beside
+// an obstacle): the gap side wins when it has this much free path and at least this fraction
+// of the free path on the other side.
+static constexpr double SHIELD_GAP_MIN_OFFSET_M = 0.80;
+static constexpr double SHIELD_GAP_MIN_ROOM_M = 0.28;
+static constexpr double SHIELD_GAP_MIN_ROOM_FRAC = 0.80;
 static constexpr double V_MAX_CRUISE_CONST = 5.50;
 static constexpr double DT_PLANNER_CONST = SL_MPC_DT_PLANNER_S;
 
@@ -1179,6 +1184,34 @@ public:
 
     const bool ml_clean = k1_ml_safe && (k2_ml_safe || shield_k2_l_safe || (!k2_mr_safe && !shield_k2_r_safe));
     const bool mr_clean = k1_mr_safe && (k2_mr_safe || shield_k2_r_safe || (!k2_ml_safe && !shield_k2_l_safe));
+
+    // Tier 0: In a corner, stay on the gap side when it is nearly as open as the other side.
+    // The car has to turn toward the gap anyway, so swerving away from it for a few
+    // centimeters of extra room only costs the corner. A gap side that really is
+    // blocked fails the distance check and leaves the choice to the tiers below.
+    const double gap_dx = xg - x0;
+    if (std::abs(gap_dx) > SHIELD_GAP_MIN_OFFSET_M) {
+      const bool gap_left = gap_dx < 0.0;
+      const double gap_full_s = gap_left ? k1_l_s : k1_r_s;
+      const double gap_mid_s = gap_left ? k1_ml_s : k1_mr_s;
+      const double gap_s = std::max(gap_full_s, gap_mid_s);
+      const double away_s =
+          gap_left ? std::max(k1_r_s, k1_mr_s) : std::max(k1_l_s, k1_ml_s);
+      const bool gap_mid_clean = gap_left ? ml_clean : mr_clean;
+      if (!gap_mid_clean && gap_s >= SHIELD_GAP_MIN_ROOM_M &&
+          gap_s >= SHIELD_GAP_MIN_ROOM_FRAC * away_s) {
+        // MPC's own steering counts as the moderate branch when it is already tighter
+        const double side = gap_left ? 1.0 : -1.0;
+        shield_active = true;
+        cmd_steer = side * ((gap_full_s >= gap_mid_s)
+                                ? full_steer
+                                : std::min(full_steer, std::max(mid_steer, side * cmd_steer)));
+        cmd_speed = std::min(cmd_speed, is_imminent ? v_urgent_full : v_gentle_full);
+        shield_chosen_id = gap_left ? 2 : 3;
+        shield_severity = is_imminent ? 2 : 1;
+        return;
+      }
+    }
 
     // Tier 1: Smooth Immediate Moderate Swerve (+/-mid_steer)
     // Prefer smooth moderate steer whenever completely collision-free so the

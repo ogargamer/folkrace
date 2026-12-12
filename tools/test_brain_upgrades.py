@@ -6,6 +6,7 @@ Unit tests for Robotex Folkrace upgrades:
   3. Seeded Turn-1 anti-wrong-way breadcrumbs (timestamping, expiry, odometry pruning)
   4. Genome parameter wiring (scout_straight_pen_k, scout_straight_exp_k, aggr_min_scale)
      and dead-code cleanup (gap_latch_*, brain.planner_config Section 8)
+  5. Ramp speed limit, with a separate, time-limited one on the flat deck
 """
 
 import json
@@ -21,6 +22,7 @@ if REPO_ROOT not in sys.path:
 
 from brain.autonomous_brain import AutonomousBrain
 from brain.anti_wrong_way_watchdog import AntiWrongWayWatchdog, BreadcrumbWatchdog, wrap_to_pi
+from brain.ramp_detector import RampDetector
 from brain.stuck_recovery_manager import StuckRecoveryState
 import brain.planner_config as brain_pc
 import brain.vehicle_params as vp
@@ -295,6 +297,42 @@ def test_param_wiring_and_cleanup():
     print("  -> PASSED")
 
 
+def test_ramp_and_bridge_speed_limit():
+    print("\n[Test 5] Ramp speed limit and time-limited deck limit...")
+    dt = 1.0 / 60.0
+
+    def drive(det, *legs):
+        """legs = (pitch_deg, seconds); returns the active limit (None = no limit) of every frame."""
+        out = []
+        for pitch_deg, seconds in legs:
+            for _ in range(round(seconds / dt)):
+                r = det.update(math.radians(pitch_deg), 0.0, dt)
+                out.append(r["speed_limit"] if r["is_on_ramp"] else None)
+        return out
+
+    ramp, deck = brain_pc.RAMP_SPEED_LIMIT_MPS, brain_pc.BRIDGE_SPEED_LIMIT_MPS
+    assert deck != ramp
+    for up in (-14.0, 14.0):  # either IMU pitch sign may be the climb
+        det = RampDetector()
+        lims = drive(det, (0.0, 0.5), (up, 0.5))
+        assert lims[0] is None and lims[-1] == ramp and deck not in lims
+        assert drive(det, (0.0, 0.5))[-1] == deck, "flat deck after the climb"
+        assert drive(det, (-up, 0.4))[-1] == ramp, "descent"
+        lims = drive(det, (0.0, 1.5))
+        assert deck not in lims and lims[-1] is None, "no deck limit after the descent"
+
+        # No descent ever seen: the timer alone must end it, and it must not come back
+        lims = drive(det, (0.0, 3.0), (up, 0.5), (0.0, 4.0))
+        assert 0 < lims.count(deck) * dt <= brain_pc.BRIDGE_MAX_TIME_S + 2 * dt
+        assert lims[-1] is None
+        # Late descent after the timer ended: still not mistaken for a climb
+        lims = drive(det, (up, 0.5), (0.0, 1.5), (-up, 0.5), (0.0, 1.5))
+        assert lims.count(deck) * dt <= brain_pc.BRIDGE_MAX_TIME_S + 2 * dt
+
+    assert deck not in drive(RampDetector(), (0.0, 0.5), (-14.0, 0.10), (0.0, 1.0)), "a bump is not a climb"
+    print("  -> PASSED")
+
+
 if __name__ == "__main__":
     test_synced_sl_mpc_params()
     test_open_front_stuck_detector()
@@ -302,4 +340,5 @@ if __name__ == "__main__":
     test_wall_braking()
     test_seeded_turn1_breadcrumbs()
     test_param_wiring_and_cleanup()
+    test_ramp_and_bridge_speed_limit()
     print("\nALL BRAIN UPGRADE TESTS PASSED!")

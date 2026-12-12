@@ -29,8 +29,8 @@ import gc
 from typing import Dict, List, Optional, Any
 import numpy as np
 
-# Tune Python GC to prevent mid-frame garbage collection pauses on Core 1
-gc.set_threshold(50000, 50, 50)
+# Small, frequent collections (~1 ms): one rare big one would stall several control frames on Core 1
+gc.set_threshold(2000, 50, 50)
 
 # Ensure pi4 folder is in sys.path
 CURR_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -153,6 +153,10 @@ def run_path_planner():
     # 2b. Initialize Power-Kill-Safe Binary Flight Logger (.flog)
     flog_logger = BinaryFlightLogger(target_hz=TARGET_HZ)
     flog_logger.start()
+
+    # Everything loaded so far lives until exit, so no later collection needs to scan it
+    gc.collect()
+    gc.freeze()
 
     # 3. Setup Non-Blocking Sockets
     target_addr = (DEBUG_UDP_HOST, DEBUG_UDP_PORT)

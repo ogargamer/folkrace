@@ -4,8 +4,10 @@
 ================================================================================
   Detects when the vehicle is ascending, traversing, or descending a ramp /
   elevation incline based on IMU pitch and tilt angles.
-  When a ramp is detected, enforces a safe cruising speed limit (e.g. 2.0 m/s)
-  with hysteresis and an apex transition hold latch.
+  When a ramp is detected, enforces RAMP_SPEED_LIMIT_MPS with hysteresis and an
+  apex transition hold latch. On the flat deck after a climb a separate limit
+  (BRIDGE_SPEED_LIMIT_MPS) applies until the descent starts, and never longer
+  than BRIDGE_MAX_TIME_S.
 ================================================================================
 """
 
@@ -21,6 +23,10 @@ try:
         RAMP_EXIT_PITCH_DEG,
         RAMP_EXIT_TILT_DEG,
         RAMP_HOLD_TIME_S,
+        BRIDGE_SPEED_LIMIT_MPS,
+        BRIDGE_MAX_TIME_S,
+        BRIDGE_MIN_CLIMB_S,
+        BRIDGE_REARM_S,
     )
 except ImportError:
     from planner_config import (
@@ -31,6 +37,10 @@ except ImportError:
         RAMP_EXIT_PITCH_DEG,
         RAMP_EXIT_TILT_DEG,
         RAMP_HOLD_TIME_S,
+        BRIDGE_SPEED_LIMIT_MPS,
+        BRIDGE_MAX_TIME_S,
+        BRIDGE_MIN_CLIMB_S,
+        BRIDGE_REARM_S,
     )
 
 
@@ -51,6 +61,8 @@ class RampDetector:
         exit_tilt_deg: float = RAMP_EXIT_TILT_DEG,
         hold_time_s: float = RAMP_HOLD_TIME_S,
         filter_alpha: float = 0.25,
+        bridge_speed_limit_mps: float = BRIDGE_SPEED_LIMIT_MPS,
+        bridge_max_time_s: float = BRIDGE_MAX_TIME_S,
     ):
         self.enabled = enabled
         self.speed_limit_mps = speed_limit_mps
@@ -60,13 +72,9 @@ class RampDetector:
         self.exit_tilt_deg = exit_tilt_deg
         self.hold_time_s = hold_time_s
         self.filter_alpha = filter_alpha
-
-        # Internal state
-        self.is_on_ramp: bool = False
-        self.hold_timer: float = 0.0
-        self.filtered_pitch: float = 0.0
-        self.filtered_roll: float = 0.0
-        self._initialized: bool = False
+        self.bridge_speed_limit_mps = bridge_speed_limit_mps
+        self.bridge_max_time_s = bridge_max_time_s
+        self.reset()
 
     def reset(self) -> None:
         """Resets detector state and timers."""
@@ -75,6 +83,42 @@ class RampDetector:
         self.filtered_pitch = 0.0
         self.filtered_roll = 0.0
         self._initialized = False
+        self.bridge_timer = 0.0      # Time left at the deck limit (0 = not on the deck)
+        self._incline_sign = 0       # Pitch sign of the current incline (0 = flat)
+        self._incline_s = 0.0        # How long that incline has lasted
+        self._climb_sign = 0         # Pitch sign of the last climb, forgotten after BRIDGE_REARM_S
+        self._since_climb_s = 0.0
+
+    def _update_bridge(self, pitch_deg: float, dt: float) -> None:
+        """
+        Tracks climb -> flat deck -> descent. Works for either pitch sign, because the IMU
+        mounting decides which way is up: the first incline is the climb, the opposite one
+        that follows it is the descent.
+        """
+        self.bridge_timer = max(0.0, self.bridge_timer - dt)
+        if self._climb_sign and not self._incline_sign:
+            self._since_climb_s += dt
+            if self._since_climb_s > BRIDGE_REARM_S:
+                self._climb_sign = 0
+
+        sign = 1 if pitch_deg > 0.0 else -1
+        if abs(pitch_deg) >= self.enter_pitch_deg:
+            if sign != self._incline_sign:
+                self._incline_sign = sign
+                self._incline_s = 0.0
+            self._incline_s += dt
+            self.bridge_timer = 0.0
+        elif self._incline_sign and (abs(pitch_deg) < self.exit_pitch_deg or sign != self._incline_sign):
+            if self._incline_s >= BRIDGE_MIN_CLIMB_S:
+                if self._incline_sign == -self._climb_sign:
+                    self._climb_sign = 0  # That was the descent
+                else:
+                    self._climb_sign = self._incline_sign
+                    self._since_climb_s = 0.0
+                    self.bridge_timer = self.bridge_max_time_s
+            self._incline_sign = 0
+        elif self._incline_sign:
+            self._incline_s += dt
 
     def update(
         self,
@@ -86,7 +130,7 @@ class RampDetector:
         Evaluates current attitude for ramp traversal.
 
         Args:
-            pitch_rad: Vehicle pitch angle in radians (+ = nose up, - = nose down)
+            pitch_rad: Vehicle pitch angle in radians (either sign may be nose up)
             roll_rad: Vehicle roll angle in radians (+ = lean right, - = lean left)
             dt: Timestep duration (seconds)
 
@@ -138,9 +182,12 @@ class RampDetector:
             if (pitch_deg < self.exit_pitch_deg) and (tilt_deg < self.exit_tilt_deg):
                 self.is_on_ramp = False
 
+        self._update_bridge(math.degrees(self.filtered_pitch), dt)
+        on_bridge = self.bridge_timer > 0.0
+
         return {
-            "is_on_ramp": self.is_on_ramp,
-            "speed_limit": self.speed_limit_mps,
+            "is_on_ramp": self.is_on_ramp or on_bridge,
+            "speed_limit": self.bridge_speed_limit_mps if on_bridge else self.speed_limit_mps,
             "pitch_deg": round(pitch_deg, 2),
             "roll_deg": round(roll_deg, 2),
             "tilt_deg": round(tilt_deg, 2),

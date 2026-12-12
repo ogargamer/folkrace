@@ -103,6 +103,15 @@ def _load_track_flow_cpp():
 _load_track_flow_cpp()
 
 
+def _ptr(arr: np.ndarray, ctype):
+    """Pointer to an array's data for one C call (the caller keeps the array alive).
+
+    Unlike arr.ctypes.data_as() it leaves no reference cycle behind. At 60 Hz those cycles
+    piled up until one garbage collection stalled the planner for tens of milliseconds.
+    """
+    return ctypes.byref(ctype.from_address(arr.ctypes.data))
+
+
 def _wrap_pi(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
@@ -367,8 +376,8 @@ class ImuTrackFlowMapper:
             v_prof = np.empty(M, dtype=np.float64)
             rc = _TF_CPP_LIB.tf_rebuild_v_limit(
                 M,
-                k_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                v_prof.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                _ptr(k_arr, ctypes.c_double),
+                _ptr(v_prof, ctypes.c_double),
                 float(self.bin_ds_m),
                 float(mu),
                 float(self.v_corner_scale),
@@ -627,28 +636,27 @@ class ImuTrackFlowMapper:
 
         used_cpp = False
         if _TF_CPP_AVAILABLE and _TF_CPP_LIB is not None and M <= 4096:
-            c_dbl_p = ctypes.POINTER(ctypes.c_double)
             if not b.flags["C_CONTIGUOUS"]:
                 b = np.ascontiguousarray(b, dtype=np.float64)
                 self._belief = b
             pitch_ptr = (
-                self.pitch_map.ctypes.data_as(c_dbl_p)
+                _ptr(self.pitch_map, ctypes.c_double)
                 if self.pitch_map is not None
-                else ctypes.cast(0, c_dbl_p)
+                else None
             )
             taps_ptr = (
-                self._map_dy_taps.ctypes.data_as(c_dbl_p)
+                _ptr(self._map_dy_taps, ctypes.c_double)
                 if has_shape
-                else ctypes.cast(0, c_dbl_p)
+                else None
             )
             rc = _TF_CPP_LIB.tf_bayes_step(
                 M,
-                b.ctypes.data_as(c_dbl_p),
-                self.heading_map.ctypes.data_as(c_dbl_p),
+                _ptr(b, ctypes.c_double),
+                _ptr(self.heading_map, ctypes.c_double),
                 pitch_ptr,
                 taps_ptr,
                 len(self._shape_taps) if has_shape else 0,
-                self._obs_dys_buf.ctypes.data_as(c_dbl_p),
+                _ptr(self._obs_dys_buf, ctypes.c_double),
                 1 if has_shape else 0,
                 float(yaw_now - self._yaw_offset),
                 float(pitch_now),
@@ -734,28 +742,27 @@ class ImuTrackFlowMapper:
             floor_rev = 0.012 if self.rev_confidence < 0.50 else 0.0025
             used_cpp_rev = False
             if _TF_CPP_AVAILABLE and _TF_CPP_LIB is not None and hasattr(_TF_CPP_LIB, "tf_bayes_step_rev") and M <= 4096:
-                c_dbl_p = ctypes.POINTER(ctypes.c_double)
                 if not b_rev.flags["C_CONTIGUOUS"]:
                     b_rev = np.ascontiguousarray(b_rev, dtype=np.float64)
                     self._belief_rev = b_rev
                 pitch_ptr = (
-                    self.pitch_map.ctypes.data_as(c_dbl_p)
+                    _ptr(self.pitch_map, ctypes.c_double)
                     if self.pitch_map is not None
-                    else ctypes.cast(0, c_dbl_p)
+                    else None
                 )
                 taps_rev_ptr = (
-                    self._map_dy_taps_rev.ctypes.data_as(c_dbl_p)
+                    _ptr(self._map_dy_taps_rev, ctypes.c_double)
                     if has_shape
-                    else ctypes.cast(0, c_dbl_p)
+                    else None
                 )
                 rc_r = _TF_CPP_LIB.tf_bayes_step_rev(
                     M,
-                    b_rev.ctypes.data_as(c_dbl_p),
-                    self.heading_map.ctypes.data_as(c_dbl_p),
+                    _ptr(b_rev, ctypes.c_double),
+                    _ptr(self.heading_map, ctypes.c_double),
                     pitch_ptr,
                     taps_rev_ptr,
                     len(self._shape_taps) if has_shape else 0,
-                    self._obs_dys_buf.ctypes.data_as(c_dbl_p),
+                    _ptr(self._obs_dys_buf, ctypes.c_double),
                     1 if has_shape else 0,
                     float(yaw_adj_rev),
                     float(-pitch_now),
@@ -1108,22 +1115,21 @@ class ImuTrackFlowMapper:
         conf = self.confidence
 
         if _TF_CPP_AVAILABLE and _TF_CPP_LIB is not None:
-            c_dbl_p = ctypes.POINTER(ctypes.c_double)
             v_ptr = (
-                self._v_limit_profile.ctypes.data_as(c_dbl_p)
+                _ptr(self._v_limit_profile, ctypes.c_double)
                 if self._v_limit_profile is not None
-                else ctypes.cast(0, c_dbl_p)
+                else None
             )
             rc = _TF_CPP_LIB.tf_query_lookahead(
                 M,
-                self.kappa_map.ctypes.data_as(c_dbl_p),
+                _ptr(self.kappa_map, ctypes.c_double),
                 v_ptr,
                 float(self.bin_ds_m),
                 float(s_bin_cur),
                 float(v_est),
                 float(self.flow_lead_s),
                 float(self.lookahead_m),
-                self._query_out_buf.ctypes.data_as(c_dbl_p),
+                _ptr(self._query_out_buf, ctypes.c_double),
             )
             if rc == 0:
                 out = self._query_out_buf

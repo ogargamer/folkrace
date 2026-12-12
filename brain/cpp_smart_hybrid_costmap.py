@@ -183,6 +183,15 @@ SENSOR_NAMES = [
 ]
 
 
+def _ptr(arr: np.ndarray, ctype):
+    """Pointer to an array's data for one C call (the caller keeps the array alive).
+
+    Unlike arr.ctypes.data_as() it leaves no reference cycle behind. At 60 Hz those cycles
+    piled up until one garbage collection stalled the planner for tens of milliseconds.
+    """
+    return ctypes.byref(ctype.from_address(arr.ctypes.data))
+
+
 class CppSmartHybridCostmap:
     """High-performance C++ Smart Hybrid Costmap for 16-channel Front-Only ToF rig."""
 
@@ -277,7 +286,7 @@ class CppSmartHybridCostmap:
         """Cells inside an offline sensor's cone that no live sensor observed (1 = blind)."""
         out = np.zeros((self.height, self.width), dtype=np.uint8)
         if hasattr(_lib, "costmap_get_blind_mask"):
-            _lib.costmap_get_blind_mask(self._handle, out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+            _lib.costmap_get_blind_mask(self._handle, _ptr(out, ctypes.c_uint8))
         return out
 
     def update(self, readings: any, current_steer_rad: float = 0.0) -> Tuple[np.ndarray, np.ndarray, float]:
@@ -369,13 +378,13 @@ class CppSmartHybridCostmap:
         _lib.costmap_process_frame(
             self._handle,
             self.raw_ranges_c,
-            self.prob_map.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            self.hazard_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            _ptr(self.prob_map, ctypes.c_float),
+            _ptr(self.hazard_mask, ctypes.c_uint8),
         )
         if hasattr(_lib, "costmap_get_unknown_mask"):
             _lib.costmap_get_unknown_mask(
                 self._handle,
-                self.unknown_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                _ptr(self.unknown_mask, ctypes.c_uint8),
             )
         else:
             self.unknown_mask = ((self.prob_map >= 0.38) & (self.prob_map <= 0.65) & (self.hazard_mask == 0)).astype(np.uint8)
@@ -408,19 +417,19 @@ class CppSmartHybridCostmap:
 
         if hazard_mask is not None and hasattr(_lib, "costmap_probe_path_custom"):
             haz_c = np.ascontiguousarray(hazard_mask, dtype=np.uint8)
-            haz_ptr = haz_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            haz_ptr = _ptr(haz_c, ctypes.c_uint8)
             res = _lib.costmap_probe_path_custom(
                 self._handle,
-                xs_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                ys_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                _ptr(xs_c, ctypes.c_float),
+                _ptr(ys_c, ctypes.c_float),
                 n,
                 haz_ptr,
             )
         else:
             res = _lib.costmap_probe_path(
                 self._handle,
-                xs_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                ys_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                _ptr(xs_c, ctypes.c_float),
+                _ptr(ys_c, ctypes.c_float),
                 n,
             )
         return bool(res == 1)
@@ -456,7 +465,7 @@ class CppSmartHybridCostmap:
         haz_ptr = None
         if hazard_mask is not None and hazard_mask is not self.hazard_mask:
             haz_c = np.ascontiguousarray(hazard_mask, dtype=np.uint8)
-            haz_ptr = haz_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            haz_ptr = _ptr(haz_c, ctypes.c_uint8)
 
         eff_thresh = float(1.00 + gap_progress_margin_m) if gap_progress_margin_m is not None else float(gap_dist_thresh_m)
 

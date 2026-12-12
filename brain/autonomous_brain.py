@@ -74,6 +74,7 @@ try:
         REV_GAP_MEMORY_TAU_S,
         WALL_BRAKE_DECEL,
         WALL_BRAKE_LAG_S,
+        WALL_TURN_RADIUS_M,
         WALL_TURN_ROOM_M,
         WALL_BRAKE_FIRM_DECEL,
         WALL_BRAKE_HOLD_FRAMES,
@@ -150,6 +151,7 @@ except ImportError:
         REV_GAP_MEMORY_TAU_S,
         WALL_BRAKE_DECEL,
         WALL_BRAKE_LAG_S,
+        WALL_TURN_RADIUS_M,
         WALL_TURN_ROOM_M,
         WALL_BRAKE_FIRM_DECEL,
         WALL_BRAKE_HOLD_FRAMES,
@@ -529,7 +531,8 @@ class AutonomousBrain:
         d_free = f_tof + ahead_w * max(0.0, math.hypot(xg, yg) - f_tof)
 
         v = max(0.0, v)
-        v_turn = max(self.v_cruise_min, math.sqrt(0.90 * self.mu_val * GRAVITY_G * R_MIN_TURN))
+        r_turn = max(R_MIN_TURN, WALL_TURN_RADIUS_M)
+        v_turn = max(self.v_cruise_min, math.sqrt(0.90 * self.mu_val * GRAVITY_G * r_turn))
         room = max(0.0, d_free - WALL_TURN_ROOM_M - v * WALL_BRAKE_LAG_S)
         need = (v * v - v_turn * v_turn) / (2.0 * max(0.05, room))
         self._firm_braking = need >= WALL_BRAKE_FIRM_DECEL

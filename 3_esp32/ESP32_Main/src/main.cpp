@@ -505,11 +505,11 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       rl_rpm = s_stm32Link.getRL_RPM();
       rr_rpm = s_stm32Link.getRR_RPM();
 
-      // Uniform Hardware Ramp Speed Governor (2.5 m/s @ 8.0 deg + LPF + 5.0 deg exit hysteresis + 0.30s hold)
+      // Uniform Hardware Ramp Speed Governor (3.0 m/s @ 8.0 deg + LPF + 5.0 deg exit hysteresis + 0.30s hold)
       constexpr float kRampPitchEnterDeg = 8.0f;
       constexpr float kRampPitchExitDeg  = 5.0f;
       constexpr float kRampHoldTimeS     = 0.30f;
-      constexpr float kRampSpeedLimitMps = 2.5f;
+      constexpr float kRampSpeedLimitMps = 3.0f;  // Backstop: BRIDGE_SPEED_LIMIT_MPS in planner_config.py (the Pi holds the lower incline limit)
       constexpr float kPitchLpfTauS      = 0.050f;
       constexpr float kPitchAlpha = CONTROL_LOOP_DT_S / (kPitchLpfTauS + CONTROL_LOOP_DT_S);
 
