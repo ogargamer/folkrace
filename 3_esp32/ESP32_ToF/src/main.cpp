@@ -43,12 +43,11 @@
 #define CHUNK_SIZE 1024
 
 #define NUM_SENSORS 4
-// Side sensors (ToF 1 & 3): reloaded by a background task while the rest stream.
-#define TOF_SIDE_STALL_TIMEOUT_MS 200
-// Front sensors (ToF 2 & 4): the car must stop anyway, so restart the whole hub.
-// The Pi brakes and pulses EN first (FRONT_TOF_REBOOT_S = 400 ms); this is the
-// fallback when it does not.
-#define TOF_FRONT_STALL_RESTART_MS 1000
+// A stalled sensor is reloaded by a background task while the rest keep streaming.
+#define TOF_STALL_TIMEOUT_MS 200
+// The whole hub restarts only when BOTH front sensors (ToF 2 & 4) have been silent this
+// long. The Pi asks for it first (FRONT_TOF_REBOOT_S = 3 s); this is the fallback.
+#define TOF_BOTH_FRONT_RESTART_MS 4000
 #define TOF_RECOVERY_COOLDOWN_MS 2000
 #define TOF_RECOVERY_MAX_COOLDOWN_MS 30000
 
@@ -413,6 +412,8 @@ static inline bool is_front_sensor(const ToF_Device_Context *ctx) {
 // several seconds. It runs in its own task so loop() keeps streaming the others;
 // the SPI transaction lock arbitrates the shared bus.
 
+static unsigned long g_last_front_frame_ms = 0; // Last frame from either front sensor
+
 static TaskHandle_t g_recovery_task = nullptr;
 static volatile int g_recovery_idx = -1; // Sensor being recovered (-1 = idle)
 
@@ -572,8 +573,10 @@ struct ToF_Binary_Packet_52 {
 enum ToFPacketMode { TOF_PKT_20 = 0, TOF_PKT_44 = 1, TOF_PKT_52 = 2 };
 static ToFPacketMode g_packet_mode = TOF_PKT_44; // Default: 44-byte multi-target for Pi
 
-// Invalid-status 30 mm returns count as contact only if a sibling zone is valid within this range.
-static constexpr uint16_t kContactCorroborateMm = 400;
+// An invalid-status 30 mm return counts as contact only if the zone next to it, or this zone
+// itself within the last kInvalidHoldFrames frames, is closer than this. Flight logs: real
+// contact <= 140 mm, glitches >= 260 mm.
+static constexpr uint16_t kContactNearMm = 220;
 // Frames a zone keeps its last valid distance after losing a valid target (then 3000 mm open space).
 // Flight data: 1 left single-frame dropouts reading as open; longer holds only risk stale values.
 static constexpr uint8_t kInvalidHoldFrames = 2;
@@ -663,14 +666,15 @@ void send_binary_telemetry(uint8_t sensor_id, VL53L8CX_ResultsData *p_res,
     bool near1 = (st1 != 0 && st1 != 255 && d1 >= 1 && d1 <= 30);
 
     // An invalid-status 30 mm return (or SPAD saturation) is only believed as real wall/lens
-    // contact when another zone of this same sensor has a VALID reading within
-    // kContactCorroborateMm. Real contact lights up the neighbouring zones; a lone invalid
-    // 30 mm is a ranging glitch (seen as status 14/4 on a single zone with the others at 3 m).
-    bool contact_corroborated = false;
-    for (int j = 0; j < 4; j++) {
-      if (j != i && valid_a[j] && valid_mm[j] <= kContactCorroborateMm) {
+    // contact when the wall was already close: in this zone a moment ago (which also keeps a
+    // contact alive while every zone reads invalid), or in the zone next to it now. A lone
+    // invalid 30 mm with open space around it is a ranging glitch (status 14/4).
+    bool contact_corroborated =
+        ctx->last_valid_dist_mm[i] > 0 && ctx->last_valid_dist_mm[i] <= kContactNearMm &&
+        ctx->error_frame_streak[i] <= kInvalidHoldFrames;
+    for (int j = i - 1; j <= i + 1; j += 2) {
+      if (j >= 0 && j < 4 && valid_a[j] && valid_mm[j] <= kContactNearMm) {
         contact_corroborated = true;
-        break;
       }
     }
 
@@ -868,6 +872,7 @@ void setup() {
     ctxs[i].last_poll_ms = t;
     ctxs[i].last_recovery_ms = t;
   }
+  g_last_front_frame_ms = t;
   // Core 0: loop() and its frame reads stay on core 1
   xTaskCreatePinnedToCore(recovery_task, "tof_recovery", 8192, nullptr, 1,
                           &g_recovery_task, 0);
@@ -889,7 +894,7 @@ void loop() {
     if (c == 'D' || c == 'd' || c == 'M' || c == 'm') g_packet_mode = TOF_PKT_52;      // Debug mode: 52B multi-target + SPAD
     else if (c == 'T' || c == 't' || c == 'P' || c == 'p') g_packet_mode = TOF_PKT_44; // Pi mode: 44B multi-target (no SPAD)
     else if (c == 'L' || c == 'l' || c == 'N' || c == 'n') g_packet_mode = TOF_PKT_20; // Lean mode: 20B (dist_mm only)
-    else if (c == '1' || c == '3') request_recovery(c - '1', millis()); // Bench test: reload side sensor ToF 1 / 3
+    else if (c == '1' || c == '3') request_recovery(c - '1', millis()); // Bench test: reload ToF 1 / 3
     else if (c == 'R' || c == 'r') {
       Serial.flush();
       ESP.restart();
@@ -908,19 +913,18 @@ void loop() {
       if (poll_and_read_sensor(&devs[i], ctx, &results[i], now)) {
         ctx->frame_count++;
         ctx->last_frame_ms = now;
+        if (is_front_sensor(ctx)) g_last_front_frame_ms = now;
         send_binary_telemetry(ctx->sensor_id, &results[i], ctx->frame_count);
         continue;
       }
     }
 
-    if (!ctx->active) {
-      request_recovery(i, now);
-    } else if (is_front_sensor(ctx)) {
-      if (now - ctx->last_frame_ms > TOF_FRONT_STALL_RESTART_MS) {
-        ESP.restart();
-      }
-    } else if (now - ctx->last_frame_ms > TOF_SIDE_STALL_TIMEOUT_MS) {
+    if (!ctx->active || now - ctx->last_frame_ms > TOF_STALL_TIMEOUT_MS) {
       request_recovery(i, now);
     }
+  }
+
+  if (millis() - g_last_front_frame_ms > TOF_BOTH_FRONT_RESTART_MS) {
+    ESP.restart();
   }
 }

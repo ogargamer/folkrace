@@ -7,7 +7,8 @@ checks the motion commands it sends to the ESP32.
   3. A full ToF hub restart brakes, switches the motors off and resumes by itself
   4. Pressing Stop during the restart cancels the automatic resume
   5. A hub that stays offline disarms the planner
-  6. The bridge needs only one fresh front sensor, brakes when both are late, and ignores side sensors
+  6. The bridge needs only one fresh front sensor, brakes when both are late, and ignores side sensors;
+     it restarts the ToF hub only after both front sensors have been silent for FRONT_TOF_REBOOT_S
   7. An ESP32 Main reboot is detected once, and normal running never looks like one
 Uses UDP port 9877 (fixed in the runner), so it cannot run next to a live MCU bridge.
 """
@@ -19,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -230,6 +232,29 @@ def test_bridge() -> None:
     assert br._tof_sensor_timeout_s(2) == b.FRONT_TOF_STALE_S and br._tof_sensor_timeout_s(4) == b.FRONT_TOF_STALE_S
     assert br._tof_sensor_timeout_s(1) == b.LINK_TIMEOUT_S and br._tof_sensor_timeout_s(3) == b.LINK_TIMEOUT_S
     print("  [6] bridge front-sensor freshness: PASS")
+
+    # Hub restart: only when neither front sensor has delivered a frame for a long time
+    def ingest(sensor_id: int) -> None:
+        br._ingest_packet(b.MSG_ID_TOF_SUB_TELEM, {"sensor_id": sensor_id, "distances_m": [1.0] * 4})
+
+    br.lock = threading.Lock()
+    br.latest_tof_ranges_raw = [0.0] * 16
+    for name in ("target0_mm", "target1_mm", "target0_status", "target1_status"):
+        setattr(br, "latest_tof_" + name, [0] * 16)
+    br.last_tof_sensor_rx = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+    br._last_front_tof_rx = br._tof_boot_ref_ts = 0.0
+    ingest(1)
+    assert br._last_front_tof_rx == 0.0, "a side sensor does not count as a front frame"
+    ingest(4)
+    t = br._last_front_tof_rx
+    assert t > 0.0 and br.last_tof_sensor_rx[2] == 0.0
+    assert not br._tof_reboot_due(t + 0.5 * b.FRONT_TOF_REBOOT_S), "one front sensor dead: no restart"
+    br._tof_boot_ref_ts = t - 100.0
+    assert not br._tof_reboot_due(t + b.FRONT_TOF_REBOOT_S - 0.1), "short outage of both: no restart"
+    assert br._tof_reboot_due(t + b.FRONT_TOF_REBOOT_S + 0.1), "long outage of both: restart"
+    br._tof_boot_ref_ts = t
+    assert not br._tof_reboot_due(t + b.TOF_BOOT_GRACE_S - 0.1), "still booting: no second restart"
+    print("  [6] hub restart only after a long outage of both front sensors: PASS")
 
 
 if __name__ == "__main__":

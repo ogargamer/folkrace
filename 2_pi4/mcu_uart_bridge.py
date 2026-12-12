@@ -77,10 +77,8 @@ UART_BAUD = 921600
 LINK_TIMEOUT_S = 0.25          # 250ms link-loss failsafe (matches ESP32-STM32 250ms timeout)
 RECONNECT_SILENCE_S = 1.2      # 1.2s total silence before tearing down & re-probing USB port
 FRONT_TOF_STALE_S = 0.08       # 80ms without a front-ToF frame: planner brakes (normal worst gap ~38ms)
-FRONT_TOF_REBOOT_S = 0.40      # 400ms front-ToF stall before auto-rebooting ESP32_ToF
-TOF_BOOT_GRACE_S = 3.0         # 3.0s grace period after connect for VL53L8CX firmware upload
-TOF_REBOOT_COOLDOWN_S = 5.0    # Minimum seconds between automatic ESP32_ToF reboots
-TOF_BOOT_REBOOT_TRIES = 2      # Reboots spent on a single front sensor that never came up (then drive degraded)
+FRONT_TOF_REBOOT_S = 3.0       # Both front ToFs silent this long before auto-rebooting ESP32_ToF (it reloads them itself first)
+TOF_BOOT_GRACE_S = 6.0         # No auto-reboot this soon after a connect or reboot (VL53L8CX firmware upload)
 MAX_TEXT_LINE = 2048           # Longest ASCII line from ESP32-Main held while waiting for its newline
 
 
@@ -496,8 +494,8 @@ class MCU_UART_Bridge:
         self.force_reconnect_flag = False
         self.reconnect_gen = 0  # bumped per reset request so BOTH links always see it
         self.tof_reconnect_gen = 0  # bumped to reboot ONLY ESP32_ToF without resetting ESP32_Main
-        self._last_tof_reboot_ts = 0.0
-        self._boot_reboot_tries = 0
+        self._last_front_tof_rx = 0.0  # Last frame from either front ToF; survives link loss
+        self._tof_boot_ref_ts = 0.0    # Last ESP32_ToF connect or reboot
         self.discovery_lock = threading.Lock()
 
         self.udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -566,15 +564,15 @@ class MCU_UART_Bridge:
         """A front sensor's slots are zeroed as soon as its frames are late, side sensors get the link timeout."""
         return FRONT_TOF_STALE_S if sid in CRITICAL_TOF_SENSORS else LINK_TIMEOUT_S
 
-    def trigger_tof_reboot(self, reason: str = "Front ToF failure") -> bool:
-        """Pulses EN on ESP32_ToF only (with cooldown) without disrupting ESP32_Main."""
-        now = time.monotonic()
-        if (now - self._last_tof_reboot_ts) < TOF_REBOOT_COOLDOWN_S:
-            return False
-        self._last_tof_reboot_ts = now
+    def _tof_reboot_due(self, now: float) -> bool:
+        """True only when BOTH front ToFs have been silent for a long time, with boot time allowed for."""
+        return (now - self._last_front_tof_rx) > FRONT_TOF_REBOOT_S and (now - self._tof_boot_ref_ts) > TOF_BOOT_GRACE_S
+
+    def trigger_tof_reboot(self, reason: str = "Front ToF failure") -> None:
+        """Pulses EN on ESP32_ToF only, without disrupting ESP32_Main."""
+        self._tof_boot_ref_ts = time.monotonic()
         print(f"[MCU Bridge] Auto-rebooting ESP32_ToF ({reason})...")
         self.tof_reconnect_gen += 1
-        return True
 
     def _clear_link_state(self, label: str):
         """Resets cached telemetry for a disconnected/timed-out MCU link (zero fake/stale data)."""
@@ -778,6 +776,7 @@ class MCU_UART_Bridge:
         """
         is_tof = (label == "ESP32_ToF")
         role_target = "tof" if is_tof else "main"
+        silence_reconnect = False  # reopening a silent port is not a fresh boot
         configured_port = self.tof_port_arg if is_tof else self.main_port_arg
 
         while self.running:
@@ -836,7 +835,9 @@ class MCU_UART_Bridge:
                 # Do NOT mark link_active=True until a checksum-validated packet arrives
                 self.link_active[label] = False
                 last_pkt_time = time.monotonic()
-                connect_time = last_pkt_time
+                if is_tof and not silence_reconnect:
+                    self._tof_boot_ref_ts = last_pkt_time
+                silence_reconnect = False
                 my_gen = self.reconnect_gen
                 my_tof_gen = self.tof_reconnect_gen
 
@@ -889,39 +890,16 @@ class MCU_UART_Bridge:
                         self._clear_link_state(label)
                         self._dispatch_telemetry(now, force_planner=True)
 
-                    # Per-ToF front sensor watchdog. One dead front sensor is not worth a hub restart: the
-                    # car keeps driving slowly on the other one while ESP32_ToF reloads it in the background.
-                    # The hub is restarted only when BOTH front sensors are gone, or (a few tries) when one
-                    # never came up after boot.
-                    if is_tof and self.link_active.get(label, False):
-                        front_missing = [
-                            sid for sid in CRITICAL_TOF_SENSORS
-                            if (self.last_tof_sensor_rx.get(sid, 0.0) <= 0.0 and (now - connect_time) > TOF_BOOT_GRACE_S)
-                            or (self.last_tof_sensor_rx.get(sid, 0.0) > 0.0 and (now - self.last_tof_sensor_rx.get(sid, 0.0)) > FRONT_TOF_REBOOT_S)
-                        ]
-                        never_booted = [sid for sid in front_missing if self.last_tof_sensor_rx.get(sid, 0.0) <= 0.0]
-                        if len(front_missing) >= len(CRITICAL_TOF_SENSORS):
-                            self.trigger_tof_reboot(reason=f"Front ToF {front_missing} offline/stalled")
-                        elif never_booted and self._boot_reboot_tries < TOF_BOOT_REBOOT_TRIES:
-                            if self.trigger_tof_reboot(reason=f"Front ToF {never_booted} did not start"):
-                                self._boot_reboot_tries += 1
+                    # One dead front sensor is not worth a hub restart: the car keeps driving slowly on the
+                    # other one while ESP32_ToF reloads it in the background.
+                    if is_tof and self._tof_reboot_due(now):
+                        self.trigger_tof_reboot(reason="both front ToF sensors silent")
+                        continue  # the reset itself happens at the top of this loop
 
                     # Watchdog: Silence detection (1.2 seconds with no valid telemetry packets)
                     if now - last_pkt_time > RECONNECT_SILENCE_S:
                         print(f"[MCU Bridge] Watchdog: No telemetry from {label} on {port} for {RECONNECT_SILENCE_S:.1f}s. Reconnecting...")
-                        if is_tof and (now - self._last_tof_reboot_ts) >= TOF_REBOOT_COOLDOWN_S:
-                            self._last_tof_reboot_ts = now
-                            try:
-                                os.write(fd, b"R\n")
-                            except Exception:
-                                pass
-                            try:
-                                ser.dtr = False
-                                ser.rts = True
-                                time.sleep(0.1)
-                                ser.rts = False
-                            except Exception:
-                                pass
+                        silence_reconnect = True
                         break
 
             except (serial.SerialException, OSError) as e:
@@ -1031,6 +1009,8 @@ class MCU_UART_Bridge:
                 slots = SENSOR_CHANNEL_SLOTS.get(sensor_id, [])
                 if sensor_id in self.last_tof_sensor_rx:
                     self.last_tof_sensor_rx[sensor_id] = now_rx
+                if sensor_id in CRITICAL_TOF_SENSORS:
+                    self._last_front_tof_rx = now_rx
                 t0_mm = pkt.get("target0_mm")
                 t1_mm = pkt.get("target1_mm")
                 t0_st = pkt.get("target0_status")
@@ -1065,6 +1045,7 @@ class MCU_UART_Bridge:
                 if len(dists) == 16:
                     for sid in self.last_tof_sensor_rx:
                         self.last_tof_sensor_rx[sid] = now_rx
+                    self._last_front_tof_rx = now_rx
                     self.latest_tof_ranges_raw = list(dists)
                 return True
         return False
