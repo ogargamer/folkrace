@@ -1501,7 +1501,10 @@ class AutoSteeringCalibrator:
         steady_samples: List[Tuple[float, float, float, Optional[Tuple[float, float, float, float]]]] = []
         speed_src = "v_est"
 
-        min_steady_v = max(self.MIN_STEADY_SPEED_MPS, 0.72 * speed_mps)
+        # Reverse often can't reach the commanded speed (ESC reverse authority, braking
+        # transition), so its cruise gate is looser than the forward one.
+        min_steady_v = max(self.MIN_STEADY_SPEED_MPS, (0.72 if direction > 0 else 0.45) * speed_mps)
+        v_peak = 0.0
         steady_dist_min = min(0.12, 0.20 * target_dist_m)
         steady_rem_min = min(0.10, 0.18 * target_dist_m)
         max_arc_yaw_rad = math.radians(self.MAX_ARC_YAW_DEG)
@@ -1533,6 +1536,7 @@ class AutoSteeringCalibrator:
             wheels = self._read_wheel_speeds_mps(pkt)
 
             if is_fresh:
+                v_peak = max(v_peak, v_signed)
                 dist_m += max(0.0, v_signed) * dt
                 arc_yaw_rad += abs(gyro_z) * dt
                 self._update_status(distance_m=round(dist_m, 3))
@@ -1587,7 +1591,13 @@ class AutoSteeringCalibrator:
 
         total_dist_m = dist_m + float(brake_res["brake_dist_m"])
         if len(steady_samples) < 5:
-            return {"ok": False, "error": f"Insufficient steady-state samples during {phase}"}
+            return {
+                "ok": False,
+                "error": (
+                    f"Insufficient steady-state samples during {phase} "
+                    f"({len(steady_samples)}/5, peak {v_peak:.2f} m/s, need >= {min_steady_v:.2f})"
+                ),
+            }
 
         filt = self._filter_steady_samples(steady_samples)
         if filt["dt_sum"] < 0.18 or filt["v_avg"] < self.MIN_STEADY_SPEED_MPS:
