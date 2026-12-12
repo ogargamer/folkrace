@@ -20,7 +20,7 @@
 // --- Per-Sensor Pins ---
 #define TOF1_CS_PIN 7
 #define TOF1_INT_PIN 6
-#define TOF1_LPN_PIN 5
+#define TOF1_LPN_PIN 8
 #define TOF1_MISO_PIN 4
 
 #define TOF2_CS_PIN 12

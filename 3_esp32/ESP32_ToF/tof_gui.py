@@ -95,7 +95,7 @@ SENSOR_META = {
         "angles_deg": [49.1, 60.4, 71.6, 82.9],
         "labels": ["Z1 (49.1°L)", "Z5 (60.4°L)", "Z9 (71.6°L)", "Z13 (82.9°L)"],
         "color": "#38BDF8",  # Sky Cyan
-        "pins": "CS: 7 | INT: 6 | LPn: 5 | MISO: 4",
+        "pins": "CS: 7 | INT: 6 | LPn: 8 | MISO: 4",
     },
     2: {
         "name": "ToF 2 • Left Front",

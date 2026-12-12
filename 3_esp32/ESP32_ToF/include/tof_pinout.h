@@ -13,7 +13,7 @@
 //   - Dedicated Per-Sensor MISO: Dynamically attached via spiAttachMISO()
 //     (Eliminates VL53L8CX breakout tri-state bus contention)
 //   - Consistent 4-Pin Quad Ordering per Sensor: [ MISO -> LPN -> INT -> CS ]
-//     * ToF 1 (Front Left) : J1 Pins 4-7   [ GPIO 4, 5, 6, 7 ]
+//     * ToF 1 (Front Left) : J1 Pins 4, 12, 6, 7 [ GPIO 4, 8, 6, 7 ]
 //     * ToF 2 (Front Right): J1 Pins 15-18 [ GPIO 9, 10, 11, 12 ]
 //     * ToF 3 (Side Left)  : J3 Pins 4-7   [ GPIO 1, 2, 42, 41 ]
 //     * ToF 4 (Side Right) : J3 Pins 8-10, 17 [ GPIO 40, 39, 38, 47 ]
@@ -32,9 +32,9 @@
 // PER-SENSOR QUAD PIN DEFINITIONS: [ MISO -> LPN -> INT -> CS ]
 // =============================================================================
 
-// --- ToF 1 (Front Left / Sensor 1) — Header J1 Pins 4 to 7 ---
+// --- ToF 1 (Front Left / Sensor 1) — Header J1 Pins 4, 12, 6, 7 ---
 #define TOF1_MISO_PIN        4    // J1 Pin 4: Dedicated MISO
-#define TOF1_LPN_PIN         5    // J1 Pin 5: Power Enable / Reset
+#define TOF1_LPN_PIN         8    // J1 Pin 12: Power Enable / Reset
 #define TOF1_INT_PIN         6    // J1 Pin 6: Data Ready Interrupt
 #define TOF1_CS_PIN          7    // J1 Pin 7: Chip Select (Active LOW)
 

@@ -55,9 +55,9 @@ ALLOCATION = {
     "TOF_SHARED_SCK":  {"gpio": 13, "dir": "OUT", "bus": "SPI_MASTER", "role": "Shared SPI Clock (Fast dv/dt Aggressor)"},
     "TOF_SHARED_MOSI": {"gpio": 14, "dir": "OUT", "bus": "SPI_MASTER", "role": "Shared SPI MOSI (Master Out)"},
 
-    # ToF 1 (Front Left / Sensor 1) — Header J1 Pins 4-7: [ MISO -> LPN -> INT -> CS ]
+    # ToF 1 (Front Left / Sensor 1) — Header J1 Pins 4, 12, 6, 7: [ MISO -> LPN -> INT -> CS ]
     "TOF1_MISO":       {"gpio": 4,  "dir": "IN",  "bus": "DEDICATED",  "role": "ToF 1 Dedicated MISO (Input)"},
-    "TOF1_LPN":        {"gpio": 5,  "dir": "OUT", "bus": "GPIO",       "role": "ToF 1 Power Enable (DC Guard Wire)"},
+    "TOF1_LPN":        {"gpio": 8,  "dir": "OUT", "bus": "GPIO",       "role": "ToF 1 Power Enable (DC Guard Wire)"},
     "TOF1_INT":        {"gpio": 6,  "dir": "IN",  "bus": "GPIO",       "role": "ToF 1 Data Ready Interrupt"},
     "TOF1_CS":         {"gpio": 7,  "dir": "OUT", "bus": "GPIO",       "role": "ToF 1 Chip Select (Active LOW)"},
 
@@ -220,7 +220,7 @@ def display_results():
         print(f"  {sig:<18} | {hpin:<17} | GPIO {item['gpio']:<4} | {item['bus']:<14} | {item['role']:<31}")
 
     # ToF 1
-    print("\n  [TOF 1 -- FRONT LEFT (HEADER J1 PINS 4-7)]")
+    print("\n  [TOF 1 -- FRONT LEFT (HEADER J1 PINS 4, 12, 6, 7)]")
     for sig in ["TOF1_MISO", "TOF1_LPN", "TOF1_INT", "TOF1_CS"]:
         item = ALLOCATION[sig]
         hpin = get_header_pin(item["gpio"])
