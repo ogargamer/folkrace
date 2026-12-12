@@ -81,6 +81,7 @@ FRONT_TOF_REBOOT_S = 0.40      # 400ms front-ToF stall before auto-rebooting ESP
 TOF_BOOT_GRACE_S = 3.0         # 3.0s grace period after connect for VL53L8CX firmware upload
 TOF_REBOOT_COOLDOWN_S = 5.0    # Minimum seconds between automatic ESP32_ToF reboots
 TOF_BOOT_REBOOT_TRIES = 2      # Reboots spent on a single front sensor that never came up (then drive degraded)
+MAX_TEXT_LINE = 2048           # Longest ASCII line from ESP32-Main held while waiting for its newline
 
 
 class BinaryStreamParser:
@@ -112,9 +113,10 @@ class BinaryStreamParser:
                                 yield ("TEXT", line)
                     except Exception:
                         pass
-                else:
+                elif self.is_tof_port or len(self.buffer) > MAX_TEXT_LINE:
                     # Keep last byte in case header split across reads
                     self.buffer = self.buffer[-1:]
+                # else: main port mid-line, keep it until the rest (and its newline) arrives
                 break
 
             if idx > 0:
