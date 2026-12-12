@@ -84,6 +84,7 @@ from ga_planner_config import (
     get_genome_class,
     generate_logical_initial_population,
     load_best_planner_genome,
+    GA_TRAINING_SCENARIOS,
     BasePlannerGenome,
     USE_TRACK2,
     USE_FIGURE8_TRACK,
@@ -128,6 +129,64 @@ SHIELD_FOCUSED_GENES: Tuple[str, ...] = (
     "shield_alt_arbitration",
     "shield_rev_confirm_frames",
 )
+
+# Short runs: few evaluations, so only the genes that decide corner speed, steering and contact
+QUICK_GENES: Tuple[str, ...] = (
+    "v_cruise_min",
+    "v_corner_factor",
+    "flow_v_corner_scale",
+    "flow_speed_blend",
+    "brake_decel_scale",
+    "blind_turn_kappa",
+    "q_cte",
+    "r_steer",
+    "r_steer_rate",
+    "shield_mid_steer_frac",
+    "shield_rev_dist_m",
+    "contact_push_s",
+    "wall_turn_room_m",
+)
+
+
+def final_check(
+    pool: ParallelWorkerPool,
+    planner: str,
+    finalists: List[Tuple[str, BasePlannerGenome]],
+    repeats: int,
+    duration_s: float,
+    scenarios: List[str],
+    controller: Optional[Any] = None,
+) -> Tuple[BasePlannerGenome, float, Dict[str, Any]]:
+    """Drives every finalist several times and returns the one with the best mean.
+
+    One run varies by about 4%, so the best single run of a search is mostly luck.
+    """
+    print(f"\n[Final Check] {len(finalists)} genomes x {repeats} runs each...", flush=True)
+    jobs = [g for _ in range(repeats) for _, g in finalists]
+    results = pool.evaluate_population(planner, jobs, duration_s, controller=controller, scenarios=scenarios)
+    if len(results) != len(jobs):
+        raise RuntimeError("final check was interrupted")
+    best = None
+    for i, (name, genome) in enumerate(finalists):
+        runs = results[i::len(finalists)]
+        fits = [fit for fit, _ in runs]
+        crashes = sum(1 for _, m in runs if m.get("crashed"))
+        mean = float(np.mean(fits))
+        scen = [sm for _, m in runs for sm in (m.get("scenario_metrics") or {}).values()]
+        dist = float(np.mean([sm["distance_m"] for sm in scen])) if scen else 0.0
+        laps = [t for sm in scen for t in sm["lap_times_s"][1:]]  # the first lap starts from standstill
+        lap_s = float(np.median(laps)) if laps else 0.0
+        print(
+            f"  {name:<16s} mean {mean:8.1f}  spread {np.std(fits):6.1f}  dist {dist:5.2f} m  "
+            f"lap {lap_s:5.2f} s  crashes {crashes}/{repeats}",
+            flush=True,
+        )
+        if best is None or mean > best[1]:
+            median_run = sorted(runs, key=lambda r: r[0])[len(runs) // 2][1]
+            best = (genome, mean, {**median_run, "check_mean": round(mean, 2), "check_runs": repeats, "check_crashes": crashes})
+            best_name = name
+    print(f"  -> Winner: {best_name}", flush=True)
+    return best
 
 
 class CMAESOptimizerAdapter:
@@ -222,6 +281,10 @@ class CMAESOptimizerAdapter:
                     self.last_candidates_u[0] = self._genome_to_u(seeds[0])
 
         return [self._u_to_genome(u) for u in self.last_candidates_u]
+
+    def mean_genome(self) -> BasePlannerGenome:
+        """Centre of the current search distribution: the estimate least affected by noisy runs."""
+        return self._u_to_genome(list(np.clip(self.es.result.xfavorite, 0.0, 1.0)))
 
     def tell(self, fitnesses: List[float]):
         """Feeds scalar fitness scores back to CMA-ES (minimizing negative fitness)."""
@@ -436,6 +499,9 @@ def run_genetic_algorithm(
     active_genes: Optional[List[str]] = None,
     save_dir: Optional[str] = None,
     fixed_duration: bool = False,
+    scenarios: Optional[List[str]] = None,
+    max_minutes: Optional[float] = None,
+    check_repeats: int = 6,
 ):
     """
     Executes the optimization pipeline (Single Planner or All Planners Interleaved).
@@ -451,10 +517,8 @@ def run_genetic_algorithm(
     best_genome_out = os.path.join(out_dir, "best_planner_genome.json")
     cma_state_default = os.path.join(out_dir, "cma_state.pkl")
 
-    track_mode_str = "Track 1 (Fwd) + Track 2 (Rev)" if use_track2 else "Track 1 (Fwd only)"
-    if use_figure8:
-        track_mode_str += " + Figure-8 (Multi-World Avg)"
-    print(f"  Track Evaluation Mode: {track_mode_str}", flush=True)
+    scenarios = list(scenarios) if scenarios else (list(GA_TRAINING_SCENARIOS) if use_track2 else ["forward"])
+    print(f"  Scenarios: {', '.join(scenarios)}{' + figure-8' if use_figure8 else ''}", flush=True)
     print(f"  Save Directory: {out_dir}", flush=True)
 
     # --------------------------------------------------------------------------
@@ -547,6 +611,9 @@ def run_genetic_algorithm(
 
     # Wall-clock tracking for adaptive duration scaling (+5s every 2h)
     opt_start_wall_time = time.time()
+    top_runs: Dict[str, List[Tuple[float, BasePlannerGenome]]] = {p: [] for p in planners_to_run}
+    seed_genomes: Dict[str, Optional[BasePlannerGenome]] = {}
+    last_gen_time_s = 0.0
     prior_elapsed_wall_s = 0.0
 
     for p in planners_to_run:
@@ -625,6 +692,8 @@ def run_genetic_algorithm(
             if not populations[p]:
                 populations[p] = initialize_population(genome_cls, pop_size, seed_genome=best_genomes[p])
 
+    seed_genomes = dict(best_genomes)
+
     # Initialize CSV Log
     if not resume or not os.path.exists(hist_csv_file):
         with open(hist_csv_file, "w", newline="", encoding="utf-8") as f:
@@ -665,6 +734,9 @@ def run_genetic_algorithm(
                 break
             if controller and controller.stop_requested:
                 print("[Optimizer] Stop requested. Previous generation saved. Closing smoothly...", flush=True)
+                break
+            if max_minutes and time.time() - opt_start_wall_time + last_gen_time_s > max_minutes * 60.0:
+                print(f"[Optimizer] Time limit of {max_minutes:.0f} min reached.", flush=True)
                 break
 
             print(f"\n================================================================================", flush=True)
@@ -712,7 +784,7 @@ def run_genetic_algorithm(
                     population_genomes=populations[p],
                     duration_s=current_eval_duration_s,
                     controller=controller,
-                    use_track2=use_track2,
+                    scenarios=scenarios,
                 )
 
                 if controller and controller.abort_requested:
@@ -730,12 +802,15 @@ def run_genetic_algorithm(
                 gen_crashes = sum(1 for m in metrics_list if m.get("crashed", False))
                 t_p_elapsed = time.time() - t_p_start
 
-                t1_m = gen_best_metrics.get("track1_metrics") or {}
-                t2_m = gen_best_metrics.get("track2_metrics") or {}
+                last_gen_time_s = t_p_elapsed
+                top_runs[p] = sorted(
+                    top_runs[p] + list(zip(fitnesses, populations[p])), key=lambda r: r[0], reverse=True
+                )[:3]
+
                 f8_m = gen_best_metrics.get("figure8_metrics") or {}
-                extra_s = ""
-                if t1_m and t2_m:
-                    extra_s += f" | T1:{t1_m.get('fitness',0):.0f} T2:{t2_m.get('fitness',0):.0f}"
+                extra_s = " | " + " ".join(
+                    f"{n}:{m['fitness']:.0f}" for n, m in (gen_best_metrics.get("scenario_metrics") or {}).items()
+                )
                 if f8_m:
                     extra_s += f" F8:{f8_m.get('fitness',0):.0f}({f8_m.get('distance_m',0):.1f}m)"
 
@@ -884,6 +959,27 @@ def run_genetic_algorithm(
                         "eval_duration_s": round(current_eval_duration_s, 1),
                     }, f, indent=2)
 
+        # Re-drive the best candidates and the seed, so that a lucky run cannot become champion
+        if check_repeats > 0 and not (controller and controller.abort_requested):
+            for p in planners_to_run:
+                finalists = [("seed", seed_genomes[p])] if seed_genomes.get(p) is not None else []
+                if cma_adapters.get(p) is not None and top_runs[p]:
+                    finalists.append(("search mean", cma_adapters[p].mean_genome()))
+                finalists += [(f"top run {k + 1}", g) for k, (_, g) in enumerate(top_runs[p])]
+                if not finalists:
+                    continue
+                best_genomes[p], best_fitnesses[p], best_metrics_map[p] = final_check(
+                    pool, p, finalists, check_repeats, eval_duration_s, scenarios, controller
+                )
+                with open(best_genome_out, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "planner": p,
+                        "fitness": round(best_fitnesses[p], 2),
+                        "metrics": best_metrics_map[p],
+                        "genes": best_genomes[p].to_dict(),
+                        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    }, f, indent=2)
+
     finally:
         # Shut down pool unconditionally
         if pool is not None:
@@ -913,13 +1009,16 @@ if __name__ == "__main__":
     parser.add_argument("--preview", action="store_true", help="Run 1 rendered 20s preview per planner in real-time Webots GUI before optimization")
     parser.add_argument("--use-best-genome", "--use-best", "--seed-from-best", dest="use_best_genome", action="store_true", help="Seed optimizer using 5_webots/optimization/ga_planner_optimizer/best_planner_genome.json instead of planner defaults")
     parser.add_argument("--seed-file", "--genome-file", dest="seed_file", type=str, default=None, help="Custom path to best genome JSON file to seed from")
-    parser.add_argument("--no-track2", dest="use_track2", action="store_false", default=USE_TRACK2, help="Disable 2nd track (opposite 1.0 m/s obstacles) evaluations, evaluating only Track 1 (1.0 m/s)")
-    parser.add_argument("--use-track2", dest="use_track2", action="store_true", help="Enable 2nd track (opposite 1.0 m/s obstacles) evaluations alongside Track 1 (1.0 m/s)")
+    parser.add_argument("--no-track2", dest="use_track2", action="store_false", default=USE_TRACK2, help="Train on the forward scenario only")
+    parser.add_argument("--use-track2", dest="use_track2", action="store_true", help="Train on all weighted scenarios (default)")
     parser.add_argument("--no-figure8", dest="use_figure8", action="store_false", default=USE_FIGURE8_TRACK, help="Disable multi-world Figure-8 track evaluations")
     parser.add_argument("--use-figure8", dest="use_figure8", action="store_true", help="Enable multi-world Figure-8 track evaluations alongside Track 1 & 2")
     parser.add_argument("--sigma0", type=float, default=CMA_SIGMA0, help="Initial CMA-ES step size in normalized [0, 1] space")
-    parser.add_argument("--active-genes", type=str, default="all", help="Gene subset to evolve: 'all', 'flow' (16 track-flow + cornering genes), or comma-separated list")
+    parser.add_argument("--active-genes", type=str, default="all", help="Gene subset to evolve: 'all', 'quick' (13 speed, steering and contact genes), 'flow' (16 track-flow + cornering genes), 'shield', or comma-separated list")
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to store checkpoint, history CSV, and best_planner_genome.json")
+    parser.add_argument("--scenarios", type=str, default=None, help="Comma-separated GA_SCENARIOS names (default: all with a weight)")
+    parser.add_argument("--max-minutes", type=float, default=None, help="Stop the search after this many minutes; the final check runs afterwards")
+    parser.add_argument("--check-repeats", type=int, default=6, help="Runs per finalist in the final check (0 = off)")
     parser.add_argument("--fixed-duration", action="store_true", help="Disable hourly eval-duration auto-scaling so fitness stays stationary across generations")
 
     args = parser.parse_args()
@@ -928,6 +1027,8 @@ if __name__ == "__main__":
     if args.active_genes and args.active_genes.lower() != "all":
         if args.active_genes.lower() == "flow":
             active_gene_list = list(FLOW_FOCUSED_GENES)
+        elif args.active_genes.lower() == "quick":
+            active_gene_list = list(QUICK_GENES)
         elif args.active_genes.lower() == "shield":
             active_gene_list = list(SHIELD_FOCUSED_GENES)
         else:
@@ -950,4 +1051,7 @@ if __name__ == "__main__":
         active_genes=active_gene_list,
         save_dir=args.save_dir,
         fixed_duration=args.fixed_duration,
+        scenarios=args.scenarios.split(",") if args.scenarios else None,
+        max_minutes=args.max_minutes,
+        check_repeats=args.check_repeats,
     )

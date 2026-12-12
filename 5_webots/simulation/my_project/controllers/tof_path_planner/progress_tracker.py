@@ -116,6 +116,32 @@ def min_wall_distance_3d(
     return math.sqrt(float(np.min(d_sq)))
 
 
+def hulls_touch(
+    pose_a: Tuple[float, float, float],
+    size_a: Tuple[float, float],
+    pose_b: Tuple[float, float, float],
+    size_b: Tuple[float, float],
+    margin: float = 0.008,
+) -> bool:
+    """True when two robot hulls (x, y, yaw) of size (width, length) are within margin of each other."""
+    dx, dy = pose_b[0] - pose_a[0], pose_b[1] - pose_a[1]
+    half_a = (0.5 * size_a[0] + margin, 0.5 * size_a[1] + margin)
+    half_b = (0.5 * size_b[0], 0.5 * size_b[1])
+    if math.hypot(dx, dy) > math.hypot(*half_a) + math.hypot(*half_b):
+        return False
+    axes = []
+    for yaw in (pose_a[2], pose_b[2]):
+        c, s = math.cos(yaw), math.sin(yaw)
+        axes.append(((c, s), (-s, c)))  # body right, body forward
+    for ux, uy in axes[0] + axes[1]:
+        reach = 0.0
+        for (w_ax, l_ax), (hw, hl) in ((axes[0], half_a), (axes[1], half_b)):
+            reach += hw * abs(w_ax[0] * ux + w_ax[1] * uy) + hl * abs(l_ax[0] * ux + l_ax[1] * uy)
+        if abs(dx * ux + dy * uy) > reach:
+            return False
+    return True
+
+
 class WebotsTrackProgressTracker:
     """
     Monotonically tracks true ground-truth progress along the racing line.
@@ -126,7 +152,7 @@ class WebotsTrackProgressTracker:
       - Reverse driving
     """
 
-    def __init__(self, traj_csv_path: str):
+    def __init__(self, traj_csv_path: str, reverse: bool = False):
         self.traj_pts = np.zeros((0, 2))
         self.dists = np.zeros(0)
         self.total_length = 14.109
@@ -142,6 +168,10 @@ class WebotsTrackProgressTracker:
                     diffs = np.diff(self.traj_pts, axis=0)
                     seg_dists = np.hypot(diffs[:, 0], diffs[:, 1])
                     self.dists = np.concatenate([[0.0], np.cumsum(seg_dists)])
+
+                if reverse:
+                    self.traj_pts = self.traj_pts[::-1].copy()
+                    self.dists = self.dists[-1] - self.dists[::-1]
 
                 if len(self.traj_pts) > 1:
                     closing_gap = float(np.hypot(self.traj_pts[0, 0] - self.traj_pts[-1, 0], self.traj_pts[0, 1] - self.traj_pts[-1, 1]))

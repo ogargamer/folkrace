@@ -28,11 +28,11 @@ POPULATION_SIZE: int = 40
 # Maximum number of generations to run
 NUM_GENERATIONS: int = 9999
 
-# Base evaluation duration per candidate in simulation seconds (30s gives 4-5 full laps for IMU track flow)
-EVALUATION_DURATION_S: float = 30.0
+# Evaluation duration per scenario in simulation seconds (25s gives about 5 laps)
+EVALUATION_DURATION_S: float = 25.0
 
 # Automatic Linear Evaluation Duration Scaling (+2.5s per wall-clock hour = +5.0s per 2 hours continuously)
-AUTO_SCALE_EVAL_DURATION: bool = True
+AUTO_SCALE_EVAL_DURATION: bool = False
 EVAL_DURATION_HOURLY_GROWTH_S: float = 2.50  # Linear seconds added per wall-clock hour (+5s every 2h)
 EVAL_DURATION_MAX_S: float = 60.0            # Maximum simulation duration ceiling
 
@@ -82,6 +82,20 @@ MOVING_OBSTACLE_NAMES: List[str] = [
     "MOVING_OBSTACLE_3",
 ]
 
+# Scenarios each candidate drives in track_racing.wbt. Opponents are ordered 400 g, 500 g, 700 g.
+#   weight:        share of the weighted average (0 = check only, never trained on)
+#   reverse_lap:   we drive the lap the other way round (right turns instead of left)
+#   opponent_dirs: +1 = along the normal lap direction, -1 = against it
+#   start_slots:   which world-file start pose each opponent takes
+GA_SCENARIOS: Dict[str, Dict[str, Any]] = {
+    "forward":      {"weight": 0.45, "reverse_lap": False, "opponent_dirs": [1, 1, 1], "start_slots": [0, 1, 2]},
+    "reverse_lap":  {"weight": 0.30, "reverse_lap": True, "opponent_dirs": [-1, -1, -1], "start_slots": [2, 1, 0]},
+    "one_oncoming": {"weight": 0.25, "reverse_lap": False, "opponent_dirs": [1, -1, 1], "start_slots": [0, 1, 2]},
+    "all_oncoming": {"weight": 0.00, "reverse_lap": False, "opponent_dirs": [-1, -1, -1], "start_slots": [0, 1, 2]},
+}
+GA_TRAINING_SCENARIOS: List[str] = [name for name, sc in GA_SCENARIOS.items() if sc["weight"] > 0.0]
+SCENARIO_MIN_SHARE: float = 0.15  # Share of the score that comes from the worst scenario
+
 # Track Origin Start Pose:
 ROBOT_START_POS: List[float] = [0.0, 0.0, 0.0275]
 ROBOT_START_ROT: List[float] = [0.0, 0.0, 1.0, -1.5707953071795862]
@@ -96,6 +110,9 @@ FITNESS_SPEED_WEIGHT: float = 30.0
 FITNESS_LAP_BONUS: float = 150.0
 FITNESS_COLLISION_PENALTY: float = 450.0
 FITNESS_STALL_PENALTY: float = 900.0
+# Small bonus for contacts after which we are still moving on; capped so that progress always decides
+FITNESS_CONTACT_WIN_BONUS: float = 40.0
+FITNESS_CONTACT_WIN_MAX: int = 8
 
 STALL_SPEED_THRESHOLD_MPS: float = 0.15
 STALL_MAX_DURATION_S: float = 1.50
@@ -114,7 +131,7 @@ FITNESS_DURATION_BONUS_MAX: float = 0.10     # Max bonus fraction (+10%) for run
 OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     # Speeds & Limits (Real-world physical wheel ceiling = 4.00 m/s from vehicle_config.json)
     ("v_cruise_max",         4.00,   4.00,   float,  4.00,   "Max straight clearing speed (m/s, real-world physical limit)"),
-    ("v_cruise_min",         1.223,   1.223,   float,  1.223,  "Min corner crawl speed (m/s)"),
+    ("v_cruise_min",         0.95,   1.45,   float,  1.223,  "Min corner crawl speed (m/s); full steering lock only grips below about 1.2 m/s"),
     # Horizon & Discretization (Fixed at N=30, dt=1/60s to match native C++ OSQP codegen & 60 Hz Pi/ToF loop)
     ("horizon_N",           30.0,   30.0,    int,   30.0,    "MPC prediction horizon steps (fixed at 30 in native QP tables)"),
     ("dt",                   0.016667, 0.016667, float, 0.016667, "MPC prediction discretization timestep (s)"),
@@ -154,7 +171,7 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     ("steer_deadband_rad",   0.000,  0.005,  float,  0.002,  "Steering error deadband (rad) for sensor noise quieting"),
     # Stuck & Emergency Recovery
     ("recovery_clearance_exit_m", 0.25, 0.25, float, 0.25,   "Front clearance threshold (m) to conclude reverse and center steering"),
-    ("recovery_steer_angle_rad",0.5623, 0.5623, float, 0.5623, "Recovery pivot steering angle (rad)"),
+    ("recovery_steer_angle_rad",0.572468, 0.572468, float, 0.572468, "Recovery pivot steering angle (rad), full lock"),
     ("recovery_arc_lookahead_m",0.10, 0.15,  float,  0.139,  "Kinematic escape arc lookahead length (m) on costmap"),
     # Track-Aware Cornering & Corridor Flow (4-Robot Validated SL-MPC Extensions; Neutral Defaults = Baseline)
     ("use_corridor_flow",        0.00,   1.00,    int,   0.0,   "Enable corridor-aware blockage and narrow-gap speed flow (0=baseline, 1=flow)"),
@@ -190,6 +207,9 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     ("shield_rev_dist_m",         0.14,   0.32,  float,  0.22,   "Forward clearance (m) below which all-blocked can reverse"),
     ("shield_alt_arbitration",    0.00,   1.00,    int,  1.00,   "Prefer shield-safer solver in dual-path arbitration (0/1)"),
     ("shield_rev_confirm_frames", 1.00,   4.00,    int,  2.00,   "Consecutive reverse frames required when f_tof >= 0.24m"),
+    # Contact
+    ("contact_push_s",            0.00,   0.40,  float,  0.00,   "Time (s) to keep driving into something while still moving, before reversing"),
+    ("wall_turn_room_m",          0.15,   0.45,  float,  0.40,   "Room (m) left in front of a wall or robot when braking for it"),
 ]
 
 
@@ -238,7 +258,7 @@ class BasePlannerGenome:
                 val = int(round(val))
             elif vtype is float:
                 if min_v == max_v:
-                    # Preserve full precision for fixed physical constants (e.g. dt=0.016667, recovery_steer=0.5623)
+                    # Preserve full precision for fixed physical constants (e.g. dt=0.016667, recovery_steer=0.572468)
                     val = float(min_v)
                 else:
                     val = round(float(val), 3)
@@ -318,7 +338,7 @@ def generate_logical_initial_population(
             "w_gap_clear": 5.00,
             "aggr_dist_far_m": 2.30, "aggr_dist_close_m": 1.00, "aggr_min_scale": 0.72,
             "steer_deadband_rad": 0.002,
-            "recovery_clearance_exit_m": 0.25, "recovery_steer_angle_rad": 0.5623,
+            "recovery_clearance_exit_m": 0.25, "recovery_steer_angle_rad": 0.572468,
             "recovery_arc_lookahead_m": 0.13,
         },
         # 1. High-Momentum Apex Striker
@@ -338,7 +358,7 @@ def generate_logical_initial_population(
             "w_gap_clear": 6.00,
             "aggr_dist_far_m": 2.30, "aggr_dist_close_m": 1.10, "aggr_min_scale": 0.75,
             "steer_deadband_rad": 0.002,
-            "recovery_clearance_exit_m": 0.25, "recovery_steer_angle_rad": 0.5623,
+            "recovery_clearance_exit_m": 0.25, "recovery_steer_angle_rad": 0.572468,
             "recovery_arc_lookahead_m": 0.12,
         },
         # 2. Safe High-Clearance Sentinel
@@ -358,7 +378,7 @@ def generate_logical_initial_population(
             "w_gap_clear": 4.00,
             "aggr_dist_far_m": 2.30, "aggr_dist_close_m": 1.20, "aggr_min_scale": 0.80,
             "steer_deadband_rad": 0.003,
-            "recovery_clearance_exit_m": 0.25, "recovery_steer_angle_rad": 0.5623,
+            "recovery_clearance_exit_m": 0.25, "recovery_steer_angle_rad": 0.572468,
             "recovery_arc_lookahead_m": 0.15,
         },
     ]
@@ -399,6 +419,16 @@ def generate_logical_initial_population(
 def compute_efficiency_multiplier(gene_dict: Optional[Dict[str, Any]]) -> float:
     """SL-MPC uses constant-time native C++ OSQP solves; multiplier is normalized."""
     return 1.0
+
+
+def combine_scenario_fitness(fitness_by_name: Dict[str, float]) -> float:
+    """Weighted average over the scenarios driven, plus a share for the worst one."""
+    weights = {n: float(GA_SCENARIOS[n]["weight"]) for n in fitness_by_name}
+    total = sum(weights.values())
+    if total <= 0.0:  # check-only scenarios
+        return float(np.mean(list(fitness_by_name.values())))
+    avg = sum(weights[n] * f for n, f in fitness_by_name.items()) / total
+    return (1.0 - SCENARIO_MIN_SHARE) * avg + SCENARIO_MIN_SHARE * min(fitness_by_name.values())
 
 
 SPEED_PHYSICAL_MAX_MPS: float = 4.00
@@ -446,10 +476,13 @@ def compute_scalar_fitness(
     effective_dist_m = dist_m * norm_scale
     effective_laps = laps * norm_scale
 
+    contact_wins = min(FITNESS_CONTACT_WIN_MAX, int(metrics.get("contact_wins", 0)))
+
     base_score = (
         (effective_dist_m * FITNESS_PROGRESS_WEIGHT)
         + (mean_speed * FITNESS_SPEED_WEIGHT)
         + (effective_laps * FITNESS_LAP_BONUS)
+        + (contact_wins * FITNESS_CONTACT_WIN_BONUS)
     )
 
     if crashed:

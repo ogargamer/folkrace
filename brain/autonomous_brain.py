@@ -292,6 +292,7 @@ class AutonomousBrain:
         self.v_cruise_min = V_MIN_CRUISE
         self.v_cruise_max = V_MAX_CRUISE
         self.shield_rev_confirm_frames = max(1, int(SHIELD_REV_CONFIRM_FRAMES))
+        self.max_steer_rad = MAX_STEERING_RAD
 
         # 4. Internal State Memories
         self.step_counter = 0
@@ -304,6 +305,9 @@ class AutonomousBrain:
         self._shield_rev_streak = 0
         self._post_recovery_grace_s = 0.0
         self._gap_side_mem = 0.0  # +1 = planner's gap was left, -1 = right
+        self.wall_turn_room_m = WALL_TURN_ROOM_M
+        self.contact_push_s = 0.0  # how long to keep driving into something before reversing
+        self._push_time_s = 0.0
         self._firm_braking = False
         self._brake_hold_speed = 0.0
         self._brake_hold_frames = 0
@@ -343,6 +347,11 @@ class AutonomousBrain:
         self.steer_deadband = float(genes.get("steer_deadband_rad", 0.002))
         self.v_cruise_min = float(genes.get("v_cruise_min", V_MIN_CRUISE))
         self.v_cruise_max = float(genes.get("v_cruise_max", V_MAX_CRUISE))
+        self.wall_turn_room_m = float(genes.get("wall_turn_room_m", WALL_TURN_ROOM_M))
+        # A genome may lock less than the chassis limit, so it can be swapped without a rebuild
+        self.max_steer_rad = max(0.30, min(MAX_STEERING_RAD, float(genes.get("max_steering_rad", MAX_STEERING_RAD))))
+        self.contact_push_s = float(genes.get("contact_push_s", 0.0))
+        self._push_time_s = 0.0
 
         self.flow_outer_setup_bias = float(genes.get("flow_outer_setup_bias", FLOW_OUTER_SETUP_BIAS))
         self.flow_apex_bias = float(genes.get("flow_apex_bias", FLOW_APEX_BIAS))
@@ -452,7 +461,7 @@ class AutonomousBrain:
         )
         self.planner.costmap = self.costmap
 
-        rec_steer = min(MAX_STEERING_RAD, float(genes.get("recovery_steer_angle_rad", RECOVERY_STEER_ANGLE_RAD)))
+        rec_steer = min(self.max_steer_rad, float(genes.get("recovery_steer_angle_rad", RECOVERY_STEER_ANGLE_RAD)))
         r_min_turn = WHEELBASE / max(0.01, math.tan(abs(rec_steer)))
         rec_speed = min(RECOVERY_REVERSE_SPEED_MPS, float(math.sqrt(max(0.01, self.mu_val * 9.81 * r_min_turn))))
         if "recovery_reverse_speed" in genes:
@@ -533,7 +542,7 @@ class AutonomousBrain:
         v = max(0.0, v)
         r_turn = max(R_MIN_TURN, WALL_TURN_RADIUS_M)
         v_turn = max(self.v_cruise_min, math.sqrt(0.90 * self.mu_val * GRAVITY_G * r_turn))
-        room = max(0.0, d_free - WALL_TURN_ROOM_M - v * WALL_BRAKE_LAG_S)
+        room = max(0.0, d_free - self.wall_turn_room_m - v * WALL_BRAKE_LAG_S)
         need = (v * v - v_turn * v_turn) / (2.0 * max(0.05, room))
         self._firm_braking = need >= WALL_BRAKE_FIRM_DECEL
 
@@ -583,6 +592,7 @@ class AutonomousBrain:
         self._shield_rev_streak = 0
         self._post_recovery_grace_s = 0.0
         self._gap_side_mem = 0.0  # +1 = planner's gap was left, -1 = right
+        self._push_time_s = 0.0
         self._firm_braking = False
         self._brake_hold_speed = 0.0
         self._brake_hold_frames = 0
@@ -913,7 +923,18 @@ class AutonomousBrain:
             else self.watchdog.get_reverse_breadcrumb_yaw(nav_pose[0], nav_pose[1], nav_pose[2])
         )
 
-        if (shield_reverse or is_wall_contact or is_stall) and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
+        wants_reverse = shield_reverse or is_wall_contact or is_stall
+        if self.contact_push_s > 0.0:
+            if wants_reverse and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
+                # A light robot gives way when pushed, a wall stops the car: push on only while it still moves
+                self._push_time_s += dt
+                if self._push_time_s <= self.contact_push_s and v_est > 0.25 and not is_stall:
+                    wants_reverse = False
+                    raw_target_speed = max(raw_target_speed, self.v_cruise_min)
+            elif min_fwd_dist > 0.25:
+                self._push_time_s = 0.0
+
+        if wants_reverse and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
             open_front_stall = bool(is_vel_stall and not shield_reverse and not is_wall_contact and min_fwd_dist >= 0.25)
             _arc_cl = self.recovery_manager.evaluate_costmap_escape_arcs(hazard_mask, self.costmap)
             _is_l_pin, _is_r_pin = self.recovery_manager.evaluate_pinned_state(hazard_mask, self.costmap, clean_tofs)
@@ -995,7 +1016,7 @@ class AutonomousBrain:
             is_shield_active = bool(_shield_cur.get("active", False)) and (v_est >= 0.15 or raw_shield_reverse)
 
             if is_shield_active:
-                self.active_steer = max(-MAX_STEERING_RAD, min(MAX_STEERING_RAD, target_steer))
+                self.active_steer = max(-self.max_steer_rad, min(self.max_steer_rad, target_steer))
                 c_name = _shield_cur.get("chosen_name", "ACTIVE").replace("_", " ").upper()
                 self.mode_desc = f"SHIELD_{c_name}"
             else:
@@ -1020,8 +1041,8 @@ class AutonomousBrain:
 
                 steer_aggressiveness = float(max(0.10, min(1.0, dist_scale * err_scale)))
                 self.active_steer = max(
-                    -MAX_STEERING_RAD,
-                    min(MAX_STEERING_RAD, self.active_steer + steer_aggressiveness * steer_delta),
+                    -self.max_steer_rad,
+                    min(self.max_steer_rad, self.active_steer + steer_aggressiveness * steer_delta),
                 )
                 self.mode_desc = "SL_MPC"
 

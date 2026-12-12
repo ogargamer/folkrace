@@ -192,6 +192,11 @@ class LatencyQueue:
     def reset(self, default_val: Any) -> None:
         self.queue = collections.deque([copy.deepcopy(default_val) for _ in range(self.steps)])
 
+# Grip the planner assumes in the simulator: the tyre friction of the Webots worlds (coulombFriction),
+# which never changes. The real car keeps TIRE_MU = 1.0 and lets the estimator lower it as the tyres
+# collect dust (see TRACTION_EST_MU_CLEAN in brain/planner_config.py).
+SIM_TIRE_MU = 0.8
+
 
 class FolkraceVehicle:
     """
@@ -362,6 +367,7 @@ class FolkraceVehicle:
 
         # 3. Core Perception & Autonomous Trajectory Planner (Shared Brain)
         self.brain = AutonomousBrain(genes=genes, disable_alt_solver=disable_alt_solver)
+        self._apply_sim_grip()
 
         # Expose sub-modules for backwards compatibility & telemetry
         self.costmap = self.brain.costmap
@@ -470,12 +476,20 @@ class FolkraceVehicle:
         if genes:
             self.configure(genes)
 
+    def _apply_sim_grip(self) -> None:
+        """Makes the planner assume the simulator's grip. Needed after every brain.configure()."""
+        estimator = self.brain.traction_estimator
+        estimator.mu_clean = estimator.mu_max = SIM_TIRE_MU
+        self.brain.base_mu = SIM_TIRE_MU
+        self.brain.reset_traction_estimator()
+
     def configure(self, genes: Dict[str, Any]) -> None:
         """Dynamically applies genome parameters to all vehicle subsystems."""
         if not genes:
             return
 
         self.brain.configure(genes)
+        self._apply_sim_grip()
 
         self.costmap = self.brain.costmap
         self.gap_scout = self.brain.gap_scout

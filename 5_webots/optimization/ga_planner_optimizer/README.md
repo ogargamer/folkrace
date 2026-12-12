@@ -34,25 +34,40 @@ python plot_ga_results.py
 
 All GA hyperparameters, worker allocations, evaluation horizons, and path planner gene tables are centralized in [ga_planner_config.py](file:///c:/Users/nurmi/Documents/Folkrace/5_5_webots/optimization/ga_planner_optimizer/ga_planner_config.py).
 
-### Core GA Hyperparameters
-- `NUM_CPU_CORES`: Number of parallel Webots instances running across CPU cores (default: auto-detect physical/logical cores).
-- `POPULATION_SIZE`: Number of candidate chromosomes evaluated per generation (default: 24).
-- `NUM_GENERATIONS`: Maximum optimization generations (default: 30).
-- `EVALUATION_DURATION_S`: Simulation evaluation duration per candidate (strictly 20.0 seconds).
-- `ACTIVE_PLANNER`: `"OPTION_1_BVP"`, `"OPTION_2_SL_MPC"`, or `"OPTION_3_SEPTIC"`.
-- `CROSSOVER_RATE`: Arithmetic blend crossover probability (default: 0.80).
-- `MUTATION_RATE`: Gene mutation probability (default: 0.18).
-- `ELITISM_COUNT`: Number of top elite candidates preserved untouched (default: 2).
+### Scenarios (`GA_SCENARIOS`)
+Every candidate drives each scenario with a weight above 0. Score = 85% weighted average + 15% worst scenario.
 
-### Moving Obstacle Reverse Motion
-- `ENABLE_MOVING_OBSTACLES = True`
-- `MOVING_OBSTACLE_SPEED_MPS = 0.50`
-- Obstacles travel **against the robot heading** along the track racing line (`cyan_champion_trajectory.csv`) at 0.50 m/s. The racing line is used solely for moving obstacles, not for path planners.
+| Scenario | Weight | What happens |
+|---|---|---|
+| `forward` | 45% | Normal lap (left turns), all opponents going our way |
+| `reverse_lap` | 30% | The same track driven the other way (right turns) |
+| `one_oncoming` | 25% | Normal lap, the 500 g robot comes towards us |
+| `all_oncoming` | check only | All three come towards us |
 
-### 20-Second Distance Fitness Function
-- Fitness = `(distance_m * 100.0) + (mean_speed_mps * 25.0) + (laps_completed * 1500.0)`
-- Hard Penalty on Crash: `-5000.0`
-- Hard Penalty on Stall (`v < 0.15 m/s` for `> 1.5 s`): `-3000.0`
+### Opponents (`track_racing.wbt`, `OPPONENT_PROFILES` in `tof_path_planner.py`)
+
+| Robot | Size (W x L) | Average speed |
+|---|---|---|
+| 400 g | 120 x 165 mm | about 2.7 m/s, as fast as it can go |
+| 500 g | 135 x 185 mm | about 2.3 m/s |
+| 700 g | 150 x 203 mm | about 0.8 m/s |
+
+Their genes are in `data/opponent_genome.json`. The optimizer never writes that file, so the opponents do not change during a run.
+
+### Tyre grip
+The simulator's planner assumes 0.8 (`SIM_TIRE_MU` in `vehicle_harness.py`), the same as the Webots floor, which never changes. The real car starts from 1.0 and the grip estimator lowers it as the tyres get dusty. The `mu_friction` gene has no effect in either case.
+
+### Fitness
+Distance, speed and laps, normalized to 25 s. A wall crash costs 450 and ends the run, a stall costs 900. Each contact after which we are at least 0.35 m further half a second later gives 40, up to 8 per run.
+
+### Noise and the final check
+One run of the same genome varies by about 4%. After the search, the seed, the centre of the search and the three best runs are each driven `--check-repeats` times, and the best mean becomes `best_planner_genome.json`.
+
+### Short run (about 30 minutes)
+```bash
+python ga_optimizer.py --use-best-genome --active-genes quick --pop-size 20 --duration 20 --sigma0 0.15 --scenarios forward,reverse_lap --max-minutes 22 --save-dir <folder>
+```
+With `--save-dir` the live genome is not touched. On the 5800H laptop 10 workers simulate about 4 s per real second; more workers do not help.
 
 ---
 
@@ -65,7 +80,8 @@ All GA hyperparameters, worker allocations, evaluation horizons, and path planne
 ├── ga_evaluator.py              # Headless Webots worker pool manager
 ├── test_ga_optimizer_offline.py # Offline verification tests
 └── data/
-    └── cyan_champion_trajectory.csv # Racing line for moving obstacles
+    ├── cyan_champion_trajectory.csv # Racing line used to measure progress
+    └── opponent_genome.json         # Frozen genes for the opponent robots
 ```
 
 ---

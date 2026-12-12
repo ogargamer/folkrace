@@ -10,12 +10,16 @@
 import json
 import math
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
+
+from progress_tracker import hulls_touch
 
 CURR_DIR = os.path.dirname(os.path.abspath(__file__))
 CONTROLLERS_DIR = os.path.dirname(CURR_DIR)
 MY_PROJECT_DIR = os.path.dirname(CONTROLLERS_DIR)
+
+OWN_HULL_M = (0.15, 0.203)  # our width and length, the defaults in only_front_tofs.proto
 
 
 class ReverseObstacleEngine:
@@ -141,6 +145,10 @@ class MovingObstacleManager:
                         "spawn_pos": spawn_pos,
                         "spawn_rot": spawn_rot,
                         "wheel_nodes": wheel_nodes,
+                        "hull": (
+                            float(node.getField("hullWidth").getSFFloat()),
+                            float(node.getField("hullLength").getSFFloat()),
+                        ),
                     })
                 elif trans_field is not None:
                     self.obs_nodes.append(trans_field)
@@ -203,16 +211,26 @@ class MovingObstacleManager:
             except Exception:
                 pass
 
-    def reset(self) -> None:
+    def reset(
+        self,
+        directions: Optional[Sequence[int]] = None,
+        start_slots: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Puts the opponents back on the track.
+
+        directions: +1/-1 per opponent, defaults to the common direction.
+        start_slots: which world-file start pose each opponent takes, defaults to its own.
+        """
         if self.is_physical_robots:
             self._reset_counter += 1
             speed_scale = max(0.2, min(1.5, float(self._speed_mps)))
             for idx, opp in enumerate(self.opponent_robots):
-                is_rev = (self.direction < 0)
+                is_rev = ((directions[idx] if directions else self.direction) < 0)
+                slot = self.opponent_robots[start_slots[idx]] if start_slots else opp
                 try:
-                    opp["trans"].setSFVec3f(list(opp["spawn_pos"]))
+                    opp["trans"].setSFVec3f(list(slot["spawn_pos"]))
                     if opp["rot"] is not None:
-                        rot = list(opp["spawn_rot"])
+                        rot = list(slot["spawn_rot"])
                         if is_rev:
                             yaw = float(rot[3]) * (1.0 if rot[2] >= 0.0 else -1.0)
                             yaw_rev = math.atan2(math.sin(yaw + math.pi), math.cos(yaw + math.pi))
@@ -247,6 +265,18 @@ class MovingObstacleManager:
             for k, field in enumerate(self.obs_nodes):
                 ox, oy = self.engine.get_position_at_s(self.current_s[k])
                 field.setSFVec3f([float(ox), float(oy), self.elevation_z])
+
+    def touches_opponent(self, pose: Tuple[float, float, float]) -> bool:
+        """True when our hull at (x, y, yaw) touches any opponent's hull."""
+        for opp in self.opponent_robots:
+            pos = opp["trans"].getSFVec3f()
+            if math.hypot(pos[0] - pose[0], pos[1] - pose[1]) > 0.27:
+                continue
+            rot = opp["rot"].getSFRotation()
+            yaw = float(rot[3]) * (1.0 if rot[2] >= 0.0 else -1.0)
+            if hulls_touch(pose, OWN_HULL_M, (float(pos[0]), float(pos[1]), yaw), opp["hull"]):
+                return True
+        return False
 
     def update(self, sim_time_s: float) -> List[Tuple[float, float]]:
         if self.is_physical_robots:

@@ -339,6 +339,8 @@ RAMP_HOLD_TIME_S: float = 0.30          # Hold latch duration (s) across ramp ap
 
 TRACTION_EST_ENABLED: bool = True
 TRACTION_EST_SHADOW_MODE: bool = os.environ.get("TRACTION_EST_SHADOW_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+# Real car: start from 1.0 (clean tyres) and let the estimator lower it as the tyres get dusty. The Webots
+# simulator has constant grip and overrides this with SIM_TIRE_MU = 0.8 (vehicle_harness.py).
 TRACTION_EST_MU_CLEAN: float = TIRE_MU       # Starting grip estimate = vehicle_config.json tire_mu (drops on slip/dust, climbs on clean high-g cornering)
 TRACTION_EST_MU_MIN: float = 0.60            # Lower bound on dusty floor grip estimate
 TRACTION_EST_MU_MAX: float = 1.05            # Upper bound on clean tire grip estimate

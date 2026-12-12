@@ -60,6 +60,7 @@ from ga_planner_config import (
     get_genome_class,
     BasePlannerGenome,
     USE_TRACK2,
+    GA_TRAINING_SCENARIOS,
     USE_FIGURE8_TRACK,
     FIGURE8_EVAL_DURATION_S,
 )
@@ -257,6 +258,7 @@ class HeadlessWebotsWorker:
         duration_s: float = EVALUATION_DURATION_S,
         use_track2: bool = USE_TRACK2,
         park_opponents: bool = False,
+        scenarios: Optional[List[str]] = None,
     ) -> Tuple[float, Dict[str, Any]]:
         """Sends candidate genome to Webots supervisor and receives 20s run metrics."""
         fallback_metrics = {
@@ -288,6 +290,7 @@ class HeadlessWebotsWorker:
                     "duration_s": duration_s,
                     "use_track2": use_track2,
                     "park_opponents": bool(park_opponents),
+                    "scenarios": scenarios,
                 }) + "\n"
 
                 s.sendall(req.encode("utf-8"))
@@ -433,7 +436,7 @@ class ParallelWorkerPool:
         population_genomes: List[BasePlannerGenome],
         duration_s: float = EVALUATION_DURATION_S,
         controller: Optional[any] = None,
-        use_track2: bool = USE_TRACK2,
+        scenarios: Optional[List[str]] = None,
         fig8_duration_s: float = FIGURE8_EVAL_DURATION_S,
     ) -> List[Tuple[float, Dict[str, Any]]]:
         """Evaluates an entire generation of candidate genomes in parallel across all active worlds."""
@@ -464,7 +467,9 @@ class ParallelWorkerPool:
                 return ("main", cand_idx, -5000.0, {"crashed": True, "aborted": True})
             worker = worker_q.get()
             try:
-                fitness, metrics = worker.evaluate(planner_name, genome.to_dict(), duration_s, use_track2=use_track2)
+                fitness, metrics = worker.evaluate(
+                    planner_name, genome.to_dict(), duration_s, scenarios=scenarios or GA_TRAINING_SCENARIOS
+                )
                 return ("main", cand_idx, fitness, metrics)
             finally:
                 worker_q.put(worker)
@@ -515,19 +520,7 @@ class ParallelWorkerPool:
             fit_main, m_main = mr
             if run_fig8 and fig8_results[idx] is not None:
                 fit_f8, m_f8 = fig8_results[idx]
-                m_t1 = m_main.get("track1_metrics") or m_main
-                m_t2 = m_main.get("track2_metrics")
-                f1 = float(m_t1.get("fitness", fit_main))
-                if m_t2 is not None:
-                    f2 = float(m_t2.get("fitness", fit_main))
-                    # Smart multi-scenario averaging: primary weight on realistic forward-traffic racing
-                    # (48% Track 1 fwd + 30% Figure-8 fwd) + 22% extreme wrong-way stress test (Track 2)
-                    # + 15% min-floor so wrong-way resilience can never collapse without hijacking forward pace
-                    avg_all = 0.48 * f1 + 0.22 * f2 + 0.30 * float(fit_f8)
-                    comp_fit = round(0.85 * avg_all + 0.15 * min(f1, f2, float(fit_f8)), 2)
-                else:
-                    avg_all = 0.58 * f1 + 0.42 * float(fit_f8)
-                    comp_fit = round(0.85 * avg_all + 0.15 * min(f1, float(fit_f8)), 2)
+                comp_fit = round(0.85 * (0.70 * fit_main + 0.30 * float(fit_f8)) + 0.15 * min(fit_main, float(fit_f8)), 2)
                 m_out = dict(m_main)
                 m_out["figure8_metrics"] = m_f8
                 m_out["fitness"] = comp_fit

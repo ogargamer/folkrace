@@ -12,7 +12,7 @@ WorldInfo {
   ]
   title "Folkrace Track World"
   basicTimeStep 8.333333
-  optimalThreadCount 4
+  optimalThreadCount 1
   contactProperties [
     ContactProperties {
       material1 "tire"
@@ -327,47 +327,51 @@ only_front_tofs {
   supervisor TRUE
 }
 DEF MOVING_OBSTACLE only_front_tofs {
-  translation 3.174 1.779 0.0275
-  rotation 0 0 1 -0.8356
-  name "opponent_fast_light"
+  translation -0.8 2.65 0.0275
+  rotation 0 0 1 2.5112
+  name "opponent_400g"
   controller "tof_path_planner"
   controllerArgs [
-    "opponent_fast_light"
+    "opponent_400g"
   ]
   supervisor FALSE
   bodyMass 0.24
   wheelMass 0.04
-  motorMaxTorque 0.14
-  motorMaxVel 125.0
+  motorMaxTorque 0.3
+  motorMaxVel 145.45
+  hullWidth 0.12
+  hullLength 0.165
   badgeColor 1.0 0.35 0.10
 }
 DEF MOVING_OBSTACLE_2 only_front_tofs {
   translation 2.382 3.65 0.0275
   rotation 0 0 1 1.5901
-  name "opponent_reactive_light"
+  name "opponent_500g"
   controller "tof_path_planner"
   controllerArgs [
-    "opponent_reactive_light"
+    "opponent_500g"
   ]
   supervisor FALSE
-  bodyMass 0.22
-  wheelMass 0.04
-  motorMaxTorque 0.12
-  motorMaxVel 105.0
+  bodyMass 0.3
+  wheelMass 0.05
+  motorMaxTorque 0.3
+  motorMaxVel 145.45
+  hullWidth 0.135
+  hullLength 0.185
   badgeColor 1.0 0.85 0.10
 }
 DEF MOVING_OBSTACLE_3 only_front_tofs {
-  translation -0.8 2.65 0.0275
-  rotation 0 0 1 2.5112
-  name "opponent_heavy_tank"
+  translation 3.174 1.779 0.0275
+  rotation 0 0 1 -0.8356
+  name "opponent_700g"
   controller "tof_path_planner"
   controllerArgs [
-    "opponent_heavy_tank"
+    "opponent_700g"
   ]
   supervisor FALSE
-  bodyMass 0.6
-  wheelMass 0.1
+  bodyMass 0.42
+  wheelMass 0.07
   motorMaxTorque 0.3
-  motorMaxVel 65.0
+  motorMaxVel 145.45
   badgeColor 0.8 0.15 0.95
 }
