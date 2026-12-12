@@ -442,6 +442,7 @@ def sync_pi_stack(host: str = "robot"):
         os.path.join(PI4_DIR, "run_folkrace_system.py"),
         os.path.join(PI4_DIR, "tof_latency_compensator.py"),
         os.path.join(PI4_DIR, "web_debug_gui.html"),
+        os.path.join(PI4_DIR, "web_phone.html"),
         os.path.join(PI4_DIR, "mcu_telemetry_protocol.py"),
         os.path.join(PI4_DIR, "mcu_uart_bridge.py"),
     ]
@@ -487,6 +488,7 @@ def launch_tactical_gui(base_url: str, prefer_app_window: bool = True):
     app window mode (--app=http://...) for a borderless native application window
     without browser tabs or URL bars. Falls back to default web browser.
     """
+    print(f"[Launcher] Phone start/stop page: {base_url}/phone")
     if prefer_app_window:
         candidates = [
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",

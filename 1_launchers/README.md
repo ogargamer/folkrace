@@ -51,6 +51,7 @@ python 1_launchers/4_pi4_debug_studio.py
 python 1_launchers/5_local_flight_replay.py
 ```
 * Auto-detects the Pi 4 (`robot`), opens Web Tactical Mission Control (`http://<pi>:8080`), and supports flight log downloads and offline 60 Hz scrubbing.
+* Phone start/stop: open `http://<pi-ip>:8080/phone` (the launcher prints the exact address). Start runs a 5 s countdown on the Pi; Stop cancels it or brakes the car. The phone that provides the hotspot works too.
 
 ### Benchmarking Quad VL53L8CX ToF Array:
 ```bash

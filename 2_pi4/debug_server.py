@@ -70,11 +70,21 @@ PLANNER_CMD_UDP_PORT = int(os.environ.get("PLANNER_CMD_UDP_PORT", 9878))
 HOST_BIND = "0.0.0.0"
 
 HTML_PATH = os.path.join(CURR_DIR, "web_debug_gui.html")
+PHONE_HTML_PATH = os.path.join(CURR_DIR, "web_phone.html")
 SERVO_TRIM_CFG_PATH = os.path.join(CURR_DIR, "servo_trim.json")
 BASE_SERVO_NEUTRAL_US = float(_CFG_SERVO_NEUTRAL_US)
 SERVO_MOUNT_NEUTRAL_US = 1510.0  # Servo's own mid position, for mounting the horn
 SERVO_PULSE_MIN_US = 500.0
 SERVO_PULSE_MAX_US = 2500.0
+START_DELAY_S = 5.0        # Phone Start: countdown on the Pi before the planner is started
+RUN_LINK_FRESH_S = 1.5     # Planner heartbeat is 2 Hz; a link is "ready" if it was OK this recently
+# Dashboard commands that cancel a pending phone countdown
+COUNTDOWN_CANCEL_ACTIONS = frozenset((
+    "motors", "estop", "reset", "reconnect", "reset_ports", "planner", "new_session_reset_flow",
+    "speed", "steer", "steer_lock", "pulse", "servo_hold_neutral", "bench", "calib", "calib_all", "dfu", "raw",
+    "auto_servo_center", "auto_servo_center_stop",
+    "auto_steering_cal", "auto_steering_retune", "auto_steering_cal_stop",
+))
 
 
 def send_mcu_cmd(cmd_bytes: bytes) -> bool:
@@ -104,6 +114,19 @@ def send_planner_cmd(cmd_bytes: bytes) -> bool:
 class DebugServerState:
     def __init__(self):
         self.lock = threading.Lock()
+        # Serializes start/stop/countdown so a Stop can never be overtaken by an expiring countdown.
+        # Always taken before self.lock, never while holding it.
+        self.run_lock = threading.RLock()
+        # Changes on every start/stop/cancel. A phone Start must carry the current value, so one that
+        # was stuck on a bad link and arrives after a Stop is rejected.
+        self.run_token: int = int(time.time() * 1000)
+        self.countdown_deadline: Optional[float] = None
+        self.run_message: str = ""
+        self._run_cmd_t: float = 0.0
+        self._planner_seen_t: float = 0.0
+        self._planner_reported_running: bool = False
+        self._planner_reported_mode: str = ""
+        self._link_ok_t: Dict[str, float] = {}
         self.fake_data_active: bool = False
         self.planner_running: bool = False
         self._bench_t0: float = time.time()
@@ -207,6 +230,152 @@ class DebugServerState:
             snap["planner_running"] = self.planner_running
             snap["_pkt_age_s"] = round(time.time() - self.last_pkt_time, 3) if self.last_pkt_time > 0 else 999.0
             return snap
+
+    # ------------------------------------------------------------------ #
+    # Autonomous run control (dashboard toggle + phone start/stop)
+    # ------------------------------------------------------------------ #
+    def set_planner_run(self, enable: bool) -> bool:
+        """Starts or stops the planner now and drops any pending countdown."""
+        with self.run_lock:
+            self.run_token += 1
+            self.countdown_deadline = None
+            self.run_message = ""
+            with self.lock:
+                planner_active = (time.time() - self.last_planner_pkt_time <= 1.0)
+            ok = send_planner_cmd(b"START\n" if enable else b"STOP\n")
+            if enable:
+                ok = send_mcu_cmd(b"E\n") and send_mcu_cmd(b"MOTORS\n") and ok
+            elif not planner_active:
+                ok = send_mcu_cmd(b"ESTOP\n") and send_mcu_cmd(b"RESET\n") and ok
+            # else: the path planner brakes actively for 2.0s before disabling the motor drivers
+            self._run_cmd_t = time.monotonic()
+
+            with self.lock:
+                self.planner_running = enable
+                pkt = self.latest_pkt
+                pkt["planner_running"] = enable
+                if not isinstance(pkt.get("flags"), dict):
+                    pkt["flags"] = {}
+                pkt["flags"]["planner_running"] = enable
+                pkt["mode"] = "DRIVE" if enable else ("BRAKING" if planner_active else "STOPPED")
+                if not enable:
+                    pkt["v_cmd"] = 0.0
+                    pkt["steer_cmd_deg"] = 0.0
+                    pkt["best_line"] = []
+                    pkt["candidate_lines"] = []
+                    pkt["guide_line"] = []
+                self.invalidate_caches()
+            return ok
+
+    def note_run_telemetry(self, pkt: Dict[str, Any], is_planner: bool) -> None:
+        """Tracks planner state and link health from raw packets (latest_pkt mixes both sources)."""
+        now = time.monotonic()
+        if is_planner:
+            self._planner_reported_running = bool(pkt.get("planner_running", False))
+            self._planner_reported_mode = str(pkt.get("mode") or "")
+            self._planner_seen_t = now
+            return
+        flags = pkt.get("flags") if isinstance(pkt.get("flags"), dict) else {}
+        if pkt.get("mcu_main_connected"):
+            self._link_ok_t["main"] = now
+            if flags.get("stm32_front") or flags.get("stm32_rear"):
+                self._link_ok_t["stm32"] = now
+        if pkt.get("tof_front_ok"):
+            self._link_ok_t["tof"] = now
+
+    def run_blockers(self) -> List[str]:
+        """Reasons the car cannot start driving right now (same links the planner requires)."""
+        now = time.monotonic()
+        out = []
+        if self._planner_seen_t <= 0.0 or now - self._planner_seen_t > RUN_LINK_FRESH_S:
+            out.append("Planner not running")
+        for key, label in (("main", "ESP32 Main offline"), ("stm32", "Motor boards offline"), ("tof", "Front ToF offline")):
+            seen = self._link_ok_t.get(key)
+            if seen is None or now - seen > RUN_LINK_FRESH_S:
+                out.append(label)
+        if self.auto_servo_center.is_running() or self.auto_steering_cal.is_running():
+            out.append("Calibration running")
+        return out
+
+    def _run_state(self) -> str:
+        now = time.monotonic()
+        if self.countdown_deadline is not None:
+            return "countdown"
+        if self._planner_seen_t <= 0.0 or now - self._planner_seen_t > RUN_LINK_FRESH_S:
+            return "offline"
+        # Right after a command trust the command: the next planner packet may predate it
+        if self._planner_seen_t <= self._run_cmd_t + 0.3:
+            return "running" if self.planner_running else "braking"
+        if self._planner_reported_running:
+            return "running"
+        return "braking" if self._planner_reported_mode == "BRAKING" else "stopped"
+
+    def get_run_status(self) -> Dict[str, Any]:
+        """Small status for the phone page (~250 bytes, no HUD stream needed)."""
+        with self.run_lock:
+            deadline = self.countdown_deadline
+            return {
+                "state": self._run_state(),
+                "remaining_s": round(max(0.0, deadline - time.monotonic()), 2) if deadline is not None else 0.0,
+                "delay_s": START_DELAY_S,
+                "token": self.run_token,
+                "blockers": self.run_blockers(),
+                "message": self.run_message,
+                "v": round(float(self.latest_pkt.get("v_real") or 0.0), 2),
+            }
+
+    def start_countdown(self, token: Any) -> Optional[str]:
+        """Starts the delayed start. Returns an error text, or None when the countdown is running."""
+        with self.run_lock:
+            if token != self.run_token:
+                return "State changed, press Start again"
+            state = self._run_state()
+            if state in ("countdown", "running"):
+                return f"Already in {state}"
+            blockers = self.run_blockers()
+            if blockers:
+                return ", ".join(blockers)
+            self.run_token += 1
+            self.run_message = ""
+            self.countdown_deadline = time.monotonic() + START_DELAY_S
+            threading.Thread(target=self._countdown_worker, args=(self.run_token, self.countdown_deadline),
+                             daemon=True, name="StartCountdown").start()
+        print(f"[DebugServer] Phone start: driving in {START_DELAY_S:.0f}s")
+        return None
+
+    def _countdown_worker(self, token: int, deadline: float) -> None:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                break
+            time.sleep(min(left, 0.1))
+            if self.run_token != token:
+                return
+        with self.run_lock:
+            if self.run_token != token:
+                return
+            blockers = self.run_blockers()
+            if blockers:
+                # The planner would stay armed and drive off whenever the link returns
+                self.cancel_countdown("Start cancelled: " + ", ".join(blockers))
+                return
+            self.set_planner_run(True)
+
+    def cancel_countdown(self, reason: str) -> None:
+        with self.run_lock:
+            if self.countdown_deadline is None:
+                return
+            self.run_token += 1
+            self.countdown_deadline = None
+            self.run_message = reason
+        print(f"[DebugServer] {reason}")
+
+    def phone_stop(self) -> bool:
+        """Stops everything that can move the car: countdown, calibrations and autonomous drive."""
+        for cal in (self.auto_servo_center, self.auto_steering_cal):
+            if cal.is_running():
+                cal.stop("Stopped from phone")
+        return self.set_planner_run(False)
 
     def esp_supports_servo_cal(self) -> bool:
         with self.lock:
@@ -718,6 +887,15 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        # Phone page: answered before the UDP registration below, which would stream full telemetry to it
+        phone_path = urlparse(self.path).path.rstrip("/")
+        if phone_path == "/phone":
+            self._serve_file(PHONE_HTML_PATH, "text/html; charset=utf-8")
+            return
+        if phone_path == "/api/run":
+            self._send_json(STATE.get_run_status())
+            return
+
         # Auto-register external client IP for direct high-speed UDP streaming
         client_ip = self.client_address[0]
         if client_ip not in ("127.0.0.1", "localhost", "::1"):
@@ -801,6 +979,9 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path in ("/api/run/start", "/api/run/stop"):
+            self._handle_run_command(start=path.endswith("/start"))
+            return
         if path in ("/api/mcu/command", "/api/motor/command"):
             content_len = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(content_len) if content_len > 0 else b"{}"
@@ -812,6 +993,8 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
 
             action = data.get("action", "").lower()
             cmd_str = ""
+            if action in COUNTDOWN_CANCEL_ACTIONS:
+                STATE.cancel_countdown(f"Start cancelled from dashboard ({action})")
 
             if action == "motors":
                 enable = data.get("enable", True)
@@ -1020,20 +1203,8 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 if STATE.auto_steering_cal.is_running():
                     STATE.auto_steering_cal.stop(f"Aborted due to {action}")
 
-            planner_active = False
             if action == "planner":
-                enable = bool(data.get("enable", False))
-                with STATE.lock:
-                    planner_active = (time.time() - STATE.last_planner_pkt_time <= 1.0)
-                ok_planner = send_planner_cmd(cmd_str.encode("utf-8"))
-                if enable:
-                    ok_mcu = send_mcu_cmd(b"E\n") and send_mcu_cmd(b"MOTORS\n")
-                elif not planner_active:
-                    ok_mcu = send_mcu_cmd(b"ESTOP\n") and send_mcu_cmd(b"RESET\n")
-                else:
-                    # Path planner handles 2.0s active braking before disabling motor drivers
-                    ok_mcu = True
-                ok = ok_planner and ok_mcu
+                ok = STATE.set_planner_run(bool(data.get("enable", False)))
             elif action == "new_session_reset_flow":
                 ok = send_planner_cmd(cmd_str.encode("utf-8"))
                 if STATE.recorder is not None:
@@ -1080,21 +1251,6 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                     STATE.latest_pkt["mode"] = "ESTOP"
                 elif action == "motors":
                     STATE.latest_pkt["mode"] = "DRIVE" if data.get("enable", True) else "IDLE"
-                elif action == "planner":
-                    enable = bool(data.get("enable", False))
-                    STATE.planner_running = enable
-                    STATE.latest_pkt["planner_running"] = enable
-                    if "flags" not in STATE.latest_pkt or not isinstance(STATE.latest_pkt["flags"], dict):
-                        STATE.latest_pkt["flags"] = {}
-                    STATE.latest_pkt["flags"]["planner_running"] = enable
-                    STATE.latest_pkt["mode"] = "DRIVE" if enable else ("BRAKING" if planner_active else "STOPPED")
-                    if not enable:
-                        STATE.latest_pkt["v_cmd"] = 0.0
-                        STATE.latest_pkt["steer_cmd_deg"] = 0.0
-                        STATE.latest_pkt["best_line"] = []
-                        STATE.latest_pkt["candidate_lines"] = []
-                        STATE.latest_pkt["guide_line"] = []
-                    STATE.invalidate_caches()
                 elif action == "bench":
                     if "flags" not in STATE.latest_pkt:
                         STATE.latest_pkt["flags"] = {}
@@ -1116,6 +1272,21 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
             })
         else:
             self._send_json({"error": "Endpoint not found"}, 404)
+
+    def _handle_run_command(self, start: bool):
+        """Phone Start (countdown) / Stop. Both answer with the resulting run status."""
+        content_len = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(content_len) if content_len > 0 else b""
+        error = None
+        if start:
+            try:
+                token = json.loads(body.decode("utf-8")).get("token")
+            except Exception:
+                token = None
+            error = STATE.start_countdown(token)
+        elif not STATE.phone_stop():
+            error = "Stop command could not be sent"
+        self._send_json({"ok": error is None, "error": error, **STATE.get_run_status()}, 200 if error is None else 409)
 
     def _handle_websocket_upgrade(self, ws_key: str):
         guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -1499,6 +1670,7 @@ def udp_listener_worker():
                 STATE._last_hz_calc = now
 
             is_planner = ("best_line" in pkt) or ("plan_ms" in pkt) or ("corridor_left" in pkt) or ("flog_session_id" in pkt)
+            STATE.note_run_telemetry(pkt, is_planner)
             tof_diag_keys = (
                 "tof_target0_mm",
                 "tof_target1_mm",
@@ -1640,6 +1812,7 @@ def run_debug_server():
     server_address = (HOST_BIND, PORT_HTTP)
     httpd = ThreadingHTTPServer(server_address, DebugHTTPRequestHandler)
     print(f"[DebugServer] Web Mission Control GUI: http://localhost:{PORT_HTTP} or http://robot:{PORT_HTTP}")
+    print(f"[DebugServer] Phone start/stop page: http://<pi-ip>:{PORT_HTTP}/phone")
     print(f"[DebugServer] Flight logs directory (.flog): {recordings_dir}")
     print("=" * 70)
 
@@ -1648,6 +1821,7 @@ def run_debug_server():
     except KeyboardInterrupt:
         print("\n[DebugServer] Shutting down...")
     finally:
+        STATE.cancel_countdown("Start cancelled: debug server shutting down")
         if STATE.auto_servo_center.is_running():
             STATE.auto_servo_center.stop("DebugServer shutting down")
         if STATE.auto_steering_cal.is_running():

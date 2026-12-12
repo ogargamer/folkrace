@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Folkrace</title>
+<link rel="icon" href="data:,">
+<style>
+  * { box-sizing: border-box; margin: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body {
+    display: flex; flex-direction: column; gap: 12px;
+    padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
+    background: #0b0f14; color: #e8eef5; font-family: system-ui, sans-serif; text-align: center;
+    touch-action: manipulation; user-select: none; -webkit-user-select: none; overflow: hidden;
+  }
+  #status { flex: 1; min-height: 90px; display: flex; flex-direction: column; justify-content: center; gap: 6px; }
+  #big { font-size: 44px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  #big.count { font-size: 96px; color: #ffc53d; }
+  #sub { font-size: 16px; color: #a9b8c8; min-height: 40px; }
+  button { width: 100%; border: 0; border-radius: 18px; color: #fff; font: 800 34px system-ui, sans-serif; touch-action: manipulation; }
+  button:active { filter: brightness(1.25); }
+  #start { height: 24%; min-height: 84px; background: #12813f; }
+  #start:disabled { background: #1d2833; color: #6d7d8d; filter: none; }
+  #stop { height: 38%; min-height: 120px; background: #d3222a; font-size: 52px; }
+</style>
+</head>
+<body>
+<div id="status" aria-live="polite"><div id="big">…</div><div id="sub">Connecting</div></div>
+<button id="start" disabled>START</button>
+<button id="stop">STOP</button>
+<script>
+const $ = (id) => document.getElementById(id);
+const POLL_MS = 400, TIMEOUT_MS = 1200, LOST_MS = 2000;
+const LABEL = { stopped: "READY", running: "DRIVING", braking: "BRAKING", offline: "NOT READY" };
+let st = null, lastOk = 0, deadline = 0, stopping = false, starting = false, note = "", seq = 0, shown = 0;
+
+async function call(path, body) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);
+  const mine = ++seq;
+  try {
+    const res = await fetch(path, {
+      method: body ? "POST" : "GET", cache: "no-store", signal: ctl.signal,
+      headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json();
+    lastOk = performance.now();
+    if (mine > shown && data.state) {  // answers can arrive out of order
+      shown = mine;
+      st = data;
+      deadline = lastOk + data.remaining_s * 1000;
+    }
+    return data;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function render() {
+  const big = $("big"), sub = $("sub");
+  const online = st && performance.now() - lastOk < LOST_MS;
+  const counting = online && !stopping && st.state === "countdown";
+  big.className = counting ? "count" : "";
+  if (stopping) {
+    big.textContent = "STOPPING";
+    sub.textContent = online ? "" : "No answer from the car, still sending Stop";
+  } else if (!online) {
+    big.textContent = "NO CONNECTION";
+    sub.textContent = st && (st.state === "running" || st.state === "countdown")
+      ? "The car keeps going without the phone" : "Is the Pi on this phone's hotspot?";
+  } else if (counting) {
+    big.textContent = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+    sub.textContent = "Starting, press STOP to cancel";
+  } else {
+    const blocked = st.state === "stopped" && st.blockers.length;
+    big.textContent = blocked ? "NOT READY" : LABEL[st.state];
+    sub.textContent = st.state === "running" ? [st.v.toFixed(1) + " m/s", ...st.blockers].join(" · ")
+      : st.blockers.join(" · ") || note || st.message;
+  }
+  $("start").disabled = !online || stopping || starting || st.blockers.length > 0 || !["stopped", "braking"].includes(st.state);
+  $("start").textContent = "START" + (st ? " (" + st.delay_s + " s)" : "");
+}
+
+$("start").onclick = async () => {
+  if (starting || !st) return;
+  starting = true; note = ""; render();
+  const r = await call("/api/run/start", { token: st.token });
+  note = !r ? "No answer to Start" : r.error || "";
+  starting = false;
+  if (r && r.ok && navigator.vibrate) navigator.vibrate(60);
+  render();
+};
+
+// Sent on touch-down and repeated until the car confirms it
+async function stop() {
+  if (stopping) return;
+  stopping = true; note = ""; render();
+  for (;;) {
+    const r = await call("/api/run/stop", {});
+    if (r && r.ok) break;
+    await new Promise((f) => setTimeout(f, 150));
+  }
+  stopping = false;
+  if (navigator.vibrate) navigator.vibrate([60, 60, 60]);
+  render();
+}
+$("stop").addEventListener("pointerdown", stop);
+$("stop").addEventListener("click", (e) => { if (e.detail === 0) stop(); });  // keyboard
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+(async function poll() {
+  for (;;) {
+    if (!document.hidden && !stopping) await call("/api/run");
+    await new Promise((f) => setTimeout(f, POLL_MS));
+  }
+})();
+setInterval(render, 100);
+</script>
+</body>
+</html>
