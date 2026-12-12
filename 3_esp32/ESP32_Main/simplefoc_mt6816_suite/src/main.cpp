@@ -32,7 +32,7 @@
   4000000 // MT6816 SPI Master Baud (4 MHz with 15cm 22R termination)
 #define SPI_USE_3WIRE_DEFAULT false // Default 4-Wire Hardware SPI
 #define SENSOR_LAG_COMP_DEFAULT_US                                             \
-  35.0f // Default Dynamic Lag Lead Compensation (us)
+  20.0f // Default Dynamic Lag Lead Compensation (us)
 #define DEFAULT_LPF_TF_MS                                                      \
   3.0f // Velocity Low-Pass Filter Tf in ms (3.0 ms gives razor-sharp response)
 #define DEFAULT_LPF_TF_SEC (DEFAULT_LPF_TF_MS * 0.001f)

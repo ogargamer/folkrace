@@ -152,7 +152,7 @@
 #define CMD_INTERP_TICKS 12.5f
 #define FF_OVERSPEED_TAPER_RAD_S 2.0f
 #define DEFAULT_LPF_TF 0.0005f
-#define DEFAULT_LAG_COMP_US 35.0f
+#define DEFAULT_LAG_COMP_US 20.0f
 #define DEFAULT_DWT_WINDOW_MS 5.0f
 
 // Direction Convention Configuration

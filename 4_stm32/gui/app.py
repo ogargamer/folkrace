@@ -59,7 +59,7 @@ DEFAULT_MOTOR_CONFIG = {
     "vramp": 100.0,
     "vlim": 12.00,
     "maxrpm": 2000.0,
-    "lag": 35.0,
+    "lag": 20.0,
     "kv": 130.0,
     "dwt": 5.0,
     "zero": 0.0000,
@@ -662,7 +662,7 @@ class DualMotorDashboardApp(tk.Tk):
         t_row2 = tk.Frame(self.tune_sec, bg=COLOR_CARD)
         t_row2.pack(fill=tk.X, padx=4, pady=2)
         self.maxrpm_ent = self._make_tune_field(t_row2, "Max RPM:", "2000", width=6, param_key="maxrpm")
-        self.lag_ent = self._make_tune_field(t_row2, "Lag(µs):", "35.0", width=5, param_key="lag")
+        self.lag_ent = self._make_tune_field(t_row2, "Lag(µs):", "20.0", width=5, param_key="lag")
         self.kv_ent = self._make_tune_field(t_row2, "KV:", "130.0", width=5, param_key="kv")
         self.dwt_ent = self._make_tune_field(t_row2, "DWT(ms):", "2.0", width=5, param_key="dwt")
         self.zero_ent = self._make_tune_field(t_row2, "Zero(rad):", "0.0000", width=7, param_key="zero")
@@ -873,7 +873,7 @@ class DualMotorDashboardApp(tk.Tk):
             "  • Hard ISR        : TIM6 @ 20.0 kHz (50 µs tick)\n"
             "  • Velocity Window : DWT 2.0 ms Cycle Integration\n"
             "  • Commutation     : 128-Pt LUT + 11-Pole Zero Interp\n"
-            "  • Speed Comp      : Dynamic Sensor Lag (35 µs)\n"
+            "  • Speed Comp      : Dynamic Sensor Lag (20 µs)\n"
         )
         pin_text.insert(tk.END, pinout_info)
         pin_text.configure(state="disabled")
@@ -1057,7 +1057,7 @@ class DualMotorDashboardApp(tk.Tk):
         _set("vramp_ent", f"{float(cfg.get('vramp', 100.0)):.1f}")
         _set("vlim_ent", f"{float(cfg.get('vlim', 12.00)):.2f}")
         _set("maxrpm_ent", f"{int(round(float(cfg.get('maxrpm', 2000))))}")
-        _set("lag_ent", f"{float(cfg.get('lag', 35.0)):.1f}")
+        _set("lag_ent", f"{float(cfg.get('lag', 20.0)):.1f}")
         _set("kv_ent", f"{float(cfg.get('kv', 130.0)):.1f}")
         _set("dwt_ent", f"{float(cfg.get('dwt', 2.0)):.1f}")
         _set("zero_ent", f"{float(cfg.get('zero', 0.0)):.4f}")
@@ -1494,7 +1494,7 @@ class DualMotorDashboardApp(tk.Tk):
                 "motor_id": m,
                 "zero_electric_angle": z,
                 "sensor_direction": int(cached.get("sensor_direction", 1)),
-                "sensor_lag_comp_us": float(cached.get("lag", 35.0)),
+                "sensor_lag_comp_us": float(cached.get("lag", 20.0)),
                 "motor_kv_rating": float(cached.get("kv", 130.0)),
                 "is_lut_calibrated": bool(is_cal),
                 "pid_p": float(cached.get("pid_p", 0.15)),
@@ -1623,7 +1623,7 @@ class DualMotorDashboardApp(tk.Tk):
                 "motor_id": 1,
                 "zero_electric_angle": m1_zero,
                 "sensor_direction": int(cfg.get("sensor_direction", 1)),
-                "sensor_lag_comp_us": float(cfg.get("sensor_lag_comp_us", 35.0)),
+                "sensor_lag_comp_us": float(cfg.get("sensor_lag_comp_us", 20.0)),
                 "motor_kv_rating": float(cfg.get("motor_kv_rating", 130.0)),
                 "is_lut_calibrated": bool(cfg.get("is_lut_calibrated", False)),
                 "pid_p": float(cfg.get("pid_p", 0.15)),
@@ -1642,7 +1642,7 @@ class DualMotorDashboardApp(tk.Tk):
                 "motor_id": 2,
                 "zero_electric_angle": m2_zero,
                 "sensor_direction": int(cfg.get("m2_sensor_direction", 1)),
-                "sensor_lag_comp_us": float(cfg.get("m2_sensor_lag_comp_us", cfg.get("sensor_lag_comp_us", 35.0))),
+                "sensor_lag_comp_us": float(cfg.get("m2_sensor_lag_comp_us", cfg.get("sensor_lag_comp_us", 20.0))),
                 "motor_kv_rating": float(cfg.get("m2_motor_kv_rating", cfg.get("motor_kv_rating", 130.0))),
                 "is_lut_calibrated": bool(cfg.get("m2_is_lut_calibrated", False)),
                 "pid_p": float(cfg.get("m2_pid_p", cfg.get("pid_p", 0.15))),

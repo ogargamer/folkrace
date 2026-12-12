@@ -4409,7 +4409,14 @@
       const wheel_r = 0.0275; // meters
       const rpmToMps = (2.0 * Math.PI * wheel_r) / 60.0;
 
-      if (!motorWaveformBuffer.isPaused) {
+      // During STM32 calibration the link carries progress only (no RPM telemetry,
+      // to keep the sweep free of any extra load), so show no RPM and plot nothing.
+      const stmCalTelem = pkt.stm32_telem || {};
+      const calibQuiet = Boolean(
+        (stmCalTelem.front && stmCalTelem.front.calib_active) ||
+        (stmCalTelem.rear && stmCalTelem.rear.calib_active));
+
+      if (!motorWaveformBuffer.isPaused && !calibQuiet) {
         motorWaveformBuffer.cmd.push(rpms_cmd[0] || 0);
         motorWaveformBuffer.fl.push(rpms_act[0] || 0);
         motorWaveformBuffer.fr.push(rpms_act[1] || 0);
@@ -4492,6 +4499,21 @@
       }
       if (elRRSpeed) elRRSpeed.innerText = (rrAct * rpmToMps).toFixed(2);
 
+      if (calibQuiet) {
+        for (const w of ["FL", "FR", "RL", "RR"]) {
+          for (const suffix of ["rpmCmd", "rpmAct", "speed"]) {
+            const el = document.getElementById(`m${w}_${suffix}`);
+            if (el) el.innerText = "—";
+          }
+          const elD = document.getElementById(`m${w}_rpmDelta`);
+          if (elD) {
+            elD.innerText = "CALIBRATING";
+            elD.style.background = '#1c212c';
+            elD.style.color = 'var(--text-secondary)';
+          }
+        }
+      }
+
       // Pipeline Topology Health Nodes
       const stmFrontOnline = Boolean(flags.stm32_front);
       const stmRearOnline = Boolean(flags.stm32_rear);
@@ -4503,7 +4525,7 @@
         bFront.className = `pipe-node-badge ${stmFrontOnline ? 'badge-online' : 'badge-offline'}`;
       }
       const pFront = document.getElementById("pipeFrontRpm");
-      if (pFront) pFront.innerText = `FL: ${flAct} | FR: ${frAct} RPM`;
+      if (pFront) pFront.innerText = calibQuiet ? "CALIBRATING" : `FL: ${flAct} | FR: ${frAct} RPM`;
 
       const bRear = document.getElementById("badgeStmRear");
       if (bRear) {
@@ -4511,7 +4533,7 @@
         bRear.className = `pipe-node-badge ${stmRearOnline ? 'badge-online' : 'badge-offline'}`;
       }
       const pRear = document.getElementById("pipeRearRpm");
-      if (pRear) pRear.innerText = `RL: ${rlAct} | RR: ${rrAct} RPM`;
+      if (pRear) pRear.innerText = calibQuiet ? "CALIBRATING" : `RL: ${rlAct} | RR: ${rrAct} RPM`;
 
       // Per-Wheel STM32 Driver, Encoder Pairing & Live Calibration Progress
       const stmTelem = pkt.stm32_telem;

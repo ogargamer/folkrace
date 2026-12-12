@@ -358,8 +358,8 @@ static inline void resetMotorTorqueCtrl(MotorTorqueCtrl &ctrl,
 
 volatile float m1_base_zero_angle = 0.0f;
 volatile float m2_base_zero_angle = 0.0f;
-volatile float m1_lag_comp_us = 35.0f;
-volatile float m2_lag_comp_us = 35.0f;
+volatile float m1_lag_comp_us = 20.0f;
+volatile float m2_lag_comp_us = 20.0f;
 static float m1_lag_filt_vel = 0.0f;
 static float m2_lag_filt_vel = 0.0f;
 
@@ -1305,6 +1305,20 @@ static inline bool checkCalibrationAbort() {
     return false;
 }
 
+// Abort check for the motion-critical ramps (micro-stepping / electrical sweeps
+// that tick every 1-2.5 ms). It is only a flag test per tick; the full ESP32 link
+// service (UART parse, feedback TX, E-STOP/silence checks) runs at most every
+// 40 ms, so the STM32 only does link work in short, sparse slots instead of
+// jittering every commutation step. 40 ms keeps well inside the 250 ms link timeout.
+static inline bool checkCalibrationAbortRamp() {
+    if (g_estop_active) return true;
+    static uint32_t s_last_full_check_ms = 0;
+    const uint32_t now_ms = millis();
+    if ((uint32_t)(now_ms - s_last_full_check_ms) < 40U) return false;
+    s_last_full_check_ms = now_ms;
+    return checkCalibrationAbort();
+}
+
 static inline bool safeDelayWithAbort(uint32_t ms) {
     uint32_t start = millis();
     while (millis() - start < ms) {
@@ -1840,7 +1854,7 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
 
     const int DIR_STEPS = 200;
     for (int step = 0; step <= DIR_STEPS; step++) {
-        if (checkCalibrationAbort()) {
+        if (checkCalibrationAbortRamp()) {
             motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
             return false;
         }
@@ -1852,7 +1866,7 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
     float mid_raw = encoder.getRawMechanicalAngle();
 
     for (int step = DIR_STEPS; step >= 0; step--) {
-        if (checkCalibrationAbort()) {
+        if (checkCalibrationAbortRamp()) {
             motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
             return false;
         }
@@ -1909,7 +1923,7 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
             float prev_mech = (float)(i - 1) * step_mech_rad;
             float prev_elec = _3PI_2 + (float)MOTOR_POLE_PAIRS * prev_mech;
             for (int s = 1; s <= INTERP; s++) {
-                if (checkCalibrationAbort()) {
+                if (checkCalibrationAbortRamp()) {
                     motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
                     return false;
                 }
@@ -2026,7 +2040,7 @@ bool runSteppedLUTSweepSinglePass(int motor_id, float align_voltage, bool *out_s
             float prev_mech = (float)(i + 1) * step_mech_rad;
             float prev_elec = _3PI_2 + (float)MOTOR_POLE_PAIRS * prev_mech;
             for (int s = 1; s <= INTERP; s++) {
-                if (checkCalibrationAbort()) {
+                if (checkCalibrationAbortRamp()) {
                     motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
                     return false;
                 }
@@ -2215,7 +2229,7 @@ bool runComprehensiveElectricalAlignment(int motor_id, float align_voltage, bool
 
     const int DIR_STEPS = 400;
     for (int step = 0; step <= DIR_STEPS; step++) {
-        if (checkCalibrationAbort()) {
+        if (checkCalibrationAbortRamp()) {
             motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
             return false;
         }
@@ -2227,7 +2241,7 @@ bool runComprehensiveElectricalAlignment(int motor_id, float align_voltage, bool
     float mid_angle = encoder.getCalibratedAngleRad();
 
     for (int step = DIR_STEPS; step >= 0; step--) {
-        if (checkCalibrationAbort()) {
+        if (checkCalibrationAbortRamp()) {
             motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
             return false;
         }
@@ -2277,7 +2291,7 @@ bool runComprehensiveElectricalAlignment(int motor_id, float align_voltage, bool
             const int INTERP_STEPS = 120;
             float prev_el = _3PI_2 + (float)(p - 1) * _2PI;
             for (int s = 1; s <= INTERP_STEPS; s++) {
-                if (checkCalibrationAbort()) {
+                if (checkCalibrationAbortRamp()) {
                     motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
                     return false;
                 }
@@ -2344,7 +2358,7 @@ bool runComprehensiveElectricalAlignment(int motor_id, float align_voltage, bool
             const int INTERP_STEPS = 120;
             float prev_el = _3PI_2 + (float)(p + 1) * _2PI;
             for (int s = 1; s <= INTERP_STEPS; s++) {
-                if (checkCalibrationAbort()) {
+                if (checkCalibrationAbortRamp()) {
                     motor.setPhaseVoltage(0.0f, 0.0f, 0.0f);
                     return false;
                 }
@@ -3859,7 +3873,20 @@ void sendBinaryTelemetry() {
 // ESP32 High-Speed 400 Hz Bidirectional Link Handlers
 // ----------------------------------------------------------------------------
 
+// While calibrating, the link is reduced to a 20 Hz status/progress keepalive
+// (well inside the ESP32's 250 ms link timeout) with no RPM payload, so UART TX
+// and velocity reads never compete with the calibration sweep for CPU time.
+static constexpr uint32_t CALIB_FEEDBACK_PERIOD_MS = 50;
+
 void sendESP32Feedback() {
+    const bool calib_quiet = m1_calib_active || m2_calib_active ||
+                             g_calib_all_active || s_calib_isolation_active;
+    if (calib_quiet) {
+        static uint32_t s_last_calib_feedback_ms = 0;
+        const uint32_t now_ms = millis();
+        if ((uint32_t)(now_ms - s_last_calib_feedback_ms) < CALIB_FEEDBACK_PERIOD_MS) return;
+        s_last_calib_feedback_ms = now_ms;
+    }
     if (SerialESP.availableForWrite() < (int)sizeof(STM32FeedbackPacket)) return;
 
     STM32FeedbackPacket resp;
@@ -3880,8 +3907,8 @@ void sendESP32Feedback() {
     if (e2.is_connected && e2.last_parity_ok && !e2.last_no_mag) st |= STM32_STATUS_ENC2_OK;
     resp.status_flags = st;
 
-    resp.m1_actual_rpm = motor1.shaftVelocity() * 9.54929659f;
-    resp.m2_actual_rpm = motor2.shaftVelocity() * 9.54929659f;
+    resp.m1_actual_rpm = calib_quiet ? 0.0f : motor1.shaftVelocity() * 9.54929659f;
+    resp.m2_actual_rpm = calib_quiet ? 0.0f : motor2.shaftVelocity() * 9.54929659f;
     resp.calib_progress = encodeEspCalibByte();
 
     uint8_t chk = 0;

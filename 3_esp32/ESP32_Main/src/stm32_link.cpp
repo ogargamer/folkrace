@@ -26,6 +26,7 @@ STM32Channel::STM32Channel()
       m2_actual_rpm_(0.0f),
       status_flags_(0),
       calib_progress_(0),
+      last_calib_tx_ms_(0),
       last_packet_ms_(0),
       valid_packet_count_(0),
       checksum_error_count_(0) {}
@@ -48,6 +49,20 @@ void STM32Channel::sendPacket(uint8_t mode,
                               int16_t m2_vmax_mv,
                               int16_t m2_vff_mv) {
     if (!serial_) return;
+
+    // While this STM32 is calibrating, keep the link as quiet as possible: the
+    // 400 Hz drive/disable stream is meaningless to it (ignored) and only adds UART
+    // interrupts and parsing load. Reduce it to a 20 Hz keepalive (the STM32 aborts
+    // calibration if the link is silent > 250 ms). ESTOP and every other command
+    // (calibration start, save, ...) are never throttled.
+    if (mode == STM32_CMD_DRIVE || mode == STM32_CMD_DISABLE ||
+        mode == STM32_CMD_DISABLE_M1 || mode == STM32_CMD_DISABLE_M2) {
+        if (isCalibActive()) {
+            const uint32_t now_ms = millis();
+            if ((uint32_t)(now_ms - last_calib_tx_ms_) < 50) return;
+            last_calib_tx_ms_ = now_ms;
+        }
+    }
 
     // Non-blocking guard
     if (serial_->availableForWrite() < (int)sizeof(STM32MotorCommandPacket)) {

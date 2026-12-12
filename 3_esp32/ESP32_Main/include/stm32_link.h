@@ -94,6 +94,7 @@ private:
     float m2_actual_rpm_;
     uint8_t status_flags_;
     uint8_t calib_progress_;
+    uint32_t last_calib_tx_ms_;
     uint32_t last_packet_ms_;
     uint32_t valid_packet_count_;
     uint32_t checksum_error_count_;

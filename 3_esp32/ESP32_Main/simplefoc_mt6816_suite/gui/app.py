@@ -259,7 +259,7 @@ class MT6818DashboardGUI:
         # Row 5: Dynamic Sensor Lag Compensation & Motor KV Rating
         ttk.Label(pid_card, text="Lag (µs):", font=("Segoe UI", 9, "bold"), background="#1A2230", foreground="#FFD54F").grid(row=5, column=0, sticky="w", padx=2, pady=2)
         self.entry_lag = tk.Entry(pid_card, width=7, font=("Segoe UI", 9), bg="#222D3E", fg="#FFD54F", insertbackground="#FFF")
-        self.entry_lag.insert(0, "35.0")
+        self.entry_lag.insert(0, "20.0")
         self.entry_lag.grid(row=5, column=1, padx=2, pady=2)
         tk.Button(pid_card, text="Set µs", font=("Segoe UI", 8, "bold"), bg="#FFD54F", fg="#000", relief="flat", command=lambda: self._set_param("s", self.entry_lag.get())).grid(row=5, column=2, padx=2, pady=2)
 
@@ -1133,7 +1133,7 @@ class MT6818DashboardGUI:
         self.entry_i.delete(0, "end"); self.entry_i.insert(0, "1.20")
         self.entry_d.delete(0, "end"); self.entry_d.insert(0, "0.000")
         self.entry_f.delete(0, "end"); self.entry_f.insert(0, "0.005")
-        self.entry_lag.delete(0, "end"); self.entry_lag.insert(0, "35.0")
+        self.entry_lag.delete(0, "end"); self.entry_lag.insert(0, "20.0")
         self.entry_kv.delete(0, "end"); self.entry_kv.insert(0, "122.1")
         self.entry_target.delete(0, "end"); self.entry_target.insert(0, "0.0")
 
@@ -1221,9 +1221,9 @@ class MT6818DashboardGUI:
         with self.reader.lock:
             detected_dir = getattr(self.reader, 'last_sensor_direction', -1)
         try:
-            lag_val = float(self.entry_lag.get().strip() or "35.0")
+            lag_val = float(self.entry_lag.get().strip() or "20.0")
         except ValueError:
-            lag_val = 35.0
+            lag_val = 20.0
 
         cfg = {
             "zero_electric_angle": self.symmetry_equalizer.current_zero_angle_rad,

@@ -320,7 +320,7 @@ class STM32DualSerial:
             "m1_calib": False,
             "m1_zero_angle": 0.0,
             "m1_direction": "CW",
-            "m1_lag_comp_us": 35.0,
+            "m1_lag_comp_us": 20.0,
             "m1_calib_grade": "NOT CALIBRATED",
             "m1_calib_stage": "Idle",
 
@@ -337,7 +337,7 @@ class STM32DualSerial:
             "m2_calib": False,
             "m2_zero_angle": 0.0,
             "m2_direction": "CW",
-            "m2_lag_comp_us": 35.0,
+            "m2_lag_comp_us": 20.0,
             "m2_calib_grade": "NOT CALIBRATED",
             "m2_calib_stage": "Idle",
 

@@ -1,7 +1,7 @@
 {
   "zero_electric_angle": 3.678322,
   "sensor_direction": 1,
-  "sensor_lag_comp_us": 35.0,
+  "sensor_lag_comp_us": 20.0,
   "motor_kv_rating": 130.0,
   "is_lut_calibrated": true,
   "pid_p": 0.15,
