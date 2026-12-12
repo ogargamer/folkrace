@@ -71,6 +71,12 @@ try:
         RECOVERY_CLEARANCE_EXIT_M,
         RECOVERY_ANY_TOF_EXIT_M,
         RECOVERY_ARC_LOOKAHEAD_M,
+        REV_GAP_MEMORY_TAU_S,
+        WALL_BRAKE_DECEL,
+        WALL_BRAKE_LAG_S,
+        WALL_TURN_ROOM_M,
+        WALL_BRAKE_FIRM_DECEL,
+        WALL_BRAKE_HOLD_FRAMES,
         BRAKE_DECEL_MAX,
         ACCEL_FWD_MAX,
         ACCEL_FWD_RATIO,
@@ -87,6 +93,7 @@ try:
         SCOUT_STRAIGHT_EXP_K,
         TOF_MAX_RANGE_M,
         WHEELBASE,
+        R_MIN_TURN,
         FLOW_OUTER_SETUP_BIAS,
         FLOW_APEX_BIAS,
         FLOW_GAP_BIAS,
@@ -140,6 +147,12 @@ except ImportError:
         RECOVERY_CLEARANCE_EXIT_M,
         RECOVERY_ANY_TOF_EXIT_M,
         RECOVERY_ARC_LOOKAHEAD_M,
+        REV_GAP_MEMORY_TAU_S,
+        WALL_BRAKE_DECEL,
+        WALL_BRAKE_LAG_S,
+        WALL_TURN_ROOM_M,
+        WALL_BRAKE_FIRM_DECEL,
+        WALL_BRAKE_HOLD_FRAMES,
         BRAKE_DECEL_MAX,
         ACCEL_FWD_MAX,
         ACCEL_FWD_RATIO,
@@ -156,6 +169,7 @@ except ImportError:
         SCOUT_STRAIGHT_EXP_K,
         TOF_MAX_RANGE_M,
         WHEELBASE,
+        R_MIN_TURN,
         FLOW_OUTER_SETUP_BIAS,
         FLOW_APEX_BIAS,
         FLOW_GAP_BIAS,
@@ -287,6 +301,10 @@ class AutonomousBrain:
         self._vel_stall_timer = 0.0
         self._shield_rev_streak = 0
         self._post_recovery_grace_s = 0.0
+        self._gap_side_mem = 0.0  # +1 = planner's gap was left, -1 = right
+        self._firm_braking = False
+        self._brake_hold_speed = 0.0
+        self._brake_hold_frames = 0
         self.mode_desc = "SL_MPC"
         self.last_aww_status = None
         self.last_gap_info = (0.0, 1.0, 0.50, 0.0)
@@ -500,6 +518,40 @@ class AutonomousBrain:
                 math.sqrt(max(0.01, 0.90 * self.mu_val * 9.81 * r_min_turn))
             )
 
+    def _limit_speed_for_wall(self, target: float, v: float, f_tof: float, xg: float, yg: float) -> float:
+        """Caps the forward speed target so the car can slow to turning speed before the wall ahead.
+
+        Only the free distance toward a gap that lies nearly straight ahead counts as open road.
+        While real braking is needed, the target is also kept from jumping back up for a few frames.
+        """
+        gap_ang = abs(math.degrees(math.atan2(xg, max(0.01, yg))))
+        ahead_w = max(0.0, min(1.0, (40.0 - gap_ang) / 25.0))  # 1 up to 15 deg off center, 0 from 40 deg
+        d_free = f_tof + ahead_w * max(0.0, math.hypot(xg, yg) - f_tof)
+
+        v = max(0.0, v)
+        v_turn = max(self.v_cruise_min, math.sqrt(0.90 * self.mu_val * GRAVITY_G * R_MIN_TURN))
+        room = max(0.0, d_free - WALL_TURN_ROOM_M - v * WALL_BRAKE_LAG_S)
+        need = (v * v - v_turn * v_turn) / (2.0 * max(0.05, room))
+        self._firm_braking = need >= WALL_BRAKE_FIRM_DECEL
+
+        target = min(target, math.sqrt(v_turn * v_turn + 2.0 * WALL_BRAKE_DECEL * room))
+        if need >= WALL_BRAKE_DECEL:
+            # Ask for the needed force directly: the ESP32 brakes with speed error / 0.12 s
+            target = min(target, max(self.v_cruise_min, v - 0.12 * min(7.85, need)))
+
+        if not self._firm_braking:
+            self._brake_hold_frames = 0
+            return target
+        if self._brake_hold_frames > 0 and target > self._brake_hold_speed:
+            self._brake_hold_frames -= 1
+            return self._brake_hold_speed
+        if target < v - 0.15:
+            self._brake_hold_speed = target
+            self._brake_hold_frames = WALL_BRAKE_HOLD_FRAMES
+        else:
+            self._brake_hold_frames = 0
+        return target
+
     def reset(self, start_pose: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> None:
         """Resets all internal filters, costmap, pose tracker, and recovery state machines."""
         self.costmap.clear()
@@ -527,6 +579,10 @@ class AutonomousBrain:
         self._vel_stall_timer = 0.0
         self._shield_rev_streak = 0
         self._post_recovery_grace_s = 0.0
+        self._gap_side_mem = 0.0  # +1 = planner's gap was left, -1 = right
+        self._firm_braking = False
+        self._brake_hold_speed = 0.0
+        self._brake_hold_frames = 0
         self.mode_desc = "SL_MPC"
         self.cached_f_tof = TOF_MAX_RANGE_M
         self.reset_traction_estimator()
@@ -608,9 +664,11 @@ class AutonomousBrain:
         # 2b. IMU Track-Flow Recording, Loop Closure & Multi-Lap Lookahead (100% onboard IMU + encoders)
         is_reversing = (self.recovery_manager.state != StuckRecoveryState.NORMAL_DRIVE)
         prev_ww = bool(self.last_aww_status and self.last_aww_status.is_wrong_way)
+        # Headings go in as raw IMU yaw: the local frame is re-zeroed on every stop, the learned map is not.
+        flow_frame = self.pose_tracker.imu_frame_offset
         flow_q = self.track_flow.update(
             v_est=v_est,
-            yaw_rad=self.pose_tracker.yaw,
+            yaw_rad=wrap_to_pi(self.pose_tracker.yaw - flow_frame),
             gyro_z_rad_s=gyro_z_rad_s,
             x_odom=self.pose_tracker.x,
             y_odom=self.pose_tracker.y,
@@ -710,6 +768,19 @@ class AutonomousBrain:
 
         min_fwd_dist = f_tof
 
+        # 6b. Remember which side the gap was on: after an impact the live view is mostly wall
+        if (
+            self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE
+            and v_est > 0.30
+            and width > 0.0
+            and abs(xg) > 1e-3
+        ):
+            side_now = max(-1.0, min(1.0, -xg / 0.60))
+            self._gap_side_mem += min(1.0, dt / REV_GAP_MEMORY_TAU_S) * (side_now - self._gap_side_mem)
+
+        # 6c. Brake in time for a wall ahead
+        raw_target_speed = self._limit_speed_for_wall(raw_target_speed, v_est, f_tof, xg, yg)
+
         # 7. Candidate Gap Scout Target for Early Exit (primary target only — what SL-MPC will execute)
         candidate_gaps = []
         if min_fwd_dist >= 0.50:
@@ -745,7 +816,10 @@ class AutonomousBrain:
                 record_breadcrumbs=False,
                 track_flow_wrong_way=flow_q.wrong_way_detected,
                 track_flow_ww_conf=flow_q.wrong_way_conf,
-                track_flow_target_yaw=flow_q.wrong_way_target_yaw,
+                track_flow_target_yaw=(
+                    wrap_to_pi(flow_q.wrong_way_target_yaw + flow_frame)
+                    if flow_q.wrong_way_target_yaw is not None else None
+                ),
             )
             self.last_aww_status = aww_status
 
@@ -861,6 +935,7 @@ class AutonomousBrain:
                 is_right_pinned=_is_r_pin,
                 is_wrong_way=is_aww_wrong_way,
                 open_front_stall=open_front_stall,
+                gap_side_hint=self._gap_side_mem,
             )
 
         # 10. Execute Recovery State Machine
@@ -1030,6 +1105,10 @@ class AutonomousBrain:
             # instead of spending several frames ramping it down while still driving forward.
             if max(0.0, target_v) < v_curr < self.rate_limited_speed:
                 self.rate_limited_speed = v_curr
+            # The ESP32 brakes in proportion to the speed error and has its own traction ramp, so
+            # ramping the error up here as well only delays the braking.
+            if self._firm_braking and 0.0 <= target_v < self.rate_limited_speed:
+                self.rate_limited_speed = target_v
 
             speed_err = target_v - self.rate_limited_speed
             is_accel = (self.rate_limited_speed >= 0.0 and speed_err > 0.0) or (self.rate_limited_speed <= 0.0 and speed_err < 0.0)

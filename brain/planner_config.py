@@ -251,6 +251,13 @@ RECOVERY_CORRECTIVE_180_SPEED_MPS: float = V_MIN_CRUISE  # m/s full traction-cir
 RECOVERY_SERVO_SLEW_RAD_S: float = SERVO_MAX_SPEED_RAD_S  # rad/s centering slew rate (15.4 rad/s at 8.4V)
 RECOVERY_ARC_LOOKAHEAD_M: float = 0.146                # meters length of kinematic escape arcs projected on costmap
 
+# 6.1b Braking for a wall ahead (caps the planner's forward speed, never raises it)
+WALL_BRAKE_DECEL: float = 6.0                # m/s^2 the car reliably delivers under full braking (flight logs: 5-7)
+WALL_BRAKE_LAG_S: float = 0.06               # seconds from command to braking force
+WALL_TURN_ROOM_M: float = 0.40               # meters to leave in front of the wall for the turn itself
+WALL_BRAKE_FIRM_DECEL: float = 4.0           # m/s^2 needed deceleration above which braking is firm and not interrupted
+WALL_BRAKE_HOLD_FRAMES: int = 4              # frames a lower speed target survives the planner's target jumping back up
+
 # 6.2 Stall Detection Triggers & Failsafe Timeouts
 RECOVERY_CLEARANCE_EXIT_M: float = 0.25      # meters (25 cm) minimum forward clearance to conclude reverse
 RECOVERY_REVERSE_STROKE_MAX_S: float = 1.0  # seconds maximum reverse stroke failsafe
@@ -262,6 +269,20 @@ RECOVERY_180_REV_CLEAR_M: float = 0.38       # meters forward clearance required
 RECOVERY_180_REV_MIN_S: float = 0.1361       # seconds minimum reverse duration in CORRECTIVE_180[REVERSE]
 RECOVERY_180_ALIGN_DEG: float = 30.7898      # degrees target alignment tolerance for CORRECTIVE_180 exit
 RECOVERY_180_EARLY_EXIT_TURN_DEG: float = 95.0  # degrees minimum net turn before allowing early exit
+
+RECOVERY_REVERSE_DIST_M: float = 0.30        # meters total PIVOT_REVERSE travel, roll-out to standstill included
+RECOVERY_REVERSE_STOP_DECEL: float = 7.0     # m/s^2 measured stopping deceleration out of reverse
+RECOVERY_REVERSE_STOP_LAG_S: float = 0.03    # seconds from stop command to braking force
+RECOVERY_CANCEL_FRONT_M: float = 0.45        # meters clear ahead that cancels a reverse while still rolling forward
+
+# 6.2b Reverse Side Vote (which way the nose swings; + = left)
+REV_VOTE_GAP: float = 1.0                    # planner's gap side remembered from just before the stop
+REV_VOTE_OPEN: float = 0.6                   # more open side in the live ToF readings
+REV_VOTE_BREADCRUMB: float = 0.3             # breadcrumb trail (back the way we came): tie-breaker in normal corners
+REV_VOTE_BREADCRUMB_UTURN: float = 1.5       # breadcrumb weight once the car is turned well past 90 deg from the trail
+REV_VOTE_PIN: float = 0.3                    # one front corner touching a wall
+REV_VOTE_SWITCH: float = 0.35                # opposite vote needed to change side mid-stroke
+REV_GAP_MEMORY_TAU_S: float = 0.15           # gap side memory time constant
 
 # 6.3 Multi-Criteria Exit Conditions
 RECOVERY_ANY_TOF_EXIT_M: float = 0.60        # meters (60 cm) minimum clearance on at least one ToF to conclude reverse

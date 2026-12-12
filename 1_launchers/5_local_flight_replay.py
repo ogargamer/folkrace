@@ -7,7 +7,7 @@
   a connection to the Raspberry Pi 4.
 
   Usage:
-    python 1_launchers/5_local_flight_replay.py                  # Opens latest .flog/.db in Downloads or data/recordings/
+    python 1_launchers/5_local_flight_replay.py                  # Opens the newest .flog/.db across Downloads and data/recordings/
     python 1_launchers/5_local_flight_replay.py path/to/file.db  # Opens a specific .flog or .db file
     python 1_launchers/5_local_flight_replay.py --list           # Lists available local recordings
     python 1_launchers/5_local_flight_replay.py --pick           # Choose a recording interactively
@@ -20,7 +20,7 @@ import sys
 import argparse
 import importlib.util
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     try:
@@ -53,24 +53,21 @@ def _load_debug_studio_module():
 
 
 def list_local_recordings(directories=SEARCH_DIRS) -> List[Path]:
-    """Returns all .flog/.db recordings in the given directories sorted newest first."""
-    dbs: List[Path] = []
-    seen = set()
-    for directory in directories:
-        if not directory.exists():
-            continue
-        for p in (*directory.glob("*.flog"), *directory.glob("*.db")):
-            resolved = p.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                dbs.append(p)
-    return sorted(dbs, key=lambda p: p.stat().st_mtime, reverse=True)
+    """Returns the recordings in Downloads and data/recordings/ as one list, newest first.
+
+    Shares the analyzer's listing so a .db cached from a listed .flog is hidden: its mtime is the
+    reconstruction time and would otherwise make an old run look like the latest one.
+    """
+    tools_dir = str(ROOT_DIR / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from flight_analyzer import list_recordings
+
+    return [Path(r["path"]) for r in list_recordings(directories, include_counts=False)]
 
 
-def get_latest_downloads_recording() -> Optional[Path]:
-    """Returns the newest .flog/.db recording in Downloads, or None if none exist."""
-    downloads_dbs = list_local_recordings((DOWNLOADS_DIR,))
-    return downloads_dbs[0] if downloads_dbs else None
+def source_label(path: Path) -> str:
+    return "Downloads" if path.parent.resolve() == DOWNLOADS_DIR.resolve() else "data/recordings"
 
 
 def print_recordings(dbs: List[Path]):
@@ -96,8 +93,7 @@ def print_recordings(dbs: List[Path]):
                 frames_str = f"{total} frames"
         except Exception:
             pass
-        source = "Downloads" if p.parent.resolve() == DOWNLOADS_DIR.resolve() else "data/recordings"
-        print(f"  [{idx}] {p.name:<34} | {source:<15} | {size_mb:6.2f} MB | {frames_str}")
+        print(f"  [{idx}] {p.name:<34} | {source_label(p):<15} | {size_mb:6.2f} MB | {frames_str}")
     print("-" * 90)
 
 
@@ -139,11 +135,8 @@ def main():
             idx = int(choice) - 1 if choice.isdigit() and 1 <= int(choice) <= len(dbs) else 0
             target_db = str(dbs[idx])
         else:
-            latest_download = get_latest_downloads_recording()
-            chosen = latest_download if latest_download is not None else dbs[0]
-            target_db = str(chosen)
-            source_label = "Downloads" if latest_download is not None else "data/recordings"
-            print(f"[Replay] Auto-selected latest recording from {source_label}: {target_db}")
+            target_db = str(dbs[0])
+            print(f"[Replay] Auto-selected latest recording from {source_label(dbs[0])}: {target_db}")
 
     if not os.path.exists(target_db):
         print(f"[Replay ERROR] Recording not found: {target_db}")

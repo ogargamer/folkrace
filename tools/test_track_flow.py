@@ -7,6 +7,7 @@ Unit and stress tests for ImuTrackFlowMapper (brain/track_flow_mapper.py):
   4. Shorter racing line (-7% arc length on Laps 2-4) + IMU yaw drift (+15 deg)
   5. Mid-lap collision, spinout, recovery pause, and automatic global re-localization
   6. 60 Hz compute budget verification (< 0.25 ms/step)
+  7. STOP -> START: lock survives on a learned track, an unfinished lap 1 is never mislearned
 """
 
 import math
@@ -538,6 +539,115 @@ def test_tier2_manual_pause_moved_to_new_track_zero_fp():
     print("  -> PASSED")
 
 
+class _BrainSim:
+    """Drives AutonomousBrain along a centreline with IMU yaw, and stops it the way the Pi runner does."""
+
+    def __init__(self, csv_path: str, v: float = 2.4):
+        from brain.autonomous_brain import AutonomousBrain
+
+        self.track = _load_closed_polyline(csv_path)
+        self.L = self.track[2]
+        self.brain = AutonomousBrain()
+        self.flow = self.brain.track_flow
+        self.v, self.s, self.t = v, 0.0, 0.0
+        self.imu_bias = 0.7  # IMU yaw never starts aligned with the track
+        self.prev_yaw = self._imu_yaw()
+        self.lock_offset = None
+
+    def _imu_yaw(self) -> float:
+        return _wrap_pi(_sample_track_pose(*self.track, self.s)[2] + self.imu_bias)
+
+    def stop(self) -> None:
+        from tools.reconstruct_flight import _reset_brain_idle
+
+        for _ in range(5):
+            _reset_brain_idle(self.brain)
+
+    def drive(self, dist_m: float):
+        """Yields (query, phase error in m or None) for every frame."""
+        dt = 1.0 / 60.0
+        for _ in range(int(dist_m / (self.v * dt))):
+            self.t += dt
+            self.s += self.v * dt
+            yaw = self._imu_yaw()
+            gyro = _wrap_pi(yaw - self.prev_yaw) / dt
+            self.prev_yaw = yaw
+            self.brain.step([2.0] * 16, self.v, 0.0, gyro, dt=dt, sim_time_s=self.t,
+                            full_telemetry=False, imu_yaw_rad=yaw)
+            q = self.brain.last_flow_query
+            if not q.locked:
+                yield q, None
+                continue
+            if self.lock_offset is None:
+                self.lock_offset = (self.s - q.s_m) % self.L
+            yield q, _circ_dist(q.s_m, (self.s - self.lock_offset) % self.L, self.L)
+
+
+def test_restart_keeps_lock():
+    print("\n[Test 10] STOP -> START anywhere on a learned track keeps the position lock...")
+    for csv_path, name in ((RACING_CSV, "racing"), (FIG8_CSV, "figure-8")):
+        for frac in (0.1, 0.3, 0.5, 0.7, 0.9):
+            sim = _BrainSim(csv_path)
+            for _ in sim.drive((2.3 + frac) * sim.L):
+                pass
+            assert sim.flow.locked, f"{name}: no lock before the stop"
+            sim.stop()
+            errors = []
+            for i, (q, err) in enumerate(sim.drive(1.5 * sim.L)):
+                assert q.locked, f"{name}: map lost after restart at lap fraction {frac}"
+                assert not q.wrong_way_detected, f"{name}: false wrong-way after restart at lap fraction {frac}"
+                if i * sim.v / 60.0 > 5.0:
+                    errors.append(err)
+            assert max(errors) < 0.6, f"{name}: {max(errors):.2f} m off after restart at lap fraction {frac}"
+    print("  -> PASSED")
+
+
+def test_stop_during_lap1():
+    print("\n[Test 11] STOP during lap 1 never teaches a wrong lap length...")
+    for csv_path, name in ((RACING_CSV, "racing"), (FIG8_CSV, "figure-8")):
+        for frac in (0.3, 0.5, 0.6, 0.9):
+            sim = _BrainSim(csv_path)
+            for _ in sim.drive(frac * sim.L):
+                pass
+            assert not sim.flow.locked
+            sim.stop()
+            for q, _ in sim.drive(1.5 * sim.L):
+                if q.locked:
+                    break
+            assert sim.flow.locked, f"{name}: never locked after a stop at lap fraction {frac}"
+            assert abs(sim.flow.lap_length_m - sim.L) < 0.8, (
+                f"{name}: learned {sim.flow.lap_length_m:.2f} m instead of {sim.L:.2f} m (stop at {frac})"
+            )
+    print("  -> PASSED")
+
+
+def test_wrong_way_target_in_local_frame():
+    print("\n[Test 12] Wrong-way target heading comes back in the local pose frame after a restart...")
+    sim = _BrainSim(RACING_CSV)
+    for _ in sim.drive(2.4 * sim.L):
+        pass
+    sim.stop()
+    for _ in sim.drive(0.2 * sim.L):
+        pass
+    sent = {}
+    real_update, real_flow = sim.brain.watchdog.update, sim.flow.update
+
+    def flow_update(**kw):
+        q = real_flow(**kw)
+        q.wrong_way_detected, q.wrong_way_conf, q.wrong_way_target_yaw = True, 0.9, kw["yaw_rad"]
+        return q
+
+    def wd_update(**kw):
+        sent["target"], sent["yaw"] = kw["track_flow_target_yaw"], kw["yaw"]
+        return real_update(**kw)
+
+    sim.flow.update, sim.brain.watchdog.update = flow_update, wd_update
+    next(sim.drive(0.2))
+    assert abs(sim.brain.pose_tracker.imu_frame_offset) > 0.1, "frames must differ for this test to mean anything"
+    assert abs(_wrap_pi(sent["target"] - sent["yaw"])) < 1e-6, f"target in the wrong frame: {sent}"
+    print("  -> PASSED")
+
+
 if __name__ == "__main__":
     test_standard_circuit()
     test_figure8_track()
@@ -548,4 +658,7 @@ if __name__ == "__main__":
     test_tier2_figure8_zero_fp_and_detection()
     test_tier2_symmetric_oval_hairpins_and_swerves_zero_fp()
     test_tier2_manual_pause_moved_to_new_track_zero_fp()
+    test_restart_keeps_lock()
+    test_stop_during_lap1()
+    test_wrong_way_target_in_local_frame()
     print("\nALL IMU TRACK FLOW TESTS PASSED!")

@@ -104,7 +104,10 @@ def test_smart_reverse_recovery():
     assert is_rec is True
     assert steer_cmd > 0.0, f"Expected positive steer (LEFT) when left-pinned, got {steer_cmd}"
 
-    # Right front is tightly pinned (2.0cm)
+    # Right front is tightly pinned (2.0cm); a new stroke, the side is kept within one stroke
+    rec.reset()
+    rec.state = StuckRecoveryState.PIVOT_REVERSE
+    rec.stroke_timer = 0.1
     tofs_right_pinned = {
         "tof_front_left_4.1deg": 0.50,
         "tof_front_right_4.1deg": 0.020,
@@ -138,6 +141,7 @@ def test_smart_reverse_recovery():
     # Breadcrumb wants to turn right in reverse (target_breadcrumb_yaw = +0.5 rad -> heading_err > 0 -> steer RIGHT)
     # But LEFT is pinned: steering right in reverse swings front-left nose into the left wall.
     # Therefore, left-pinned overrides and forces steer LEFT (> 0) to swing nose away from left wall!
+    rec.reset()
     rec.state = StuckRecoveryState.PIVOT_REVERSE
     rec.stroke_timer = 0.1
     is_rec, v_cmd, steer_cmd = rec.update(
@@ -162,6 +166,9 @@ def test_smart_reverse_recovery():
     # Breadcrumb wants to turn left in reverse (target_breadcrumb_yaw = -0.5 rad -> heading_err < 0 -> steer LEFT)
     # But RIGHT is pinned: steering left in reverse swings front-right nose into the right wall.
     # Therefore, right-pinned overrides and forces steer RIGHT (< 0) to swing nose away from right wall!
+    rec.reset()
+    rec.state = StuckRecoveryState.PIVOT_REVERSE
+    rec.stroke_timer = 0.1
     is_rec, v_cmd, steer_cmd = rec.update(
         dt=0.016, current_v=-1.0, commanded_v=-1.0,
         hazard_mask=mask_r_pinned, costmap_obj=dummy_cm,
@@ -194,9 +201,11 @@ def test_smart_reverse_recovery():
         cached_tofs=tofs_nominal, current_yaw=0.0,
         target_breadcrumb_yaw=+0.5,
     )
-    print(f"  [Case 3A-Grid - Both Pinned] Steer: {steer_cmd:+.3f} rad (Target: 0.0 straight back)")
+    print(f"  [Case 3A-Grid - Both Pinned] Steer: {steer_cmd:+.3f} rad (Target: < 0, keeps swinging nose to the chosen side)")
     assert is_rec is True
-    assert steer_cmd == 0.0, f"Expected 0.0 steer (straight back) when both sides are pinned, got {steer_cmd}"
+    assert steer_cmd < 0.0, f"Expected the chosen side to be kept when both sides are pinned, got {steer_cmd}"
+    rec.reset()
+    rec.state = StuckRecoveryState.PIVOT_REVERSE
 
     # Case 3B: Free Reverse Breadcrumb Tracking (> 3cm) with Inverted Steering Law
     tofs_open = {
@@ -219,6 +228,8 @@ def test_smart_reverse_recovery():
 
     # Corridor target is to the Right (target_breadcrumb_yaw = -0.5 rad, current_yaw = 0.0 -> e_psi < 0)
     # When v < 0: steer_sign = -sign(e_psi) = +1.0 (steer LEFT) -> nose swings RIGHT
+    rec.reset()
+    rec.state = StuckRecoveryState.PIVOT_REVERSE
     is_rec, v_cmd, steer_cmd = rec.update(
         dt=0.016,
         current_v=-1.0,
@@ -366,7 +377,8 @@ def test_smart_reverse_recovery():
     assert is_rec is True
     assert abs(steer_cmd) > 0.1, f"Expected non-zero steering during aligned reverse, got {steer_cmd}"
 
-    # Case 3G: Clearance Exit (Front >= 0.25m AND Any ToF >= 0.60m) & Zero-Steer Handover Handshake
+    # Case 3G: Distance Exit (~0.30 m of reverse travel, roll-out included) & Zero-Steer Handover Handshake
+    rec.reset()
     rec.state = StuckRecoveryState.PIVOT_REVERSE
     rec.stroke_timer = 0.10
     tofs_cleared = {
@@ -374,7 +386,8 @@ def test_smart_reverse_recovery():
         "tof_front_right_4.1deg": 0.30,  # >= 0.25m front
         "tof_front_left_82.9deg": 0.65,  # >= 0.60m any-ToF
     }
-    # Step 1: Clearance triggers DECEL_AND_CENTER; physical active_steer is still turned (0.40 rad)
+    # Step 1: Travel triggers DECEL_AND_CENTER; physical active_steer is still turned (0.40 rad)
+    rec._rev_travel_m = 0.28
     is_rec, v_cmd, steer_cmd = rec.update(
         dt=0.016, current_v=-0.5, commanded_v=-1.0, cached_tofs=tofs_cleared, active_steer=0.40, current_yaw=0.0
     )

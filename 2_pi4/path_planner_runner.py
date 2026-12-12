@@ -71,6 +71,7 @@ STEER_HOLD_MIN_MPS = 0.30     # Below this speed a ToF failsafe brake centers th
 TARGET_HZ = 60.0
 DT_STEP = 1.0 / TARGET_HZ
 IDLE_DT_STEP = 0.1             # 10 Hz idle loop when stopped & no browser HUD attached
+MCU_REBOOT_SEQ_DROP = 50  # ESP32 Main frame counter falling back this far means it rebooted (not a reordered packet)
 LINK_TIMEOUT_S = 0.25  # 250ms link-loss failsafe (matches MCU bridge & ESP32-STM32)
 TOF_RESUME_MAX_S = 20.0  # Resume by itself if the ToF hub is back within this time; otherwise disarm
 BRAKE_DURATION_S = 2.0  # Active braking hold duration before disabling motor drivers
@@ -273,6 +274,7 @@ def run_path_planner():
     v_actual = 0.0
     steer_actual_deg = 0.0
     gyro_z = 0.0
+    last_mcu_seq: Optional[int] = None
 
     t_loop_next = time.perf_counter()
 
@@ -432,6 +434,13 @@ def run_path_planner():
                 gyro_z = float(active_mcu.get("gyro_z", 0.0))
                 pitch_deg = float(active_mcu.get("pitch_deg", 0.0))
                 roll_deg = float(active_mcu.get("roll_deg", 0.0))
+                mcu_seq = active_mcu.get("seq")
+                if mcu_seq is not None:
+                    if last_mcu_seq is not None and int(mcu_seq) < last_mcu_seq - MCU_REBOOT_SEQ_DROP:
+                        # ESP32 Main rebooted: the IMU heading restarted, so the learned map no longer lines up
+                        brain.track_flow.reset()
+                        print("[Planner Core 1] ⚠ ESP32 Main rebooted — IMU heading restarted, track flow will relearn.")
+                    last_mcu_seq = int(mcu_seq)
                 has_imu_yaw = ("yaw_deg" in active_mcu)
                 yaw_deg = float(active_mcu.get("yaw_deg", 0.0))
                 if "accel_fwd" in active_mcu and "accel_lat" in active_mcu:

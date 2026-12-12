@@ -2,7 +2,8 @@
 ================================================================================
   INTELLIGENT AUTONOMOUS REVERSE, DECEL & CENTER RECOVERY CONTROLLER
   Streamlined 2-Phase Recovery:
-  1. PIVOT_REVERSE: Reverse arc with escape steering until ToF clearance opens up.
+  1. PIVOT_REVERSE: Fixed ~0.30 m reverse arc that swings the nose toward the voted side
+     (remembered gap side + live open side + breadcrumb trail).
   2. DECEL_AND_CENTER: Decelerates to 0 m/s concurrently while slewing servo back
      to 0 radians at physical servo speed (PTK 9497 8.4V @ 15.4 rad/s).
   3. Clean Handshake to Curvilinear SL-MPC with zero residual steering error.
@@ -22,6 +23,16 @@ try:
         RECOVERY_REVERSE_SPEED_MPS,
         RECOVERY_CORRECTIVE_180_SPEED_MPS,
         RECOVERY_STEER_ANGLE_RAD,
+        RECOVERY_REVERSE_DIST_M,
+        RECOVERY_REVERSE_STOP_DECEL,
+        RECOVERY_REVERSE_STOP_LAG_S,
+        RECOVERY_CANCEL_FRONT_M,
+        REV_VOTE_GAP,
+        REV_VOTE_OPEN,
+        REV_VOTE_BREADCRUMB,
+        REV_VOTE_BREADCRUMB_UTURN,
+        REV_VOTE_PIN,
+        REV_VOTE_SWITCH,
         RECOVERY_REVERSE_STROKE_MAX_S,
         RECOVERY_TOTAL_TIMEOUT_S,
         RECOVERY_180_TIMEOUT_S,
@@ -47,6 +58,16 @@ except ImportError:
         RECOVERY_REVERSE_SPEED_MPS,
         RECOVERY_CORRECTIVE_180_SPEED_MPS,
         RECOVERY_STEER_ANGLE_RAD,
+        RECOVERY_REVERSE_DIST_M,
+        RECOVERY_REVERSE_STOP_DECEL,
+        RECOVERY_REVERSE_STOP_LAG_S,
+        RECOVERY_CANCEL_FRONT_M,
+        REV_VOTE_GAP,
+        REV_VOTE_OPEN,
+        REV_VOTE_BREADCRUMB,
+        REV_VOTE_BREADCRUMB_UTURN,
+        REV_VOTE_PIN,
+        REV_VOTE_SWITCH,
         RECOVERY_REVERSE_STROKE_MAX_S,
         RECOVERY_TOTAL_TIMEOUT_S,
         RECOVERY_180_TIMEOUT_S,
@@ -107,7 +128,7 @@ class StuckRecoveryManager:
     Intelligent Autonomous Recovery Controller:
     - Evaluates forward kinematic escape arcs (Left/Right max steering lock & Center)
       projected directly onto the inflated costmap (hazard_mask).
-    - Reverses away from obstacle along escape curvature until front clearance opens up.
+    - Reverses a fixed short distance at full lock, swinging the nose toward the side to drive next.
     - Decelerates reverse motion smoothly to 0 m/s while concurrently centering the front servo.
     - Hands control cleanly back to the path planner with 0 steering offset and 0 yaw rate shock.
     """
@@ -172,6 +193,10 @@ class StuckRecoveryManager:
         self.corrective_align_rad: float = math.radians(float(kwargs.get("corrective_align_deg", RECOVERY_180_ALIGN_DEG)))
         self.corrective_early_exit_turn_rad: float = math.radians(float(kwargs.get("corrective_early_exit_turn_deg", RECOVERY_180_EARLY_EXIT_TURN_DEG)))
 
+        # PIVOT_REVERSE travel and nose-swing side (+1.0 = nose left, -1.0 = nose right)
+        self.reverse_dist_m: float = float(kwargs.get("reverse_dist_m", RECOVERY_REVERSE_DIST_M))
+        self._reset_pivot()
+
         # --- KINEMATIC ESCAPE ARCS PRECOMPUTATION ---
         self.wheelbase = float(wheelbase_m)
         self.max_steer_rad = float(max_steer_rad)
@@ -203,6 +228,59 @@ class StuckRecoveryManager:
         self._arc_pts_center[:, 0] = 0.0
         self._arc_pts_center[:, 1] = self.origin_y + self._arc_s
 
+    # --- PIVOT_REVERSE SIDE VOTE & DISTANCE ---
+    def _reset_pivot(self, gap_side_hint: float = 0.0) -> None:
+        self._rev_travel_m: float = 0.0
+        self._rev_side: Optional[float] = None
+        self._rev_switch_frames: int = 0
+        self._gap_side_hint: float = max(-1.0, min(1.0, float(gap_side_hint)))
+        self._decel_hold_steer: float = 0.0
+
+    def vote_reverse_side(
+        self,
+        tof: TofSummary,
+        is_left_pinned: bool = False,
+        is_right_pinned: bool = False,
+        heading_err: Optional[float] = None,
+    ) -> float:
+        """Scores which way the nose should swing while reversing (> 0 = left, < 0 = right).
+
+        The gap the planner was already aiming for leads, the live open side can outvote a weak
+        memory, and the breadcrumb trail only breaks ties. Backing along the trail undoes the turn
+        the car still has to make, so it leads only when the car is turned well past 90 deg from it.
+        """
+        score = REV_VOTE_GAP * self._gap_side_hint
+        score += REV_VOTE_OPEN * max(-1.0, min(1.0, (tof.avg_l - tof.avg_r) / 0.30))
+        if is_left_pinned != is_right_pinned:
+            score += -REV_VOTE_PIN if is_left_pinned else REV_VOTE_PIN
+        if heading_err is not None:
+            err_deg = math.degrees(heading_err)
+            past_90 = max(0.0, min(1.0, (abs(err_deg) - 90.0) / 30.0))
+            w_bc = REV_VOTE_BREADCRUMB + past_90 * (REV_VOTE_BREADCRUMB_UTURN - REV_VOTE_BREADCRUMB)
+            score += w_bc * max(-1.0, min(1.0, err_deg / 45.0))
+        return score
+
+    def _update_reverse_side(self, score: float) -> float:
+        """Keeps the chosen side for the stroke; switches early on and only on a clear, lasting opposite vote."""
+        if self._rev_side is None:
+            self._rev_side = (1.0 if score > 0.0 else -1.0) if abs(score) > 1e-3 else self.preferred_yaw_sign
+        elif score * self._rev_side <= -REV_VOTE_SWITCH and self._rev_travel_m < 0.5 * self.reverse_dist_m:
+            self._rev_switch_frames += 1
+            if self._rev_switch_frames >= 3:
+                self._rev_side = -self._rev_side
+                self._rev_switch_frames = 0
+        else:
+            self._rev_switch_frames = 0
+        self.preferred_yaw_sign = self._rev_side
+        return self._rev_side
+
+    def _pivot_steer(self, side: float, current_v: float) -> float:
+        """Full lock that swings the nose toward `side`: opposite lock in reverse, same side while still rolling forward."""
+        if current_v < 0.5:
+            return -side * self.steer_angle
+        a_lat_max = max(0.1, self.mu_friction) * GRAVITY_G
+        return side * min(self.steer_angle, math.atan((a_lat_max * self.wheelbase) / (current_v * current_v)))
+
     # --- STATE TRANSITION & COMMAND HELPERS ---
     def reset(self) -> None:
         """Resets all recovery state machine timers, flags, and corrective tracking."""
@@ -233,6 +311,8 @@ class StuckRecoveryManager:
         self._wiggle_attempts = 0
         self._wiggle_require_motion = False
 
+        self._reset_pivot()
+
         self.is_left_pinned = False
         self.is_right_pinned = False
 
@@ -249,14 +329,14 @@ class StuckRecoveryManager:
         """Immediately terminates active recovery maneuvers when a safe early exit path is scouted."""
         return self._finish_recovery()
 
-    def _enter_decel_and_center(self) -> Tuple[bool, float, float]:
+    def _enter_decel_and_center(self, hold_steer: float = 0.0) -> Tuple[bool, float, float]:
+        """Stops the car and centers the servo. hold_steer keeps turning during the reverse roll-out."""
         self.state = StuckRecoveryState.DECEL_AND_CENTER
+        self._decel_hold_steer = float(hold_steer)
         self.stroke_timer = 0.0
         self._rev_phys_stall_timer = 0.0
         self._rev_stroke_elapsed = 0.0
-        self.current_cmd_v = 0.0
-        self.current_cmd_steer = 0.0
-        return True, 0.0, 0.0
+        return self._cmd(0.0, self._decel_hold_steer)
 
     def _wiggle_cmd_for_step(self, step: int, front_dist_m: float = 0.25) -> Tuple[float, float]:
         """Returns (velocity, steer) for the given wiggle phase index."""
@@ -616,7 +696,7 @@ class StuckRecoveryManager:
         costmap_obj: Optional[Any] = None,
         **kwargs,
     ) -> float:
-        """Single Source of Truth for Reverse Steering Arbitration."""
+        """Reverse steering for CORRECTIVE_180 (PIVOT_REVERSE uses vote_reverse_side)."""
         if target_yaw is not None:
             heading_err = wrap_to_pi(target_yaw - current_yaw)
             if abs(heading_err) > math.radians(10.0):
@@ -668,7 +748,7 @@ class StuckRecoveryManager:
         hazard_mask: Optional[np.ndarray],
         costmap_obj: Optional[Any],
     ) -> Tuple[bool, float, float]:
-        """Unified execution step for reverse motion across PIVOT_REVERSE and CORRECTIVE_180."""
+        """Reverse motion step for CORRECTIVE_180."""
         steer = self.compute_reverse_steer(
             min_l_tof=tof.min_l,
             min_r_tof=tof.min_r,
@@ -700,6 +780,7 @@ class StuckRecoveryManager:
         is_right_pinned: Optional[bool] = None,
         is_wrong_way: Optional[bool] = None,
         open_front_stall: bool = False,
+        gap_side_hint: float = 0.0,
         **kwargs,
     ):
         """Immediately engages recovery maneuver.
@@ -757,27 +838,15 @@ class StuckRecoveryManager:
         self._rev_phys_stall_timer = 0.0
         self._rev_stroke_elapsed = 0.0
 
+        # steer_dir only decides when the vote has nothing to go on
         if steer_dir is not None:
             self.preferred_yaw_sign = 1.0 if steer_dir > 0 else -1.0
-        elif is_left_pinned and not is_right_pinned:
-            self.preferred_yaw_sign = 1.0
-        elif is_right_pinned and not is_left_pinned:
-            self.preferred_yaw_sign = -1.0
-        elif abs(heading_err) > math.radians(25.0):
-            self.preferred_yaw_sign = 1.0 if heading_err > 0 else -1.0
-        else:
-            self.preferred_yaw_sign = -1.0
-
-        target_steer = self.compute_reverse_steer(
-            current_yaw=current_yaw,
-            target_yaw=target_breadcrumb_yaw,
-            current_v=current_v,
-            preferred_sign=self.preferred_yaw_sign,
-            is_left_pinned=is_left_pinned,
-            is_right_pinned=is_right_pinned,
-            hazard_mask=hazard_mask,
-            costmap_obj=costmap_obj,
-        )
+        self._reset_pivot(gap_side_hint)
+        side = self._update_reverse_side(self.vote_reverse_side(
+            tof, bool(is_left_pinned), bool(is_right_pinned),
+            yaw_diff if target_breadcrumb_yaw is not None else None,
+        ))
+        target_steer = self._pivot_steer(side, current_v)
         self.current_cmd_v = -self.reverse_speed if instant_reverse else float(current_v)
         self.current_cmd_steer = target_steer if instant_reverse else float(current_steer)
 
@@ -886,11 +955,15 @@ class StuckRecoveryManager:
 
         # PHASE 3: DECELERATE SPEED TO 0 WHILE CENTERING SERVO
         if self.state == StuckRecoveryState.DECEL_AND_CENTER:
-            is_centered = (abs(active_steer) <= 0.04) and (abs(self.current_cmd_steer) <= 0.02)
+            if current_v < 0.0:
+                self._rev_travel_m += -current_v * dt
+            if current_v > -0.25:
+                self._decel_hold_steer = 0.0
+            is_centered = (abs(active_steer) <= 0.04) and (abs(self._decel_hold_steer) <= 0.02)
             is_stopped = (abs(current_v) <= 0.15)
             if (is_centered and is_stopped) or (self.stroke_timer >= 0.25):
                 return self._finish_recovery()
-            return self._cmd(0.0, 0.0)
+            return self._cmd(0.0, self._decel_hold_steer)
 
         # Parse ToF sensor summary and evaluate clearances
         tof = self.parse_cached_tofs(cached_tofs)
@@ -961,7 +1034,7 @@ class StuckRecoveryManager:
             v_cmd, steer_cmd = self._wiggle_cmd_for_step(self._wiggle_step, front_dist_m=tof.d_straight)
             return self._cmd(v_cmd, steer_cmd)
 
-        # REVERSE STROKE EXECUTION (Shared by PIVOT_REVERSE and CORRECTIVE_180[REVERSE])
+        # REVERSE STROKE EXECUTION (PIVOT_REVERSE and CORRECTIVE_180[REVERSE])
         if self.state == StuckRecoveryState.PIVOT_REVERSE or (
             self.state == StuckRecoveryState.CORRECTIVE_180 and self.corrective_substate == "REVERSE"
         ):
@@ -1000,19 +1073,33 @@ class StuckRecoveryManager:
                     )
                     return self._cmd(self.corrective_forward_speed, self.corrective_steer_dir * self.steer_angle)
 
-                if self.total_recovery_timer >= RECOVERY_TOTAL_TIMEOUT_S and tof.d_straight >= self.clearance_exit_m:
+                if current_v < 0.0:
+                    self._rev_travel_m += -current_v * dt
+
+                # The way ahead opened (or the trigger was a false contact reading) before we backed up: keep driving
+                if (
+                    self._rev_travel_m <= 0.0
+                    and current_v > 0.30
+                    and tof.d_straight >= RECOVERY_CANCEL_FRONT_M
+                    and phys_unpinned
+                ):
                     return self._finish_recovery()
-                if self.stroke_timer >= RECOVERY_EXIT_MIN_TIME_S and front_cleared and any_tof_cleared:
+
+                side = self._update_reverse_side(self.vote_reverse_side(
+                    tof, is_l_pinned, is_r_pinned, y_diff if target_breadcrumb_yaw is not None else None
+                ))
+                rev_v = max(0.0, -current_v)
+                stop_m = rev_v * RECOVERY_REVERSE_STOP_LAG_S + rev_v * rev_v / (2.0 * RECOVERY_REVERSE_STOP_DECEL)
+                if self._rev_travel_m > 0.0 and self._rev_travel_m + stop_m >= self.reverse_dist_m:
                     self._wiggle_attempts = 0
-                    return self._enter_decel_and_center()
+                    return self._enter_decel_and_center(hold_steer=-side * self.steer_angle)
                 if is_rev_phys_stalled:
                     return self._enter_wiggle_escape()
                 if self.stroke_timer >= RECOVERY_REVERSE_STROKE_MAX_S:
                     if tof.d_straight >= self.clearance_exit_m:
                         return self._enter_decel_and_center()
                     return self._enter_wiggle_escape()
-                t_yaw = target_breadcrumb_yaw
-                p_sign = self.preferred_yaw_sign
+                return self._cmd(-self.reverse_speed, self._pivot_steer(side, current_v))
             else:
                 self.corrective_used_reverse = True
                 self.corrective_reverse_timer += dt
@@ -1071,10 +1158,6 @@ class StuckRecoveryManager:
                 return self._step_reverse_stroke(
                     tof, current_yaw, t_yaw, current_v, p_sign, False, False, hazard_mask, costmap_obj
                 )
-
-            return self._step_reverse_stroke(
-                tof, current_yaw, t_yaw, current_v, p_sign, is_l_pinned, is_r_pinned, hazard_mask, costmap_obj
-            )
 
         # PHASE 2: CORRECTIVE 180 AUTO-CORRECTION ARC (FORWARD SUBSTATE)
         if self.state == StuckRecoveryState.CORRECTIVE_180:

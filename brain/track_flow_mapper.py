@@ -292,7 +292,13 @@ class ImuTrackFlowMapper:
         wrong-way until the forward filter confirms >= 2.0 m of clean forward lock
         (so moving the robot to a different track without pressing Reset can never
         cause a bogus 180).
+
+        An unfinished Lap-1 recording is dropped: its x/y positions belong to the
+        odometry frame that the stop re-zeroes, so continuing it can close a false loop.
         """
+        if not self.locked:
+            self.reset()
+            return
         self._was_paused = True
         self._armed_since_pause = False
         self._post_pause_fwd_confirm_m = 0.0

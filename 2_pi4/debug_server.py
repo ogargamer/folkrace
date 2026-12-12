@@ -78,6 +78,7 @@ SERVO_PULSE_MIN_US = 500.0
 SERVO_PULSE_MAX_US = 2500.0
 START_DELAY_S = 5.0        # Phone Start: countdown on the Pi before the planner is started
 RUN_LINK_FRESH_S = 1.5     # Planner heartbeat is 2 Hz; a link is "ready" if it was OK this recently
+TOF_SENSOR_LABELS = {"1": "left outer", "2": "left center", "3": "right outer", "4": "right center"}
 # Dashboard commands that cancel a pending phone countdown
 COUNTDOWN_CANCEL_ACTIONS = frozenset((
     "motors", "estop", "reset", "reconnect", "reset_ports", "planner", "new_session_reset_flow",
@@ -127,6 +128,7 @@ class DebugServerState:
         self._planner_reported_running: bool = False
         self._planner_reported_mode: str = ""
         self._link_ok_t: Dict[str, float] = {}
+        self._parts_seen: Set[str] = set()  # Encoders, motors and ToF sensors the MCUs have reported on
         self.fake_data_active: bool = False
         self.planner_running: bool = False
         self._bench_t0: float = time.time()
@@ -278,23 +280,73 @@ class DebugServerState:
         flags = pkt.get("flags") if isinstance(pkt.get("flags"), dict) else {}
         if pkt.get("mcu_main_connected"):
             self._link_ok_t["main"] = now
-            if flags.get("stm32_front") or flags.get("stm32_rear"):
-                self._link_ok_t["stm32"] = now
+            for board in ("stm32_front", "stm32_rear"):
+                if flags.get(board):
+                    self._link_ok_t[board] = now
+            if flags.get("imu_online", True):
+                self._link_ok_t["imu"] = now
+            stm = pkt.get("stm32_telem") if isinstance(pkt.get("stm32_telem"), dict) else {}
+            for end, key in (("F", "front"), ("R", "rear")):
+                axle = stm.get(key) or {}
+                if not axle.get("online"):
+                    continue
+                for n in (1, 2):
+                    wheel = end + ("L" if n == axle.get("left_motor", 1) else "R")
+                    self._parts_seen.update(("enc" + wheel, "motor" + wheel))
+                    if axle.get(f"enc{n}_ok", True):
+                        self._link_ok_t["enc" + wheel] = now
+                    if not axle.get(f"m{n}_fault"):
+                        self._link_ok_t["motor" + wheel] = now
+        if pkt.get("mcu_tof_connected"):
+            self._link_ok_t["tof_board"] = now
+            for sid, online in (pkt.get("tof_sensor_online") or {}).items():
+                self._parts_seen.add("tof" + str(sid))
+                if online:
+                    self._link_ok_t["tof" + str(sid)] = now
         if pkt.get("tof_front_ok"):
             self._link_ok_t["tof"] = now
 
+    def _link_fresh(self, key: str) -> bool:
+        seen = self._link_ok_t.get(key)
+        return seen is not None and time.monotonic() - seen <= RUN_LINK_FRESH_S
+
     def run_blockers(self) -> List[str]:
-        """Reasons the car cannot start driving right now (same links the planner requires)."""
-        now = time.monotonic()
+        """Reasons Start is refused. Sensor faults are not among them, see run_warnings()."""
         out = []
-        if self._planner_seen_t <= 0.0 or now - self._planner_seen_t > RUN_LINK_FRESH_S:
+        if self._planner_seen_t <= 0.0 or time.monotonic() - self._planner_seen_t > RUN_LINK_FRESH_S:
             out.append("Planner not running")
-        for key, label in (("main", "ESP32 Main offline"), ("stm32", "Motor boards offline"), ("tof", "Front ToF offline")):
-            seen = self._link_ok_t.get(key)
-            if seen is None or now - seen > RUN_LINK_FRESH_S:
-                out.append(label)
         if self.auto_servo_center.is_running() or self.auto_steering_cal.is_running():
             out.append("Calibration running")
+        return out
+
+    def is_holding(self) -> bool:
+        """True while the planner would not move the car: it needs Main, one motor board and the front ToF."""
+        return not (self._link_fresh("main") and self._link_fresh("tof")
+                    and (self._link_fresh("stm32_front") or self._link_fresh("stm32_rear")))
+
+    def run_warnings(self) -> List[str]:
+        """What is wrong with the hardware, for the phone page."""
+        out = []
+        front, rear = self._link_fresh("stm32_front"), self._link_fresh("stm32_rear")
+        if not self._link_fresh("main"):
+            out.append("ESP32 Main offline")  # Boards, encoders and IMU report through it
+        else:
+            if not front and not rear:
+                out.append("Motor boards offline")
+            elif not front or not rear:
+                out.append(("Front" if not front else "Rear") + " motor board offline")
+            if not self._link_fresh("imu"):
+                out.append("IMU offline")
+            for wheel, board_ok in (("FL", front), ("FR", front), ("RL", rear), ("RR", rear)):
+                for part, label in (("enc", "encoder"), ("motor", "motor")):
+                    if board_ok and part + wheel in self._parts_seen and not self._link_fresh(part + wheel):
+                        out.append(f"{wheel} {label} fault")
+        if not self._link_fresh("tof"):
+            out.append("Front ToF offline")
+        if self._link_fresh("tof_board"):
+            for sid, name in TOF_SENSOR_LABELS.items():
+                if "tof" + sid in self._parts_seen and not self._link_fresh("tof" + sid):
+                    out.append(f"ToF {name} offline")
         return out
 
     def _run_state(self) -> str:
@@ -320,6 +372,8 @@ class DebugServerState:
                 "delay_s": START_DELAY_S,
                 "token": self.run_token,
                 "blockers": self.run_blockers(),
+                "warnings": self.run_warnings(),
+                "holding": self.is_holding(),
                 "message": self.run_message,
                 "v": round(float(self.latest_pkt.get("v_real") or 0.0), 2),
             }
@@ -356,7 +410,6 @@ class DebugServerState:
                 return
             blockers = self.run_blockers()
             if blockers:
-                # The planner would stay armed and drive off whenever the link returns
                 self.cancel_countdown("Start cancelled: " + ", ".join(blockers))
                 return
             self.set_planner_run(True)

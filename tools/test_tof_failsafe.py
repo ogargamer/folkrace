@@ -8,6 +8,7 @@ checks the motion commands it sends to the ESP32.
   4. Pressing Stop during the restart cancels the automatic resume
   5. A hub that stays offline disarms the planner
   6. The bridge needs only one fresh front sensor, brakes when both are late, and ignores side sensors
+  7. An ESP32 Main reboot is detected once, and normal running never looks like one
 Uses UDP port 9877 (fixed in the runner), so it cannot run next to a live MCU bridge.
 """
 
@@ -42,6 +43,7 @@ class Rig:
         self.rx.setblocking(False)
         self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.v = 1.5
+        self.seq = 10000  # ESP32 Main frame counter, restarts from 0 when it reboots
         env = dict(os.environ, SENSOR_UDP_PORT=str(SENSOR_PORT), PLANNER_CMD_UDP_PORT=str(CMD_PORT),
                    DEBUG_UDP_PORT=str(DEBUG_PORT), PYTHONIOENCODING="utf-8")
         boot = (
@@ -65,7 +67,9 @@ class Rig:
         t0 = time.perf_counter()
         n = 0
         while time.perf_counter() - t0 < seconds:
+            self.seq += 1
             pkt = {
+                "seq": self.seq,
                 "rpms_act": [0] * 4, "v_est": self.v, "steer_actual_deg": 0.0, "gyro_z": 0.0, "yaw_deg": 0.0,
                 "mcu_main_connected": True, "flags": {"stm32_front": True, "stm32_rear": True, "imu_online": True},
                 "mcu_tof_connected": hub, "tof_front_ok": front_ok, "tof_front_stale": stale,
@@ -86,6 +90,10 @@ class Rig:
                 else:
                     text.append(raw.decode("ascii", "ignore").strip())
         return motion, text
+
+    def read_log(self) -> str:
+        with open(self.log.name, encoding="utf-8", errors="replace") as f:
+            return f.read()
 
     def close(self) -> str:
         self.proc.terminate()
@@ -190,6 +198,13 @@ def test_runner(rig: Rig) -> None:
     motion, text = rig.run(0.8)
     assert all(m[0] == 0.0 for m in motion) and "MOTORS" not in text, "resumed after the time limit"
     print("  [5] long outage disarms: PASS")
+
+    # 7. ESP32 Main reboot restarts the IMU heading, so the learned track must be dropped (once)
+    assert "ESP32 Main rebooted" not in rig.read_log(), "false reboot detection during normal running"
+    rig.seq = 0
+    rig.run(0.5)
+    assert rig.read_log().count("ESP32 Main rebooted") == 1, "ESP32 Main reboot not detected exactly once"
+    print("  [7] ESP32 Main reboot relearns the track: PASS")
 
 
 def test_bridge() -> None:

@@ -120,6 +120,102 @@ def test_open_front_stuck_detector():
     print("  -> PASSED")
 
 
+def _walls(left: float, right: float, front: float):
+    """16-channel readings: left pod zones look right, right pod zones look left."""
+    tofs = _open_tofs(0.0)
+    for name in tofs:
+        if "15.4deg" in name or "4.1deg" in name:
+            tofs[name] = front
+        else:
+            tofs[name] = right if "front_left" in name else left
+    return tofs
+
+
+def _run_reverse(brain, tofs, gap_side, breadcrumb_yaw=None):
+    """Closed-loop reverse stroke on a point model; returns (travel_m, sides used, state after)."""
+    rec = brain.recovery_manager
+    rec.reset()
+    rec.trigger_emergency_recovery(
+        current_v=0.0, cached_tofs=tofs, gap_side_hint=gap_side,
+        target_breadcrumb_yaw=breadcrumb_yaw, current_yaw=0.0, is_wrong_way=False,
+    )
+    assert rec.state == StuckRecoveryState.PIVOT_REVERSE
+    dt, v, travel, sides = 1.0 / 60.0, 0.0, 0.0, set()
+    for _ in range(90):
+        active, v_cmd, _ = rec.update(
+            dt=dt, current_v=v, cached_tofs=tofs, current_yaw=0.0,
+            target_breadcrumb_yaw=breadcrumb_yaw, is_wrong_way=False,
+        )
+        if not active:
+            break
+        if rec.state == StuckRecoveryState.PIVOT_REVERSE:
+            sides.add(rec._rev_side)
+        v += max(-7.0 * dt, min(7.0 * dt, v_cmd - v))
+        travel += max(0.0, -v) * dt
+    return travel, sides, rec.state
+
+
+def test_reverse_distance_and_side_vote():
+    print("\n[Reverse] ~0.30 m stroke toward the remembered gap / open side...")
+    brain = AutonomousBrain(disable_alt_solver=True)
+    brain.reset((0.0, 0.0, 0.0))
+    wide_left = _walls(left=1.0, right=0.15, front=0.10)
+    wide_right = _walls(left=0.15, right=1.0, front=0.10)
+
+    # Breadcrumbs alone would undo the corner (+/-60 deg back along the trail): the gap side must win
+    for tofs, side in ((wide_left, 1.0), (wide_right, -1.0)):
+        travel, sides, state = _run_reverse(brain, tofs, gap_side=side, breadcrumb_yaw=math.radians(-60.0 * side))
+        assert sides == {side}, f"Expected nose side {side}, got {sides}"
+        assert 0.24 <= travel <= 0.36, f"Reverse travel {travel:.2f} m"
+        assert state == StuckRecoveryState.NORMAL_DRIVE
+
+    # A clear memory beats a slightly more open wrong side; a weak one loses to the live view
+    _, sides, _ = _run_reverse(brain, _walls(left=0.38, right=0.21, front=0.10), gap_side=-0.92)
+    assert sides == {-1.0}
+    _, sides, _ = _run_reverse(brain, wide_right, gap_side=0.3)
+    assert sides == {-1.0}
+
+    # Even surroundings: breadcrumbs break the tie. Turned far past 90 deg from the trail: they lead.
+    even = _walls(left=0.20, right=0.20, front=0.10)
+    _, sides, _ = _run_reverse(brain, even, gap_side=0.0, breadcrumb_yaw=math.radians(40.0))
+    assert sides == {1.0}
+    _, sides, _ = _run_reverse(brain, even, gap_side=0.9, breadcrumb_yaw=math.radians(-125.0))
+    assert sides == {-1.0}
+
+    # Both corners touching: steer toward the gap instead of straight back
+    rec = brain.recovery_manager
+    rec.reset()
+    rec.trigger_emergency_recovery(current_v=0.0, cached_tofs=_walls(0.03, 0.03, 0.03), gap_side_hint=1.0)
+    _, _, steer = rec.update(dt=0.016, current_v=-0.5, cached_tofs=_walls(0.03, 0.03, 0.03))
+    assert steer < -0.3, f"Expected full right lock (nose left), got {steer:.2f}"
+
+    # False contact reading at speed: the front reads clear again, so drive on without braking to a stop
+    rec.reset()
+    rec.trigger_emergency_recovery(current_v=2.5, cached_tofs=_walls(0.6, 0.6, 0.03))
+    active, _, _ = rec.update(dt=0.016, current_v=2.5, cached_tofs=_walls(0.6, 0.6, 1.5))
+    assert not active and rec.state == StuckRecoveryState.NORMAL_DRIVE
+    print("  -> PASSED")
+
+
+def test_wall_braking():
+    print("\n[Braking] Speed target near a wall...")
+    brain = AutonomousBrain(disable_alt_solver=True)
+    brain.reset((0.0, 0.0, 0.0))
+    cap = brain._limit_speed_for_wall
+    # Open road is untouched, also when a near wall sits beside a deep gap straight ahead
+    assert cap(4.0, 3.5, 2.4, 0.0, 2.4) == 4.0
+    assert cap(4.0, 3.5, 0.9, 0.3, 2.3) == 4.0
+    # Wall ahead with the gap to the side: strong braking, never below cruise minimum
+    t = cap(4.0, 3.5, 1.0, 1.0, 0.8)
+    assert brain.v_cruise_min <= t <= 3.5 - 0.6, f"Expected firm braking, got {t:.2f}"
+    # The planner's target jumping back up must not release the brakes at once
+    low = cap(2.0, 3.0, 0.9, 1.0, 0.8)
+    assert cap(3.2, 3.0, 0.9, 1.0, 0.8) <= low + 1e-6
+    # At turning speed nothing is limited below cruise minimum
+    assert cap(1.5, 1.4, 0.35, 1.0, 0.4) >= brain.v_cruise_min
+    print("  -> PASSED")
+
+
 def test_seeded_turn1_breadcrumbs():
     print("\n[Test 3] Seeded Turn-1 anti-wrong-way breadcrumbs...")
     dog = BreadcrumbWatchdog(lookback_m=8.0, duration_scale=0.35, spacing_m=0.05, max_timeout_s=6.0)
@@ -202,6 +298,8 @@ def test_param_wiring_and_cleanup():
 if __name__ == "__main__":
     test_synced_sl_mpc_params()
     test_open_front_stuck_detector()
+    test_reverse_distance_and_side_vote()
+    test_wall_braking()
     test_seeded_turn1_breadcrumbs()
     test_param_wiring_and_cleanup()
     print("\nALL BRAIN UPGRADE TESTS PASSED!")

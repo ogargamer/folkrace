@@ -20,7 +20,13 @@ for path_dir in (ROOT_DIR, PI4_DIR):
 import debug_server as ds  # noqa: E402
 
 DELAY_S = 0.4
-BRIDGE_OK = {"mcu_main_connected": True, "tof_front_ok": True, "flags": {"stm32_front": True, "stm32_rear": True}}
+AXLE_OK = {"online": True, "left_motor": 1, "enc1_ok": True, "enc2_ok": True, "m1_fault": False, "m2_fault": False}
+BRIDGE_OK = {
+    "mcu_main_connected": True, "mcu_tof_connected": True, "tof_front_ok": True,
+    "tof_sensor_online": {"1": True, "2": True, "3": True, "4": True},
+    "flags": {"stm32_front": True, "stm32_rear": True, "imu_online": True},
+    "stm32_telem": {"front": AXLE_OK, "rear": AXLE_OK},
+}
 
 
 class PhoneRunTest(unittest.TestCase):
@@ -99,16 +105,36 @@ class PhoneRunTest(unittest.TestCase):
         time.sleep(DELAY_S * 1.5)
         self.assertNotIn(b"START\n", self.planner_cmds)
 
-    def test_missing_link_blocks_start_and_cancels_countdown(self) -> None:
+    def test_sensor_fault_warns_but_does_not_block_start(self) -> None:
         self.state._link_ok_t.pop("tof")
-        self.assertIn("Front ToF offline", self.start()["error"])
-        self.feed()
+        res = self.start()
+        self.assertTrue(res["ok"])
+        self.assertIn("Front ToF offline", res["warnings"])
+        self.assertTrue(res["holding"])
+        time.sleep(DELAY_S * 1.8)
+        self.assertEqual(self.planner_cmds, [b"START\n"])
+
+    def test_faults_are_named(self) -> None:
+        self.assertEqual(self.req("/api/run")["warnings"], [])
+        self.state._link_ok_t.clear()
+        rear = dict(AXLE_OK, left_motor=2, enc1_ok=False, m2_fault=True)
+        bridge = dict(BRIDGE_OK, stm32_telem={"front": AXLE_OK, "rear": rear},
+                      tof_sensor_online={"1": False, "2": True, "3": True, "4": True},
+                      flags=dict(BRIDGE_OK["flags"], imu_online=False))
+        self.feed(bridge=bridge)
+        st = self.req("/api/run")
+        self.assertEqual(st["warnings"],
+                         ["IMU offline", "RL motor fault", "RR encoder fault", "ToF left outer offline"])
+        self.assertFalse(st["holding"])
+
+    def test_missing_planner_blocks_start_and_cancels_countdown(self) -> None:
         self.assertTrue(self.start()["ok"])
-        self.state._link_ok_t.pop("main")
+        self.state._planner_seen_t = 0.0
         time.sleep(DELAY_S * 1.8)
         st = self.req("/api/run")
         self.assertEqual(self.planner_cmds, [])
         self.assertIn("Start cancelled", st["message"])
+        self.assertIn("Planner not running", self.start()["error"])
 
     def test_dashboard_estop_cancels_countdown_but_keepalive_does_not(self) -> None:
         self.start()

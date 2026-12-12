@@ -20,6 +20,7 @@
   #big { font-size: 44px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
   #big.count { font-size: 96px; color: #ffc53d; }
   #sub { font-size: 16px; color: #a9b8c8; min-height: 40px; }
+  #warn { font-size: 17px; font-weight: 700; color: #ffc53d; }
   button { width: 100%; border: 0; border-radius: 18px; color: #fff; font: 800 34px system-ui, sans-serif; touch-action: manipulation; }
   button:active { filter: brightness(1.25); }
   #start { height: 24%; min-height: 84px; background: #12813f; }
@@ -28,7 +29,7 @@
 </style>
 </head>
 <body>
-<div id="status" aria-live="polite"><div id="big">…</div><div id="sub">Connecting</div></div>
+<div id="status" aria-live="polite"><div id="big">…</div><div id="sub">Connecting</div><div id="warn"></div></div>
 <button id="start" disabled>START</button>
 <button id="stop">STOP</button>
 <script>
@@ -66,6 +67,7 @@ function render() {
   const online = st && performance.now() - lastOk < LOST_MS;
   const counting = online && !stopping && st.state === "countdown";
   big.className = counting ? "count" : "";
+  $("warn").textContent = online ? st.warnings.join(" · ") : "";
   if (stopping) {
     big.textContent = "STOPPING";
     sub.textContent = online ? "" : "No answer from the car, still sending Stop";
@@ -78,8 +80,10 @@ function render() {
     sub.textContent = "Starting, press STOP to cancel";
   } else {
     const blocked = st.state === "stopped" && st.blockers.length;
-    big.textContent = blocked ? "NOT READY" : LABEL[st.state];
-    sub.textContent = st.state === "running" ? [st.v.toFixed(1) + " m/s", ...st.blockers].join(" · ")
+    const waiting = st.state === "running" && st.holding;  // armed: moves as soon as the link returns
+    big.textContent = blocked ? "NOT READY" : waiting ? "WAITING" : LABEL[st.state];
+    sub.textContent = waiting ? "Drives off when the fault clears, STOP to cancel"
+      : st.state === "running" ? st.v.toFixed(1) + " m/s"
       : st.blockers.join(" · ") || note || st.message;
   }
   $("start").disabled = !online || stopping || starting || st.blockers.length > 0 || !["stopped", "braking"].includes(st.state);

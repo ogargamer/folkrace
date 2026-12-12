@@ -97,6 +97,11 @@ class PoseTracker:
         self.proj_v = 0.0
         self.proj_steer = 0.0
 
+    @property
+    def imu_frame_offset(self) -> float:
+        """Local yaw minus IMU yaw (rad). Changes whenever reset() re-zeroes the local frame."""
+        return self._imu_yaw_offset if self._imu_yaw_offset is not None else 0.0
+
     def update_odometry(
         self,
         v_est: float,

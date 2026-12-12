@@ -200,6 +200,7 @@ def _reset_brain_idle(brain: AutonomousBrain) -> None:
     brain.recovery_manager.reset()
     brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
     brain.pose_tracker.reset()
+    brain.track_flow.mark_manual_pause()
 
 
 def reconstruct_flog_to_db(
