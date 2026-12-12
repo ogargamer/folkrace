@@ -362,7 +362,8 @@ def run_path_planner():
             now_mono = time.monotonic()
             while True:
                 try:
-                    raw_bytes, _ = sensor_sock.recvfrom(4096)
+                    # Full datagram: a smaller buffer silently truncates the JSON and drops all MCU/ToF data
+                    raw_bytes, _ = sensor_sock.recvfrom(65535)
                     if b'"rpms_act"' in raw_bytes:
                         raw_mcu_bytes = raw_bytes
                     if b'"tof_ranges_raw"' in raw_bytes or b'"tof"' in raw_bytes:
