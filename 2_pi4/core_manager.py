@@ -3,7 +3,7 @@
   FOLKRACE PI 4: MULTI-CORE CPU AFFINITY & TASK SCHEDULING MANAGER
 ================================================================================
   Provides hard hardware isolation across the 4 Cortex-A72 cores of the BCM2711:
-    - Core 0: Linux OS kernel, network stack, Wi-Fi, SSH, fan daemon.
+    - Core 0: Linux OS kernel, network stack, Wi-Fi, SSH.
     - Core 1: Deterministic Real-Time Path Planning Pipeline (C++ Costmap + SL-MPC).
     - Core 2: Telemetry Gathering, SQLite Flight Recorder & Web Debug Server.
     - Core 3: Auxiliary / I/O thread pool (available for disk sync / web compression).

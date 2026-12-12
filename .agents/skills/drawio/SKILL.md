@@ -53,7 +53,7 @@ python tools/drawio_tool.py extract-assets [file] --out-dir scratch/extracted_as
   - STM32G474 Front/Rear: `4_stm32/src/config_pins.h`, `4_stm32/src/main.cpp`, `4_stm32/PINOUT.md`
   - ESP32_Main (IMU, Servo, STM32 UART1/2, wheel signs): `3_esp32/ESP32_Main/include/config.h`, `3_esp32/ESP32_Main/include/vehicle_params.h`, `3_esp32/ESP32_Main/src/imu_bno08x.cpp`
   - ESP32_ToF (4x VL53L8CX): `3_esp32/ESP32_ToF/src/main.cpp` (lines 14-38; ignore legacy `include/tof_pinout.h`)
-  - Raspberry Pi 4 host links & fan: `2_pi4/mcu_uart_bridge.py`, `2_pi4/fan_control.py`, `platformio.ini` (`ARDUINO_USB_CDC_ON_BOOT=0` uses CH343P `COM` port on YD-ESP32-S3, which enumerates as `/dev/ttyACM*`).
+  - Raspberry Pi 4 host links: `2_pi4/mcu_uart_bridge.py`, `platformio.ini` (`ARDUINO_USB_CDC_ON_BOOT=0` uses CH343P `COM` port on YD-ESP32-S3, which enumerates as `/dev/ttyACM*`).
 - **Electrical verification checklist**:
   - Keep high-current motor power GND (4x SimpleFOC Mini) star-returned to the battery XT30 GND, not routed through the 5V logic buck `OUT-`.
   - Verify UART TX->RX crossovers (`ESP TX17/15 -> STM32 PA10 RX`, `ESP RX18/16 <- STM32 PA9 TX`) and common GND reference.
