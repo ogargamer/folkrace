@@ -3,7 +3,7 @@
 ToF sensor-loss tests (brain level, no hardware):
   1. Offline sensor cone becomes blind space; a healthy rig has none
   2. The gap scout never reaches far into blind space (unknown is not open space)
-  3. Health monitor: speed caps (both front 0, one front cruise min, side 1.5x), side hold, front never holds
+  3. Health monitor: speed caps (both front 0, one front 2.5x, side 1.5x), side hold, front never holds
   4. Health monitor: a side sensor that looks blind is treated as offline, and is released when it sees again
   5. Brain: the speed caps hold end to end, and a healthy rig is not limited
 """
@@ -20,7 +20,7 @@ if REPO_ROOT not in sys.path:
 
 from brain.autonomous_brain import AutonomousBrain
 from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
-from brain.tof_gap_scout import ToFGapScout
+from brain.tof_gap_scout import ToFGapScout, FRONT_TOF_SENSOR_RIG
 from brain.tof_health import ToFHealthMonitor, SENSOR_SLOTS
 
 DT = 1.0 / 60.0
@@ -107,10 +107,10 @@ def test_monitor_speed_caps():
 
     m.reset()
     h = m.update(rig(1.0, s2=0.0), 1.0, DT, VMIN)
-    assert h.dead_ids == (2,) and math.isclose(h.speed_cap_mps, VMIN), h
+    assert h.dead_ids == (2,) and math.isclose(h.speed_cap_mps, 2.5 * VMIN), h
     m.reset()
     h = m.update(rig(1.0, s4=0.0), 1.0, DT, VMIN)
-    assert h.dead_ids == (4,) and math.isclose(h.speed_cap_mps, VMIN), h
+    assert h.dead_ids == (4,) and math.isclose(h.speed_cap_mps, 2.5 * VMIN), h
     m.reset()
     h = m.update(rig(1.0, s2=0.0, s4=0.0), 1.0, DT, VMIN)
     assert h.speed_cap_mps == 0.0 and h.reason.startswith("BOTH_FRONT"), h
@@ -136,13 +136,29 @@ def test_monitor_speed_caps():
     m.reset()
     m.update(rig(1.0), 1.0, DT, VMIN)
     h = m.update(rig(1.0, s2=0.0), 1.0, DT, VMIN)
-    assert h.dead_ids == (2,) and h.ranges[0:4] == [0.0] * 4
+    assert h.dead_ids == (2,) and all(v > 0.0 for v in h.ranges[0:4]), "one dead front sensor is filled"
 
     # Front + side together: the lowest limit wins
     m.reset()
     for _ in range(10):
         h = m.update(rig(1.0, s2=0.0, s1=0.0), 1.0, DT, VMIN)
-    assert math.isclose(h.speed_cap_mps, VMIN)
+    assert math.isclose(h.speed_cap_mps, VMIN) and h.ranges[0:4][1:] == [0.0] * 3, "no side neighbour, no fill"
+    print("  -> PASSED")
+
+
+def test_front_fill_follows_wall():
+    print("\n[Test 3b] A dead front sensor is filled along the wall its neighbours see...")
+    for sid, sign in ((2, 1.0), (4, -1.0)):
+        # Flat wall 0.25 m to the side the dead sensor looks at (FL looks right, FR looks left)
+        true = []
+        for _, x, _, heading, max_r in FRONT_TOF_SENSOR_RIG:
+            t = (sign * 0.25 - x) / math.cos(heading) if abs(math.cos(heading)) > 1e-9 else -1.0
+            true.append(min(t, max_r) if t > 0.0 else max_r)
+        slots = SENSOR_SLOTS[sid]
+        blanked = [0.0 if i in slots else v for i, v in enumerate(true)]
+        h = ToFHealthMonitor().update(blanked, 1.0, DT, VMIN)
+        for k in slots[1:]:
+            assert math.isclose(h.ranges[k], true[k], abs_tol=0.05), (sid, k, h.ranges[k], true[k])
     print("  -> PASSED")
 
 
@@ -201,7 +217,7 @@ def test_brain_speed_caps():
     cmd_side, _ = _run_brain(rig(2.40, s1=0.0))
     assert cmd_side <= 1.5 * VMIN + 1e-6, cmd_side
     cmd_front, _ = _run_brain(rig(2.40, s2=0.0))
-    assert cmd_front <= VMIN + 1e-6, cmd_front
+    assert cmd_front <= 2.5 * VMIN + 1e-6 and cmd_front > VMIN, cmd_front
     cmd_both, _ = _run_brain(rig(2.40, s2=0.0, s4=0.0))
     assert abs(cmd_both) < 1e-6, cmd_both
     print(f"  -> PASSED (healthy {cmd_ok:.2f}, side {cmd_side:.2f}, front {cmd_front:.2f}, both {cmd_both:.2f} m/s)")
@@ -211,6 +227,7 @@ if __name__ == "__main__":
     test_blind_mask()
     test_scout_respects_blind_space()
     test_monitor_speed_caps()
+    test_front_fill_follows_wall()
     test_monitor_suspect_side()
     test_brain_speed_caps()
     print("\nAll ToF health tests passed.")
