@@ -572,6 +572,12 @@ struct ToF_Binary_Packet_52 {
 enum ToFPacketMode { TOF_PKT_20 = 0, TOF_PKT_44 = 1, TOF_PKT_52 = 2 };
 static ToFPacketMode g_packet_mode = TOF_PKT_44; // Default: 44-byte multi-target for Pi
 
+// Invalid-status 30 mm returns count as contact only if a sibling zone is valid within this range.
+static constexpr uint16_t kContactCorroborateMm = 400;
+// Frames a zone keeps its last valid distance after losing a valid target (then 3000 mm open space).
+// Flight data: 1 left single-frame dropouts reading as open; longer holds only risk stale values.
+static constexpr uint8_t kInvalidHoldFrames = 2;
+
 static inline bool is_valid_target_status(uint8_t st) {
   // Only ST Table 4 status 5 (100% valid), 6 (wrap around 50%), and 9 (large pulse 50%) are valid.
   // Status 10 (Valid without previous history) is treated as an error/invalid with the rest of errors.
@@ -604,6 +610,13 @@ void send_binary_telemetry(uint8_t sensor_id, VL53L8CX_ResultsData *p_res,
 
   const uint8_t *zones = SENSOR_ZONES[sensor_id - 1];
 
+  // Pass 1: decode both targets of every zone and find each zone's valid distance.
+  uint16_t spad_n[4];
+  uint8_t  st0_a[4], st1_a[4];
+  int16_t  d0_a[4], d1_a[4];
+  bool     valid_a[4];
+  uint16_t valid_mm[4];  // closest valid-status distance, 0 when the zone has none
+
   for (int i = 0; i < 4; i++) {
     uint8_t z = zones[i];
     uint32_t spad = p_res->nb_spads_enabled[z];
@@ -627,29 +640,59 @@ void send_binary_telemetry(uint8_t sensor_id, VL53L8CX_ResultsData *p_res,
     bool valid0 = (is_valid_target_status(st0) && d0 > 0);
     bool valid1 = (is_valid_target_status(st1) && d1 > 0);
 
+    spad_n[i] = spad_count[i];
+    st0_a[i] = st0;
+    st1_a[i] = st1;
+    d0_a[i] = d0;
+    d1_a[i] = d1;
+    valid_a[i] = (valid0 || valid1);
+    valid_mm[i] = valid0 && valid1 ? (uint16_t)(d0 <= d1 ? d0 : d1)
+                  : valid0         ? (uint16_t)d0
+                  : valid1         ? (uint16_t)d1
+                                   : 0;
+  }
+
+  for (int i = 0; i < 4; i++) {
+    uint8_t st0 = st0_a[i];
+    uint8_t st1 = st1_a[i];
+    int16_t d0 = d0_a[i];
+    int16_t d1 = d1_a[i];
+    uint16_t spad = spad_n[i];
+
     bool near0 = (st0 != 0 && st0 != 255 && d0 >= 1 && d0 <= 30);
     bool near1 = (st1 != 0 && st1 != 255 && d1 >= 1 && d1 <= 30);
 
-    if (valid0 || valid1) {
+    // An invalid-status 30 mm return (or SPAD saturation) is only believed as real wall/lens
+    // contact when another zone of this same sensor has a VALID reading within
+    // kContactCorroborateMm. Real contact lights up the neighbouring zones; a lone invalid
+    // 30 mm is a ranging glitch (seen as status 14/4 on a single zone with the others at 3 m).
+    bool contact_corroborated = false;
+    for (int j = 0; j < 4; j++) {
+      if (j != i && valid_a[j] && valid_mm[j] <= kContactCorroborateMm) {
+        contact_corroborated = true;
+        break;
+      }
+    }
+
+    if (valid_a[i]) {
       // Choose the closer (shortest) valid target distance
-      uint16_t chosen = (valid0 && valid1)
-                            ? (uint16_t)(d0 <= d1 ? d0 : d1)
-                            : (valid0 ? (uint16_t)d0 : (uint16_t)d1);
+      uint16_t chosen = valid_mm[i];
       if (chosen < 30) chosen = 30;
       dist_mm[i] = chosen;
       ctx->last_valid_dist_mm[i] = chosen;
       ctx->error_frame_streak[i] = 0;
-    } else if (near0 || near1 || spad == 1024) {
+    } else if ((near0 || near1 || spad == 1024) && contact_corroborated) {
       // Never delay close-proximity / lens-contact saturation reporting
       dist_mm[i] = 30;
       ctx->last_valid_dist_mm[i] = 30;
       ctx->error_frame_streak[i] = 0;
     } else {
-      // 0 valid targets: hold last valid distance for 1 frame before 3000mm open-space fallback
+      // 0 valid targets: hold last valid distance for kInvalidHoldFrames frames before
+      // the 3000mm open-space fallback
       if (ctx->error_frame_streak[i] < 255) {
         ctx->error_frame_streak[i]++;
       }
-      if (ctx->error_frame_streak[i] <= 1 && ctx->last_valid_dist_mm[i] > 0) {
+      if (ctx->error_frame_streak[i] <= kInvalidHoldFrames && ctx->last_valid_dist_mm[i] > 0) {
         dist_mm[i] = ctx->last_valid_dist_mm[i];
       } else {
         dist_mm[i] = 3000; // Open space fallback
