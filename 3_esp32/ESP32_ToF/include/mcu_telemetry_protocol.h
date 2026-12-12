@@ -29,6 +29,7 @@ extern "C" {
 
 #define MSG_ID_CHASSIS_TELEM     0x01
 #define MSG_ID_TOF_TELEM         0x02
+#define MSG_ID_SLIP_DIAG         0x03
 #define MSG_ID_MOTION_CMD        0x10
 
 #define FLAG_OVERRIDE_ACTIVE     (1 << 0)
@@ -116,6 +117,21 @@ typedef struct {
     uint8_t  run_mode;            // 0=IDLE, 1=DRIVE, 2=EMERGENCY_BRAKE, 3=RECOVERY
     uint8_t  checksum;            // XOR over bytes [0 .. 11]
 } MotionCommandPacket;
+
+// =============================================================================
+// 4. SLIP DIAGNOSTIC PACKET (ESP32 Main -> Pi 4), sent right after each chassis packet
+// Total Size: 15 Bytes. Raw, unweighted inputs of the chassis slip_ratio.
+// =============================================================================
+typedef struct {
+    uint8_t  sync[2];             // 0xAA, 0x55
+    uint8_t  msg_type;            // 0x03 (MSG_ID_SLIP_DIAG)
+    uint8_t  payload_len;         // 10 bytes payload
+    uint32_t seq;                 // seq of the chassis packet these terms belong to
+    int16_t  diff_err_mrad_s;     // |rear diff yaw rate - gyro_z| (mrad/s)
+    int16_t  axle_disc_mm_s;      // |front axle speed - rear axle speed| (mm/s)
+    int16_t  accel_mismatch_cm_s2;// |(v_wheel_ref - v_est)/dt - accel_fwd| (cm/s^2, saturates at +-327 m/s^2)
+    uint8_t  checksum;            // XOR over all preceding bytes [0 .. 13]
+} SlipDiagPacket;
 
 #pragma pack(pop)
 

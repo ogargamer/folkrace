@@ -7,8 +7,9 @@
     - File header: magic, format version, frame size, session timestamp,
       meta JSON length, CRC16-CCITT, and UTF-8 metadata JSON (session_id,
       git_commit, vehicle_config.json, best_planner_genome.json, planner_config).
-    - Fixed 161-byte binary frame: 2-byte sync word (0xFA 0xCE), raw 60 Hz ToF
-      + chassis telemetry + Pi 4 planner outputs, ending with CRC16-CCITT.
+    - Fixed 167-byte binary frame (format v2; v1 = 161 bytes, still readable): 2-byte
+      sync word (0xFA 0xCE), raw 60 Hz ToF + chassis telemetry + Pi 4 planner outputs
+      + the three raw slip_ratio inputs, ending with CRC16-CCITT.
     - Non-blocking Core 1 ingestion into a bounded queue; Core 2/3 background
       writer appends ~15 frames every ~250 ms with flush() + periodic os.fsync()
       every ~500 ms so sudden power loss loses at most ~0.25-0.5 s with zero
@@ -34,7 +35,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATA_DIR = os.path.join(BASE_DIR, "data", "recordings")
 
 FLOG_MAGIC = b"FLOG"
-FLOG_VERSION = 1
+FLOG_VERSION = 2          # version written by this logger
+FLOG_SUPPORTED_VERSIONS = (1, 2)
 FRAME_SYNC = b"\xFA\xCE"
 
 # Header prefix: magic(4s), version(H), frame_size(H), session_start_ts(d), meta_len(I), header_crc16(H)
@@ -43,7 +45,7 @@ HEADER_PREFIX_STRUCT = struct.Struct(HEADER_PREFIX_FMT)
 HEADER_PREFIX_NO_CRC_STRUCT = struct.Struct("<4sHHdI")
 HEADER_PREFIX_SIZE = HEADER_PREFIX_STRUCT.size  # 22 bytes
 
-# Fixed 161-byte frame:
+# Fixed frame (v1 = 161 bytes; v2 = v1 + slip terms = 167 bytes):
 #   sync(2s)
 #   step_counter(I), ts_offset_100us(I), sim_time(f), dt(f)
 #   tof_mm(16H), tof_target0_status(16B)
@@ -54,11 +56,17 @@ HEADER_PREFIX_SIZE = HEADER_PREFIX_STRUCT.size  # 22 bytes
 #   mode_id(B), recovery_state_id(B), winner_id(B), shield_chosen_id(b), osqp_iters(B), osqp_iters_alt(B)
 #   step_ms_x100(H), plan_ms_x100(H), map_ms_x100(H), scout_ms_x100(H)
 #   pose_x(f), pose_y(f), pose_yaw(f)
+#   [v2 only] slip_diff_err_mrad_s(h), slip_axle_disc_mm_s(h), slip_accel_mismatch_cm_s2(h); INT16_MIN = n/a
 #   crc16(H)
-FRAME_FORMAT = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3fH"
+FRAME_FORMAT_V1 = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3fH"
+FRAME_FORMAT = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3f3hH"
+FRAME_STRUCT_V1 = struct.Struct(FRAME_FORMAT_V1)
 FRAME_STRUCT = struct.Struct(FRAME_FORMAT)
 FRAME_BODY_STRUCT = struct.Struct(FRAME_FORMAT[:-1])
-FRAME_SIZE = FRAME_STRUCT.size  # 161 bytes
+FRAME_SIZE_V1 = FRAME_STRUCT_V1.size  # 161 bytes
+FRAME_SIZE = FRAME_STRUCT.size        # 167 bytes (current)
+FRAME_SIZE_BY_VERSION = {1: FRAME_SIZE_V1, 2: FRAME_SIZE}
+SLIP_TERM_NA = -32768                  # int16 sentinel: terms not reported (older ESP32 firmware)
 
 
 class FlogFlag:
@@ -311,10 +319,12 @@ def parse_flog_header(raw_prefix: bytes, read_more_fn) -> Tuple[Dict[str, Any], 
     magic, version, frame_size, start_ts, meta_len, expected_crc = HEADER_PREFIX_STRUCT.unpack(raw_prefix)
     if magic != FLOG_MAGIC:
         raise ValueError(f"Invalid .flog magic: {magic!r}")
-    if version != FLOG_VERSION:
+    if version not in FLOG_SUPPORTED_VERSIONS:
         raise ValueError(f"Unsupported .flog version: {version}")
-    if frame_size != FRAME_SIZE:
-        raise ValueError(f"Unsupported .flog frame_size: {frame_size} (expected {FRAME_SIZE})")
+    if frame_size != FRAME_SIZE_BY_VERSION[version]:
+        raise ValueError(
+            f"Unsupported .flog frame_size: {frame_size} (expected {FRAME_SIZE_BY_VERSION[version]} for v{version})"
+        )
 
     meta_bytes = read_more_fn(meta_len)
     if len(meta_bytes) < meta_len:
@@ -374,8 +384,11 @@ def pack_flog_frame(
     pose_x: float = 0.0,
     pose_y: float = 0.0,
     pose_yaw: float = 0.0,
+    slip_diff_err: Optional[float] = None,
+    slip_axle_disc: Optional[float] = None,
+    slip_accel_mismatch: Optional[float] = None,
 ) -> bytes:
-    """Packs a single 161-byte fixed binary frame with zero JSON/numpy allocations."""
+    """Packs a single 167-byte (v2) fixed binary frame with zero JSON/numpy allocations."""
     ts_ticks = _clamp_int(ts_offset_s * 10000.0, 0, 0xFFFFFFFF)
 
     # 16 ToF distances in mm (0 = offline/missing; valid readings clamped to 1..65535 mm)
@@ -446,15 +459,21 @@ def pack_flog_frame(
         float(pose_x),
         float(pose_y),
         float(pose_yaw),
+        SLIP_TERM_NA if slip_diff_err is None else _clamp_int(slip_diff_err * 1000.0, -32767, 32767),
+        SLIP_TERM_NA if slip_axle_disc is None else _clamp_int(slip_axle_disc * 1000.0, -32767, 32767),
+        SLIP_TERM_NA if slip_accel_mismatch is None else _clamp_int(slip_accel_mismatch * 100.0, -32767, 32767),
     )
     return body + struct.pack("<H", crc16_ccitt(body))
 
 
-def unpack_flog_frame(raw: bytes, session_start_timestamp: float = 0.0) -> Optional[Dict[str, Any]]:
-    """Unpacks and CRC-verifies a single 161-byte .flog frame into a normalized dict."""
-    if len(raw) != FRAME_SIZE or raw[:2] != FRAME_SYNC:
+def unpack_flog_frame(
+    raw: bytes, session_start_timestamp: float = 0.0, version: int = FLOG_VERSION
+) -> Optional[Dict[str, Any]]:
+    """Unpacks and CRC-verifies a single .flog frame (v1 161 B or v2 167 B) into a normalized dict."""
+    frame_struct = FRAME_STRUCT_V1 if version == 1 else FRAME_STRUCT
+    if len(raw) != frame_struct.size or raw[:2] != FRAME_SYNC:
         return None
-    unpacked = FRAME_STRUCT.unpack(raw)
+    unpacked = frame_struct.unpack(raw)
     if crc16_ccitt(raw[:-2]) != unpacked[-1]:
         return None
 
@@ -492,6 +511,17 @@ def unpack_flog_frame(raw: bytes, session_start_timestamp: float = 0.0) -> Optio
     map_ms = unpacked[68] / 100.0
     scout_ms = unpacked[69] / 100.0
     pose_x, pose_y, pose_yaw = unpacked[70:73]
+    slip_terms: Dict[str, Optional[float]] = {
+        "slip_diff_err": None, "slip_axle_disc": None, "slip_accel_mismatch": None,
+    }
+    if version >= 2:
+        t_diff, t_axle, t_accel = unpacked[73:76]
+        if t_diff != SLIP_TERM_NA:
+            slip_terms["slip_diff_err"] = t_diff / 1000.0            # rad/s
+        if t_axle != SLIP_TERM_NA:
+            slip_terms["slip_axle_disc"] = t_axle / 1000.0           # m/s
+        if t_accel != SLIP_TERM_NA:
+            slip_terms["slip_accel_mismatch"] = t_accel / 100.0      # m/s^2
 
     flags_dict = {
         "override_active": bool(flags & FlogFlag.OVERRIDE_ACTIVE),
@@ -555,13 +585,14 @@ def unpack_flog_frame(raw: bytes, session_start_timestamp: float = 0.0) -> Optio
         "map_ms": float(map_ms),
         "scout_ms": float(scout_ms),
         "pose": [float(pose_x), float(pose_y), float(pose_yaw)],
+        **slip_terms,
     }
 
 
 class BinaryFlightLogger:
     """
     Power-kill-safe append-only binary flight logger (.flog).
-    Core 1 pushes packed 161-byte frames non-blockingly; Core 2/3 writer
+    Core 1 pushes packed fixed-size frames non-blockingly; Core 2/3 writer
     flushes every ~250 ms (~15 frames) and os.fsync()s every ~500 ms.
     """
 
@@ -709,7 +740,7 @@ class BinaryFlightLogger:
         return new_session_id
 
     def record_frame_bytes(self, frame_bytes: bytes) -> bool:
-        """Strictly non-blocking ingestion of a pre-packed 161-byte frame."""
+        """Strictly non-blocking ingestion of a pre-packed frame (see pack_flog_frame)."""
         if not self.running:
             return False
         try:
@@ -887,6 +918,8 @@ class FlogReader:
 
         self.session_start_timestamp = self.header["session_start_timestamp"]
         self.meta = self.header["meta"]
+        self.version = int(self.header["format_version"])
+        self.frame_size = int(self.header["frame_size"])
 
     def iter_frames(self) -> Iterator[Dict[str, Any]]:
         """Yields decoded frames, stopping cleanly on mid-frame EOF truncation."""
@@ -898,11 +931,11 @@ class FlogReader:
             fp.seek(self.data_offset)
             buf = bytearray()
             while True:
-                if len(buf) < FRAME_SIZE:
-                    chunk = fp.read(max(65536, FRAME_SIZE - len(buf)))
+                if len(buf) < self.frame_size:
+                    chunk = fp.read(max(65536, self.frame_size - len(buf)))
                     if chunk:
                         buf.extend(chunk)
-                if len(buf) < FRAME_SIZE:
+                if len(buf) < self.frame_size:
                     self.truncated_tail_bytes = len(buf)
                     break
 
@@ -916,15 +949,15 @@ class FlogReader:
                     del buf[:idx]
                     continue
 
-                raw_frame = bytes(buf[:FRAME_SIZE])
-                decoded = unpack_flog_frame(raw_frame, self.session_start_timestamp)
+                raw_frame = bytes(buf[:self.frame_size])
+                decoded = unpack_flog_frame(raw_frame, self.session_start_timestamp, self.version)
                 if decoded is None:
                     # False sync or bit error inside frame: advance past sync and resync
                     self.corrupt_skips += 2
                     del buf[:2]
                     continue
 
-                del buf[:FRAME_SIZE]
+                del buf[:self.frame_size]
                 self.valid_frames += 1
                 yield decoded
 
@@ -952,7 +985,7 @@ def get_flog_frame_count(flog_path: str) -> int:
         if len(raw_prefix) < HEADER_PREFIX_SIZE:
             return 0
         magic, version, frame_size, _, meta_len, _ = HEADER_PREFIX_STRUCT.unpack(raw_prefix)
-        if magic != FLOG_MAGIC or version != FLOG_VERSION or frame_size <= 0:
+        if magic != FLOG_MAGIC or version not in FLOG_SUPPORTED_VERSIONS or frame_size <= 0:
             return 0
         payload_bytes = file_size - (HEADER_PREFIX_SIZE + meta_len)
         return max(0, payload_bytes // frame_size)

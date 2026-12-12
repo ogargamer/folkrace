@@ -43,6 +43,7 @@ from debug_recorder import (  # noqa: E402
     _open_sqlite_ro,
     add_label,
 )
+from flog_logger import get_flog_frame_count  # noqa: E402
 
 # Exact 16-channel cross-eyed VL53L8CX mounting geometry from brain/tof_gap_scout.py
 # Format: (sensor_name, mount_x_m, mount_y_m, heading_rad)  [+X right, +Y forward]
@@ -117,43 +118,140 @@ def _count_contiguous_clusters(frame_ids: Sequence[int], max_gap: int = 12) -> i
     return clusters
 
 
+# Cached .db paths already rebuilt in this process (a CLI --rebuild rebuilds each once, then reuses it).
+_REBUILT_THIS_RUN: set = set()
+
+
+def reconstructed_db_path(flog_path: str | Path) -> Path:
+    """Cache location of the .db reconstructed from a .flog (shared with the Pi 4 Debug Studio replay)."""
+    return RECORDINGS_DIR / (Path(flog_path).stem + ".db")
+
+
+def _preserve_labels(db_path: Path) -> List[Tuple[Any, ...]]:
+    """Reads user/AI frame-range labels out of an existing .db so a rebuild does not lose them."""
+    if not db_path.exists():
+        return []
+    try:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            return conn.execute(
+                "SELECT start_frame, end_frame, tag, note, author, created_at FROM labels ORDER BY label_id;"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+
+def ensure_db_for_recording(path: str | Path, rebuild: bool = False) -> Path:
+    """
+    Returns a SQLite .db path for any recording. A .db is returned unchanged. A binary
+    .flog is replayed through AutonomousBrain (tools/reconstruct_flight.py) into
+    data/recordings/<stem>.db; an existing .db at least as new as the .flog is reused
+    unless rebuild=True (rebuilds keep labels). Progress goes to stderr to keep --json clean.
+    """
+    p = Path(path)
+    if p.suffix.lower() != ".flog":
+        return p
+    if not p.exists():
+        raise FileNotFoundError(f"Flight recording not found: {p}")
+
+    out_db = reconstructed_db_path(p)
+    key = str(out_db.resolve())
+    fresh = out_db.exists() and out_db.stat().st_mtime >= p.stat().st_mtime
+    if fresh and not (rebuild and key not in _REBUILT_THIS_RUN):
+        return out_db
+
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
+    from reconstruct_flight import reconstruct_flog_to_db  # lazy: imports the full planner stack
+
+    labels = _preserve_labels(out_db)
+    print(f"[flog] Reconstructing {p.name} -> {out_db} (replays the planner over every frame)...", file=sys.stderr)
+    out_db.parent.mkdir(parents=True, exist_ok=True)
+    summary = reconstruct_flog_to_db(str(p), str(out_db))
+    _REBUILT_THIS_RUN.add(key)
+    print(
+        f"[flog] {summary['total_frames']} frames in {summary['elapsed_s']:.1f}s | "
+        f"truncated_tail_bytes={summary['truncated_tail_bytes']} corrupt_skips={summary['corrupt_skips']} | "
+        f"Pi-vs-replay command divergences={summary['diverged_frames_count']}",
+        file=sys.stderr,
+    )
+    if labels:
+        conn = sqlite3.connect(str(out_db))
+        try:
+            conn.executemany(
+                "INSERT INTO labels (start_frame, end_frame, tag, note, author, created_at) VALUES (?, ?, ?, ?, ?, ?);",
+                labels,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return out_db
+
+
 def list_recordings(
     directories: Sequence[Path] = (DOWNLOADS_DIR, RECORDINGS_DIR),
     include_counts: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Lists local .db recordings across Downloads and data/recordings/, newest first."""
+    """
+    Lists local recordings (.flog and .db) across Downloads and data/recordings/, newest first.
+    A .db that was reconstructed from a listed .flog is hidden: the .flog entry stands for both.
+    """
     seen = set()
     candidates: List[Path] = []
     for d in directories:
         if not d.exists():
             continue
-        for p in d.glob("*.db"):
+        for p in list(d.glob("*.db")) + list(d.glob("*.flog")):
             rp = p.resolve()
             if rp not in seen:
                 seen.add(rp)
                 candidates.append(p)
+    # The same .flog copied into both folders is one recording (keep the first folder's copy).
+    flog_keys = set()
+    deduped: List[Path] = []
+    for p in candidates:
+        if p.suffix.lower() == ".flog":
+            key = (p.name, p.stat().st_size)
+            if key in flog_keys:
+                continue
+            flog_keys.add(key)
+        deduped.append(p)
+    candidates = deduped
+    flog_stems = {p.stem for p in candidates if p.suffix.lower() == ".flog"}
+    candidates = [p for p in candidates if p.suffix.lower() == ".flog" or p.stem not in flog_stems]
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
     results: List[Dict[str, Any]] = []
     for idx, p in enumerate(candidates, 1):
         st = p.stat()
+        is_flog = p.suffix.lower() == ".flog"
         source = "Downloads" if p.parent.resolve() == DOWNLOADS_DIR.resolve() else "data/recordings"
         entry: Dict[str, Any] = {
             "index": idx,
             "path": str(p),
             "name": p.name,
             "source": source,
+            "kind": "flog" if is_flog else "db",
             "size_mb": round(st.st_size / (1024 * 1024), 2),
             "mtime": st.st_mtime,
             "schema_version": 1,
+            "reconstructed": not is_flog,
             "total_frames": 0,
             "driving_seconds": 0.0,
             "anomalies_count": 0,
             "anomaly_clusters": 0,
         }
-        if include_counts:
+        db_p = p
+        if is_flog:
+            cache = reconstructed_db_path(p)
+            entry["reconstructed"] = cache.exists() and cache.stat().st_mtime >= st.st_mtime
+            entry["total_frames"] = get_flog_frame_count(str(p))
+            db_p = cache
+        if include_counts and entry["reconstructed"]:
             try:
-                reader = TelemetryLogReader(str(p))
+                reader = TelemetryLogReader(str(db_p))
                 summary = reader.get_summary()
                 entry["schema_version"] = summary.get("schema_version", 1)
                 entry["total_frames"] = summary.get("total_frames", 0)
@@ -161,7 +259,7 @@ def list_recordings(
                 entry["anomalies_count"] = summary.get("anomalies_count", 0)
                 reader.close()
 
-                conn = _open_sqlite_ro(str(p))
+                conn = _open_sqlite_ro(str(db_p))
                 anom_ids = [
                     r[0] for r in conn.execute(
                         "SELECT frame_id FROM frames WHERE anomaly_flags > 0 ORDER BY frame_id ASC;"
@@ -175,32 +273,35 @@ def list_recordings(
     return results
 
 
-def resolve_db_path(spec: Optional[str]) -> Path:
-    """Resolves a recording path from explicit path, 'latest', None, or 1-based index."""
+def resolve_db_path(spec: Optional[str], rebuild: bool = False) -> Path:
+    """
+    Resolves a recording from explicit path, 'latest', None, or 1-based index into a SQLite .db path.
+    A .flog (by path, name, index or 'latest') is reconstructed to a cached .db on first use.
+    """
     if spec is None or str(spec).strip().lower() in ("", "latest"):
         recs = list_recordings(include_counts=False)
         if not recs:
             raise FileNotFoundError(
-                f"No .db recordings found in {DOWNLOADS_DIR} or {RECORDINGS_DIR}."
+                f"No .flog/.db recordings found in {DOWNLOADS_DIR} or {RECORDINGS_DIR}."
             )
-        return Path(recs[0]["path"])
+        return ensure_db_for_recording(recs[0]["path"], rebuild)
 
     s = str(spec).strip()
     if s.isdigit():
         recs = list_recordings(include_counts=False)
         idx = int(s) - 1
         if 0 <= idx < len(recs):
-            return Path(recs[idx]["path"])
+            return ensure_db_for_recording(recs[idx]["path"], rebuild)
         raise FileNotFoundError(f"Recording index {s} out of range (1..{len(recs)}).")
 
     p = Path(s)
     if p.exists():
-        return p
+        return ensure_db_for_recording(p, rebuild)
     for d in (RECORDINGS_DIR, DOWNLOADS_DIR):
         cand = d / s
         if cand.exists():
-            return cand
-    raise FileNotFoundError(f"Recording database not found: {spec}")
+            return ensure_db_for_recording(cand, rebuild)
+    raise FileNotFoundError(f"Recording not found: {spec}")
 
 
 class FlightSession:
@@ -210,7 +311,9 @@ class FlightSession:
     """
 
     def __init__(self, db_path: str | Path):
-        self.db_path = str(db_path)
+        # A .flog is transparently replayed into its cached .db first.
+        self.source_path = str(db_path)
+        self.db_path = str(ensure_db_for_recording(db_path))
         if not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Flight database not found: {self.db_path}")
 
@@ -385,6 +488,10 @@ class FlightSession:
                 "accel_lat": _safe_float(rec.get("accel_lat")),
                 "slip_state": str(rec.get("slip_state") or "NORMAL"),
                 "slip_ratio": _safe_float(rec.get("slip_ratio")),
+                # Raw slip_ratio inputs (.flog v2 recordings only; NaN when not recorded)
+                "slip_diff_err": _safe_float(payload.get("slip_diff_err"), float("nan")),
+                "slip_axle_disc": _safe_float(payload.get("slip_axle_disc"), float("nan")),
+                "slip_accel_mismatch": _safe_float(payload.get("slip_accel_mismatch"), float("nan")),
                 "plan_ms": plan_ms,
                 "step_ms": step_ms,
                 "map_ms": _safe_float(rec.get("map_ms")),
@@ -1265,6 +1372,10 @@ class FlightSession:
                 "accel_lat": round(f["accel_lat"], 3),
                 "slip_state": f["slip_state"],
                 "slip_ratio": round(f["slip_ratio"], 3),
+                **{
+                    k: (None if math.isnan(f[k]) else round(f[k], 3))
+                    for k in ("slip_diff_err", "slip_axle_disc", "slip_accel_mismatch")
+                },
             },
             "timing_ms": {
                 "plan_ms": round(f["plan_ms"], 2),
@@ -1425,7 +1536,8 @@ class FlightSession:
             "fl_rpm_cmd", "fr_rpm_cmd", "rl_rpm_cmd", "rr_rpm_cmd",
             "fl_rpm_act", "fr_rpm_act", "rl_rpm_act", "rr_rpm_act",
             "yaw_deg", "pitch_deg", "roll_deg", "gyro_z", "accel_fwd", "accel_lat",
-            "slip_state", "slip_ratio", "plan_ms", "step_ms", "map_ms", "scout_ms",
+            "slip_state", "slip_ratio", "slip_diff_err", "slip_axle_disc", "slip_accel_mismatch",
+            "plan_ms", "step_ms", "map_ms", "scout_ms",
             "opt_prim_ms", "opt_alt_ms", "osqp_iters", "servo_pulse_us", "f_tof_min",
             "anomaly_flags", "shield_active", "is_on_ramp", "is_wrong_way",
             "mcu_main_connected", "mcu_tof_connected", "stm32_front", "stm32_rear",
@@ -1492,6 +1604,9 @@ class FlightSession:
                 accel_fwd=self.accel_fwd,
                 accel_lat=self.accel_lat,
                 slip_ratio=self.slip_ratio,
+                slip_diff_err=np.array([f["slip_diff_err"] for f in self.frames], dtype=np.float64),
+                slip_axle_disc=np.array([f["slip_axle_disc"] for f in self.frames], dtype=np.float64),
+                slip_accel_mismatch=np.array([f["slip_accel_mismatch"] for f in self.frames], dtype=np.float64),
                 plan_ms=self.plan_ms,
                 step_ms=self.step_ms,
                 map_ms=self.map_ms,
@@ -1875,7 +1990,13 @@ def format_frame_markdown(info: Dict[str, Any]) -> str:
         "",
         f"- **Motion**: v_cmd={m['v_cmd']} | v_tgt={m['v_tgt']} | v_real={m['v_real']} m/s | steer_cmd={m['steer_cmd_deg']} | steer_act={m['steer_actual_deg']} deg | servo={m['servo_pulse_us']} us | pose={m['pose']}",
         f"- **Wheels (cmd -> act, err)**: FL={w['FL']['cmd']}->{w['FL']['act']} ({w['FL']['err']:+.0f}) | FR={w['FR']['cmd']}->{w['FR']['act']} ({w['FR']['err']:+.0f}) | RL={w['RL']['cmd']}->{w['RL']['act']} ({w['RL']['err']:+.0f}) | RR={w['RR']['cmd']}->{w['RR']['act']} ({w['RR']['err']:+.0f})",
-        f"- **IMU / Slip**: yaw={imu['yaw_deg']} pitch={imu['pitch_deg']} roll={imu['roll_deg']} deg | gyro_z={imu['gyro_z']} | a_fwd={imu['accel_fwd']} a_lat={imu['accel_lat']} | slip={imu['slip_state']} ({imu['slip_ratio']})",
+        f"- **IMU / Slip**: yaw={imu['yaw_deg']} pitch={imu['pitch_deg']} roll={imu['roll_deg']} deg | gyro_z={imu['gyro_z']} | a_fwd={imu['accel_fwd']} a_lat={imu['accel_lat']} | slip={imu['slip_state']} ({imu['slip_ratio']})"
+        + (
+            f" [raw terms: diff_err={imu['slip_diff_err']} rad/s, axle_disc={imu['slip_axle_disc']} m/s, "
+            f"accel_mismatch={imu['slip_accel_mismatch']} m/s^2]"
+            if imu.get("slip_diff_err") is not None
+            else ""
+        ),
         f"- **Timing (ms)**: plan={tm['plan_ms']} step={tm['step_ms']} map={tm['map_ms']} scout={tm['scout_ms']} opt_p={tm['opt_prim_ms']} opt_a={tm['opt_alt_ms']} iters={tm['osqp_iters']}",
         f"- **Shield**: active={sh['active']} chosen={sh['chosen_name'] or '-'} rev={sh['reverse_suggested']} | branches={sh['branches_safe']}",
         f"- **Links / Flags**: main={lk['mcu_main_connected']} tof={lk['mcu_tof_connected']} stmF={lk['stm32_front']} stmR={lk['stm32_rear']} imu={lk['imu_online']} | ramp={lk['is_on_ramp']} wrong_way={lk['is_wrong_way']} override={lk['override_active']}",

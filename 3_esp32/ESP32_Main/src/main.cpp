@@ -77,6 +77,9 @@ struct SharedControlOutputs {
   float yaw_est;
   float total_distance_m;
   float slip_ratio;
+  float slip_diff_err;        // raw slip_ratio inputs (see FusionOutputs)
+  float slip_axle_disc;
+  float slip_accel_mismatch;
 
   // 400 Hz Real-Time Profiler Metrics
   uint32_t cycle_count;
@@ -99,6 +102,14 @@ static esp_timer_handle_t s_controlTimer = nullptr;
 // Peripherals & Subsystems (Instantiated in SRAM)
 static ElectronicDifferential4WD s_ediff;
 static ServoController s_servo;
+// Saturating float -> int16 (NaN -> 0) for scaled telemetry fields.
+static inline int16_t clamp_i16(float v) {
+  if (!(v == v)) return 0;
+  if (v > 32767.0f) return 32767;
+  if (v < -32768.0f) return -32768;
+  return (int16_t)v;
+}
+
 static IMUEncoderFusion s_fusion;
 static STM32DualLink s_stm32Link;
 static BNO08xIMU s_imu;
@@ -820,6 +831,9 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     out.yaw_est = fusion.yaw_est;
     out.total_distance_m = fusion.total_distance_m;
     out.slip_ratio = fusion.slip_ratio;
+    out.slip_diff_err = fusion.slip_diff_err;
+    out.slip_axle_disc = fusion.slip_axle_disc;
+    out.slip_accel_mismatch = fusion.slip_accel_mismatch;
 
     out.cycle_count = cycle_counter;
     out.exec_us = exec_us;
@@ -1694,6 +1708,22 @@ static void ioTask(void *pvParameters) {
       pkt.checksum = mcu_calc_checksum((const uint8_t *)&pkt, sizeof(pkt) - 1);
       if (s_piSerial.availableForWrite() >= (int)sizeof(pkt)) {
         s_piSerial.write((const uint8_t *)&pkt, sizeof(pkt));
+      }
+
+      // Raw slip_ratio inputs, tagged with the chassis packet's seq so the Pi can pair them.
+      // Separate message: an older Pi skips unknown ids and an older ESP32 simply never sends it.
+      SlipDiagPacket diag;
+      diag.sync[0] = MCU_UART_SYNC_1;
+      diag.sync[1] = MCU_UART_SYNC_2;
+      diag.msg_type = MSG_ID_SLIP_DIAG;
+      diag.payload_len = sizeof(diag) - 5;
+      diag.seq = pkt.seq;
+      diag.diff_err_mrad_s = clamp_i16(c.slip_diff_err * 1000.0f);
+      diag.axle_disc_mm_s = clamp_i16(c.slip_axle_disc * 1000.0f);
+      diag.accel_mismatch_cm_s2 = clamp_i16(c.slip_accel_mismatch * 100.0f);
+      diag.checksum = mcu_calc_checksum((const uint8_t *)&diag, sizeof(diag) - 1);
+      if (s_piSerial.availableForWrite() >= (int)sizeof(diag)) {
+        s_piSerial.write((const uint8_t *)&diag, sizeof(diag));
       }
     }
 

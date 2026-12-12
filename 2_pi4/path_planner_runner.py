@@ -685,6 +685,10 @@ def run_path_planner():
                     pose_x=brain.pose_tracker.x,
                     pose_y=brain.pose_tracker.y,
                     pose_yaw=brain.pose_tracker.yaw,
+                    # Raw slip_ratio inputs; None (-> n/a sentinel) when the ESP32 firmware predates them
+                    slip_diff_err=active_mcu.get("slip_diff_err") if has_chassis else None,
+                    slip_axle_disc=active_mcu.get("slip_axle_disc") if has_chassis else None,
+                    slip_accel_mismatch=active_mcu.get("slip_accel_mismatch") if has_chassis else None,
                 )
                 flog_logger.record_frame_bytes(flog_bytes)
             was_logging_active = active_log
@@ -734,6 +738,9 @@ def run_path_planner():
                         telemetry["accel_lat"] = float(active_mcu.get("accel_lat", 0.0))
                         telemetry["slip_state"] = str(active_mcu.get("slip_state", "NORMAL"))
                         telemetry["slip_ratio"] = float(active_mcu.get("slip_ratio", 0.0))
+                        for _k in ("slip_diff_err", "slip_axle_disc", "slip_accel_mismatch"):
+                            if active_mcu.get(_k) is not None:
+                                telemetry[_k] = float(active_mcu[_k])
                         telemetry["servo_pulse_us"] = int(active_mcu.get("servo_pulse_us", 1565))
                         telemetry["flags"] = dict(active_mcu.get("flags", {}))
                         telemetry["mcu_msg"] = active_mcu.get("mcu_msg", "")

@@ -46,7 +46,7 @@ from flog_logger import (
     encode_recovery_state_id,
     encode_slip_state_id,
 )
-from debug_recorder import TelemetryLogReader
+from debug_recorder import TelemetryLogReader, add_label
 from debug_server import build_live_binary_packet, STATE as DBG_STATE, DebugHTTPRequestHandler
 from mcu_uart_bridge import MCU_UART_Bridge
 from mcu_telemetry_protocol import MSG_ID_TOF_TELEM
@@ -57,7 +57,7 @@ from flight_analyzer import FlightSession
 
 def test_binary_encode_decode_crc():
     print("\n[Test 1] Binary encode/decode & CRC16 integrity...")
-    assert FRAME_SIZE == 161, f"Expected FRAME_SIZE=161, got {FRAME_SIZE}"
+    assert FRAME_SIZE == 167, f"Expected FRAME_SIZE=167 (v2), got {FRAME_SIZE}"
     tofs = [0.45 + 0.05 * i for i in range(16)]
     t0_st = [5] * 16
     flags = (
@@ -107,8 +107,11 @@ def test_binary_encode_decode_crc():
         pose_x=1.25,
         pose_y=3.50,
         pose_yaw=0.75,
+        slip_diff_err=0.874,
+        slip_axle_disc=0.336,
+        slip_accel_mismatch=47.25,
     )
-    assert len(raw) == 161
+    assert len(raw) == 167
     assert raw[:2] == FRAME_SYNC
 
     dec = unpack_flog_frame(raw, session_start_timestamp=1700000000.0)
@@ -127,11 +130,146 @@ def test_binary_encode_decode_crc():
     assert math.isclose(dec["step_ms"], 4.32, abs_tol=0.01)
     assert dec["flags_dict"]["is_on_ramp"] is True
     assert dec["flags_dict"]["brain_stepped"] is True
+    assert math.isclose(dec["slip_diff_err"], 0.874, abs_tol=1e-3)
+    assert math.isclose(dec["slip_axle_disc"], 0.336, abs_tol=1e-3)
+    assert math.isclose(dec["slip_accel_mismatch"], 47.25, abs_tol=1e-2)
 
     # Single-bit flip must fail CRC16
     bad = bytearray(raw)
     bad[40] ^= 0x01
     assert unpack_flog_frame(bytes(bad), 1700000000.0) is None
+    print("  -> PASSED")
+
+
+def test_slip_terms_na_and_legacy_v1_flog(tmp_dir: Path):
+    print("\n[Test 1b] Slip terms n/a sentinel, v1 (161 B) .flog backward compatibility, diag packet stream...")
+    import struct
+    from flog_logger import (
+        FLOG_MAGIC, FRAME_SIZE_V1, HEADER_PREFIX_NO_CRC_STRUCT, crc16_ccitt, build_flog_header,
+    )
+
+    # Terms not reported (older ESP32 firmware) decode to None, not 0
+    raw = pack_flog_frame(step_counter=1, ts_offset_s=0.0, sim_time=0.0, dt=1 / 60.0, tof_ranges_m=[1.0] * 16)
+    dec = unpack_flog_frame(raw, 0.0)
+    assert dec["slip_diff_err"] is None and dec["slip_axle_disc"] is None and dec["slip_accel_mismatch"] is None
+
+    # Saturation: accel_mismatch beyond +-327 m/s^2 clamps instead of wrapping
+    raw = pack_flog_frame(step_counter=2, ts_offset_s=0.0, sim_time=0.0, dt=1 / 60.0, tof_ranges_m=[1.0] * 16,
+                          slip_accel_mismatch=900.0)
+    assert unpack_flog_frame(raw, 0.0)["slip_accel_mismatch"] == 327.67
+
+    # Build a genuine v1 file: v2 body minus the 3 slip fields, fresh CRC, v1 header
+    def v1_frame(step: int) -> bytes:
+        v2 = pack_flog_frame(step_counter=step, ts_offset_s=step / 60.0, sim_time=step / 60.0, dt=1 / 60.0,
+                             tof_ranges_m=[1.1] * 16, v_est=1.5, v_cmd=1.5, mode_id=encode_mode_id("SL_MPC"))
+        body = v2[:-2][:-6]
+        return body + struct.pack("<H", crc16_ccitt(body))
+
+    meta = {"session_id": "legacy_v1"}
+    meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    prefix = HEADER_PREFIX_NO_CRC_STRUCT.pack(FLOG_MAGIC, 1, FRAME_SIZE_V1, 1700000000.0, len(meta_bytes))
+    header = prefix + struct.pack("<H", crc16_ccitt(prefix + meta_bytes)) + meta_bytes
+    v1_path = tmp_dir / "legacy_v1.flog"
+    v1_path.write_bytes(header + b"".join(v1_frame(i) for i in range(1, 11)))
+    hdr, frames, stats = read_flog_file(str(v1_path))
+    assert hdr["format_version"] == 1 and hdr["frame_size"] == FRAME_SIZE_V1 == 161
+    assert len(frames) == 10 and stats["corrupt_skips"] == 0
+    assert frames[-1]["step_counter"] == 10 and frames[0]["slip_diff_err"] is None
+    assert get_flog_frame_count(str(v1_path)) == 10
+
+    # Slip diag packet parses out of a mixed chassis+diag byte stream, and a corrupt one is skipped
+    from mcu_telemetry_protocol import (
+        CHASSIS_FORMAT, MCU_SYNC, MSG_ID_CHASSIS_TELEM, MSG_ID_SLIP_DIAG, SLIP_DIAG_SIZE, calc_checksum,
+    )
+    from mcu_uart_bridge import BinaryStreamParser
+
+    def chassis(seq: int) -> bytes:
+        vals = [MCU_SYNC, MSG_ID_CHASSIS_TELEM, struct.calcsize(CHASSIS_FORMAT) - 5, seq, 1000 * seq] + [0] * 8
+        vals += [1510] + [0] * 10 + [0, 0, 0]
+        body = struct.pack(CHASSIS_FORMAT[:-1], *vals)
+        return body + bytes([calc_checksum(body)])
+
+    def diag(seq: int, d: int, a: int, c: int) -> bytes:
+        body = struct.pack("<2sBBIhhh", MCU_SYNC, MSG_ID_SLIP_DIAG, SLIP_DIAG_SIZE - 5, seq, d, a, c)
+        return body + bytes([calc_checksum(body)])
+
+    bad = bytearray(diag(9, 1, 2, 3)); bad[-1] ^= 0xFF
+    parser = BinaryStreamParser(is_tof_port=False)
+    parser.feed(chassis(7) + diag(7, 1234, 456, -31000) + bytes(bad) + chassis(8) + diag(8, 5, 6, 7))
+    got = list(parser.extract_packets())
+    kinds = [k for k, _ in got]
+    assert kinds.count(MSG_ID_CHASSIS_TELEM) == 2 and kinds.count(MSG_ID_SLIP_DIAG) == 2, kinds
+    d7 = next(p for k, p in got if k == MSG_ID_SLIP_DIAG and p["seq"] == 7)
+    assert d7["slip_diff_err"] == 1.234 and d7["slip_axle_disc"] == 0.456 and d7["slip_accel_mismatch"] == -310.0
+    print("  -> PASSED")
+
+
+def test_slip_terms_end_to_end(tmp_dir: Path):
+    print("\n[Test 1c] Slip terms: bridge merge -> .flog v2 -> reconstruction -> analyzer frame view...")
+    from mcu_telemetry_protocol import decode_chassis_packet, decode_slip_diag_packet
+    import mcu_telemetry_protocol as proto
+    import struct
+
+    # --- Bridge attaches terms to the planner JSON only when the diag frame is fresh enough
+    bridge = MCU_UART_Bridge(main_port="none", tof_port="none")
+    bridge.link_active["ESP32_Main"] = True
+    bridge.last_rx_timestamp["ESP32_Main"] = time.monotonic()
+    sent: List[Dict[str, Any]] = []
+
+    class _Sock:
+        def sendto(self, data, addr):
+            if addr[1] == 9875:
+                sent.append(json.loads(data.decode("utf-8")))
+
+    bridge.udp_sock = _Sock()
+
+    def chassis_pkt(seq: int) -> Dict[str, Any]:
+        vals = [proto.MCU_SYNC, proto.MSG_ID_CHASSIS_TELEM, proto.CHASSIS_SIZE - 5, seq, 0] + [0] * 8
+        vals += [1510] + [0] * 10 + [0, 0, 0]
+        body = struct.pack(proto.CHASSIS_FORMAT[:-1], *vals)
+        return decode_chassis_packet(body + bytes([proto.calc_checksum(body)]))
+
+    def diag_pkt(seq: int) -> Dict[str, Any]:
+        body = struct.pack("<2sBBIhhh", proto.MCU_SYNC, proto.MSG_ID_SLIP_DIAG, proto.SLIP_DIAG_SIZE - 5, seq, 900, 300, 5000)
+        return decode_slip_diag_packet(body + bytes([proto.calc_checksum(body)]))
+
+    keys = ("slip_diff_err", "slip_axle_disc", "slip_accel_mismatch")
+    assert bridge._ingest_packet(proto.MSG_ID_CHASSIS_TELEM, chassis_pkt(100)) is True
+    bridge._dispatch_telemetry(time.monotonic(), force_planner=True)
+    assert not any(k in sent[-1] for k in keys), "old ESP32 firmware: terms must be absent, not zero"
+
+    assert bridge._ingest_packet(proto.MSG_ID_SLIP_DIAG, diag_pkt(100)) is False  # never triggers dispatch
+    bridge._dispatch_telemetry(time.monotonic(), force_planner=True)
+    assert [sent[-1][k] for k in keys] == [0.9, 0.3, 50.0]
+
+    bridge._ingest_packet(proto.MSG_ID_CHASSIS_TELEM, chassis_pkt(101))  # diag still one packet behind: allowed
+    bridge._dispatch_telemetry(time.monotonic(), force_planner=True)
+    assert sent[-1]["slip_diff_err"] == 0.9
+    bridge._ingest_packet(proto.MSG_ID_CHASSIS_TELEM, chassis_pkt(105))  # diag stale by 5 packets: dropped
+    bridge._dispatch_telemetry(time.monotonic(), force_planner=True)
+    assert "slip_diff_err" not in sent[-1]
+
+    # --- .flog v2 -> reconstruction -> analyzer frame view
+    logger = BinaryFlightLogger(output_dir=str(tmp_dir / "slip_e2e"), session_name="slipterms", flush_interval_s=0.02)
+    logger.start()
+    for i in range(30):
+        logger.record_frame_bytes(pack_flog_frame(
+            step_counter=i + 1, ts_offset_s=i / 60.0, sim_time=i / 60.0, dt=1 / 60.0, tof_ranges_m=[1.5] * 16,
+            v_est=1.5, v_cmd=1.5, mode_id=encode_mode_id("SL_MPC"),
+            flags=FlogFlag.PLANNER_RUNNING | FlogFlag.BRAIN_STEPPED,
+            slip_diff_err=0.5 + i * 0.01, slip_axle_disc=0.25, slip_accel_mismatch=12.0,
+        ))
+    logger.stop()
+    db = tmp_dir / "slip_e2e.db"
+    reconstruct_flog_to_db(logger.flog_path, str(db))
+    sess = FlightSession(db)
+    info = sess.inspect_frame(10, include_radar=False)
+    assert info["imu"]["slip_axle_disc"] == 0.25 and info["imu"]["slip_accel_mismatch"] == 12.0
+    assert abs(info["imu"]["slip_diff_err"] - 0.59) < 1e-3
+    from flight_analyzer import format_frame_markdown
+    assert "raw terms" in format_frame_markdown(info)
+    out = sess.export_bundle(out_dir=str(tmp_dir / "slip_export"), formats=["csv"])
+    assert "slip_diff_err" in Path(out["csv"]).read_text(encoding="utf-8").splitlines()[0]
     print("  -> PASSED")
 
 
@@ -170,7 +308,7 @@ def test_power_loss_truncation_and_corruption_recovery(tmp_dir: Path):
     trunc_path.write_bytes(raw_all[:-47])
 
     hdr, frames, stats = read_flog_file(str(trunc_path))
-    assert hdr["format_version"] == 1
+    assert hdr["format_version"] == 2
     assert len(frames) == 24, f"Expected 24 valid frames, got {len(frames)}"
     assert stats["truncated_tail_bytes"] == FRAME_SIZE - 47
     assert frames[-1]["step_counter"] == 24
@@ -370,6 +508,33 @@ def test_full_reconstruction_and_flight_analyzer(tmp_dir: Path):
     assert isinstance(episodes, list)
     insp = sess.inspect_frame(25, include_radar=True)
     assert "ascii_radar" in insp
+
+    # FlightSession must also accept the raw .flog directly (reconstructs into the cache dir)
+    import flight_analyzer as fa
+    orig_rec_dir = fa.RECORDINGS_DIR
+    fa.RECORDINGS_DIR = tmp_dir / "analyzer_cache"
+    fa._REBUILT_THIS_RUN.clear()
+    try:
+        flog_sess = FlightSession(logger.flog_path)
+        assert flog_sess.db_path.endswith(".db")
+        assert Path(flog_sess.db_path).parent == fa.RECORDINGS_DIR
+        assert flog_sess.build_digest()["session"]["total_frames"] == 60
+        cached = fa.resolve_db_path(logger.flog_path)
+        assert str(cached) == flog_sess.db_path
+
+        # Labels survive a forced rebuild
+        add_label(str(cached), 5, 9, "keepme", note="n", author="test")
+        rebuilt = fa.resolve_db_path(logger.flog_path, rebuild=True)
+        assert [l["tag"] for l in FlightSession(rebuilt).labels] == ["keepme"]
+
+        # list_recordings shows the .flog (not its cached .db) and marks it reconstructed
+        recs = fa.list_recordings(directories=(Path(logger.flog_path).parent, fa.RECORDINGS_DIR))
+        names = [r["name"] for r in recs]
+        assert Path(logger.flog_path).name in names and Path(flog_sess.db_path).name not in names
+        entry = next(r for r in recs if r["name"] == Path(logger.flog_path).name)
+        assert entry["kind"] == "flog" and entry["reconstructed"] and entry["total_frames"] == 60
+    finally:
+        fa.RECORDINGS_DIR = orig_rec_dir
     print("  -> PASSED")
 
 
@@ -550,6 +715,8 @@ def main():
     SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
     try:
         test_binary_encode_decode_crc()
+        test_slip_terms_na_and_legacy_v1_flog(SCRATCH_DIR)
+        test_slip_terms_end_to_end(SCRATCH_DIR)
         test_power_loss_truncation_and_corruption_recovery(SCRATCH_DIR)
         test_full_reconstruction_and_flight_analyzer(SCRATCH_DIR)
         test_uart_bridge_skips_compensator_on_planner_path()

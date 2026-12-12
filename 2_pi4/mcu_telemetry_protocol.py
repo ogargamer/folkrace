@@ -20,6 +20,7 @@ PI_SYNC = b"\x55\xAA"
 
 MSG_ID_CHASSIS_TELEM = 0x01
 MSG_ID_TOF_TELEM = 0x02
+MSG_ID_SLIP_DIAG = 0x03
 MSG_ID_TOF_SUB_TELEM = 0x05
 MSG_ID_MOTION_CMD = 0x10
 
@@ -31,6 +32,12 @@ MSG_ID_MOTION_CMD = 0x10
 #          slip_state(B), slip_ratio(b), flags(B), chk(B)
 CHASSIS_FORMAT = "<2sBBII8hH10hBbBB"
 CHASSIS_SIZE = struct.calcsize(CHASSIS_FORMAT)  # 54 bytes
+
+# Slip diagnostics (ESP32_Main SlipDiagPacket, follows each chassis packet):
+#      sync(2), msg_type(B), len(B), seq(I) [= chassis seq], diff_err(h, mrad/s), axle_disc(h, mm/s),
+#      accel_mismatch(h, cm/s^2), chk(B)
+SLIP_DIAG_FORMAT = "<2sBBIhhhB"
+SLIP_DIAG_SIZE = struct.calcsize(SLIP_DIAG_FORMAT)  # 15 bytes
 
 # ToF 16-zone full frame: sync(2), msg_type(B), sensor_id(B), seq(I), ts(I),
 #      dist_mm(16H), status(16B), spad(16B), temp(b), chk(B)
@@ -124,6 +131,24 @@ def decode_chassis_packet(data: bytes) -> Optional[Dict[str, Any]]:
             "stm32_front": bool(flags & 0x08),
             "stm32_rear": bool(flags & 0x10),
         },
+    }
+
+
+def decode_slip_diag_packet(data: bytes) -> Optional[Dict[str, Any]]:
+    """Decodes the 15-byte slip diagnostic frame: the raw, unweighted inputs of the chassis slip_ratio."""
+    if len(data) < SLIP_DIAG_SIZE:
+        return None
+    unpacked = struct.unpack_from(SLIP_DIAG_FORMAT, data)
+    sync, msg_type, payload_len, seq, diff_mrad, axle_mm, accel_cm, chk = unpacked
+    if sync != MCU_SYNC or msg_type != MSG_ID_SLIP_DIAG or payload_len != (SLIP_DIAG_SIZE - 5):
+        return None
+    if calc_checksum(data[: SLIP_DIAG_SIZE - 1]) != chk:
+        return None
+    return {
+        "seq": seq,  # matches the chassis packet's seq
+        "slip_diff_err": round(diff_mrad / 1000.0, 3),        # rad/s
+        "slip_axle_disc": round(axle_mm / 1000.0, 3),         # m/s
+        "slip_accel_mismatch": round(accel_cm / 100.0, 2),    # m/s^2 (saturates at +-327)
     }
 
 

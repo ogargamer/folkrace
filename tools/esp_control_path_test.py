@@ -57,6 +57,10 @@ def decode_frames(buffer: bytearray) -> list[Sample]:
         if len(buffer) < CHASSIS_SIZE:
             break
 
+        if buffer[2] != 0x01:  # not a chassis frame (e.g. 0x03 slip-diag shares the sync word)
+            del buffer[:2]
+            continue
+
         frame = bytes(buffer[:CHASSIS_SIZE])
         if checksum(frame[:-1]) != frame[-1]:
             del buffer[:2]

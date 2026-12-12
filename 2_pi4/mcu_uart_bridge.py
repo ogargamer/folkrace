@@ -32,6 +32,9 @@ from mcu_telemetry_protocol import (
     MCU_SYNC,
     PI_SYNC,
     MSG_ID_CHASSIS_TELEM,
+    MSG_ID_SLIP_DIAG,
+    SLIP_DIAG_SIZE,
+    decode_slip_diag_packet,
     MSG_ID_TOF_TELEM,
     MSG_ID_TOF_SUB_TELEM,
     CHASSIS_SIZE,
@@ -149,6 +152,18 @@ class BinaryStreamParser:
                         yield (MSG_ID_CHASSIS_TELEM, decoded)
                     else:
                         # Checksum mismatch on false sync; advance 2 bytes so nested header isn't lost
+                        del self.buffer[:2]
+                elif msg_type_or_sensor_id == MSG_ID_SLIP_DIAG:
+                    if len(self.buffer) >= 4 and self.buffer[3] != (SLIP_DIAG_SIZE - 5):
+                        del self.buffer[:2]
+                        continue
+                    if len(self.buffer) < SLIP_DIAG_SIZE:
+                        break
+                    decoded = decode_slip_diag_packet(bytes(self.buffer[:SLIP_DIAG_SIZE]))
+                    if decoded:
+                        del self.buffer[:SLIP_DIAG_SIZE]
+                        yield (MSG_ID_SLIP_DIAG, decoded)
+                    else:
                         del self.buffer[:2]
                 else:
                     del self.buffer[:2]
@@ -500,6 +515,7 @@ class MCU_UART_Bridge:
         self.compensator = ToFLatencyCompensator()
         self.lock = threading.Lock()
         self.latest_chassis: Dict[str, Any] = {}
+        self.latest_slip_diag: Dict[str, Any] = {}  # raw slip_ratio inputs; paired with latest_chassis by seq
         self.latest_esp_servo_center_us: Optional[float] = None
         self.latest_esp_servo_trim_us: Optional[float] = None
         self.latest_esp_servo_cal: Optional[Dict[str, Any]] = None
@@ -1003,6 +1019,9 @@ class MCU_UART_Bridge:
             if msg_type == MSG_ID_CHASSIS_TELEM:
                 self.latest_chassis = pkt
                 return True
+            elif msg_type == MSG_ID_SLIP_DIAG:
+                self.latest_slip_diag = pkt
+                return False  # diagnostics only: never triggers a dispatch
             elif msg_type == MSG_ID_TOF_SUB_TELEM:
                 now_rx = time.monotonic()
                 sensor_id = pkt.get("sensor_id", 0)
@@ -1062,6 +1081,14 @@ class MCU_UART_Bridge:
         front_tofs_ok = tof_fresh and self._are_front_tofs_fresh(now)
         with self.lock:
             telemetry = dict(self.latest_chassis) if main_fresh else {}
+            # Attach raw slip terms from this chassis packet's diag frame. The diag frame trails the
+            # chassis frame by well under a millisecond, so allow it to lag by up to 2 packets (20 ms at
+            # 100 Hz). Absent on older ESP32 firmware, so downstream treats missing keys as "not available".
+            if telemetry and "seq" in self.latest_slip_diag and "seq" in telemetry and (
+                ((int(telemetry["seq"]) - int(self.latest_slip_diag["seq"])) & 0xFFFFFFFF) <= 2
+            ):
+                for _k in ("slip_diff_err", "slip_axle_disc", "slip_accel_mismatch"):
+                    telemetry[_k] = self.latest_slip_diag[_k]
             telemetry["timestamp"] = time.time()
             if tof_fresh:
                 # Zero any individual sensor slots that have gone stale

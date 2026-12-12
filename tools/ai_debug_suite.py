@@ -2,10 +2,15 @@
 ================================================================================
   AI FLIGHT DEBUGGING SUITE & TELEMETRY ANALYZER
 ================================================================================
-  Zero-boilerplate CLI for analyzing Pi 4 SQLite flight recordings (.db) by
-  humans and AI agents. Works on both v1 and v2 recording schemas.
+  Zero-boilerplate CLI for analyzing Pi 4 flight recordings by humans and AI
+  agents. Accepts binary .flog (the Pi's live recorder) and SQLite .db (v1/v2).
+  A .flog is replayed through the planner once into data/recordings/<stem>.db
+  (tools/reconstruct_flight.py) and that cache is reused until the .flog changes.
+  Anywhere a [db] argument is taken you can pass a .flog path, name, index or 'latest'.
+  Add --rebuild (before the subcommand) to force a fresh replay of a .flog.
 
   Usage:
+    python tools/ai_debug_suite.py [--rebuild] <command> ...
     python tools/ai_debug_suite.py list
     python tools/ai_debug_suite.py digest [db]
     python tools/ai_debug_suite.py episodes [db] [--category ...] [--severity ...]
@@ -54,8 +59,16 @@ from flight_analyzer import (  # noqa: E402
     format_frame_markdown,
     format_window_table,
     list_recordings,
-    resolve_db_path,
+    resolve_db_path as _resolve_db_path,
 )
+
+
+_REBUILD = False
+
+
+def resolve_db_path(spec: Optional[str]) -> Path:
+    """Resolves a .db/.flog spec to a .db path (a .flog is reconstructed on first use)."""
+    return _resolve_db_path(spec, rebuild=_REBUILD)
 
 
 def _print_json(obj: Any):
@@ -74,13 +87,19 @@ def _load_debug_studio_module():
     return mod
 
 
+def _schema_label(r) -> str:
+    if r["kind"] == "flog":
+        return "flog+" if r["reconstructed"] else "flog"
+    return f"v{r['schema_version']}"
+
+
 def _cmd_list(args):
     recs = list_recordings(include_counts=True)
     if args.json:
         _print_json(recs)
         return
     if not recs:
-        print("No .db recordings found in Downloads or data/recordings/.")
+        print("No .flog/.db recordings found in Downloads or data/recordings/.")
         return
     print(f"Found {len(recs)} local flight recording(s):")
     print("-" * 106)
@@ -88,7 +107,7 @@ def _cmd_list(args):
     print("-" * 106)
     for r in recs:
         print(
-            f" {r['index']:2d} | {r['name']:<34} | {r['source']:<15} |   v{r['schema_version']}   | "
+            f" {r['index']:2d} | {r['name']:<34} | {r['source']:<15} | {_schema_label(r):<6} | "
             f"{r['size_mb']:7.2f} | {r['total_frames']:6d} | {r['driving_seconds']:10.1f} | "
             f"{r['anomalies_count']:4d} / {r['anomaly_clusters']:3d}"
         )
@@ -300,19 +319,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Folkrace AI Flight Debugging Suite & Telemetry Analyzer"
     )
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Force a fresh planner replay of any .flog (default: reuse cached data/recordings/<stem>.db)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_list = sub.add_parser("list", help="List available local .db flight recordings")
+    p_list = sub.add_parser("list", help="List local .flog/.db flight recordings (flog+ = already reconstructed)")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
 
     p_dig = sub.add_parser("digest", help="Generate compact AI debugging briefing")
-    p_dig.add_argument("db", nargs="?", default=None, help="Path, index, or 'latest'")
+    p_dig.add_argument("db", nargs="?", default=None, help="Path (.flog/.db), name, index, or 'latest'")
     p_dig.add_argument("--max-episodes", type=int, default=15, help="Max episodes to show")
     p_dig.add_argument("--out", default=None, help="Optional output file path")
     p_dig.add_argument("--json", action="store_true", help="Output JSON")
 
     p_ep = sub.add_parser("episodes", help="List grouped incident episodes")
-    p_ep.add_argument("db", nargs="?", default=None, help="Path, index, or 'latest'")
+    p_ep.add_argument("db", nargs="?", default=None, help="Path (.flog/.db), name, index, or 'latest'")
     p_ep.add_argument("--category", default=None, help="Filter category substring (e.g. SHIELD, STALL, LINK_DROP)")
     p_ep.add_argument("--severity", default=None, help="Filter severity (CRITICAL, WARN, INFO)")
     p_ep.add_argument("--include-slip", action="store_true", help="Include |slip_ratio|>0.35 episodes")
@@ -334,7 +358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fr.add_argument("--json", action="store_true", help="Output JSON")
 
     p_q = sub.add_parser("query", help="Filter telemetry frames by condition")
-    p_q.add_argument("db", nargs="?", default=None, help="Path, index, or 'latest'")
+    p_q.add_argument("db", nargs="?", default=None, help="Path (.flog/.db), name, index, or 'latest'")
     p_q.add_argument("--mode", default=None, help="Mode substring")
     p_q.add_argument("--status", default=None, help="Planner status substring")
     p_q.add_argument("--flag", default=None, help="Anomaly reason substring (e.g. SHIELD, PROXIMITY, SLIP)")
@@ -360,7 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--json", action="store_true", help="Output JSON")
 
     p_exp = sub.add_parser("export", help="Export AI/ML bundle (md, json, csv, npz, parquet)")
-    p_exp.add_argument("db", nargs="?", default=None, help="Path, index, or 'latest'")
+    p_exp.add_argument("db", nargs="?", default=None, help="Path (.flog/.db), name, index, or 'latest'")
     p_exp.add_argument("--out-dir", default=None, help="Destination folder (default data/ai_exports/<stem>/)")
     p_exp.add_argument("--formats", default="md,json,csv,npz,parquet", help="Comma-separated formats")
 
@@ -370,12 +394,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tag.add_argument("--author", default="ai", help="Author tag (default: ai)")
 
     p_lbl = sub.add_parser("labels", help="List stored labels in .db")
-    p_lbl.add_argument("db", nargs="?", default=None, help="Path, index, or 'latest'")
+    p_lbl.add_argument("db", nargs="?", default=None, help="Path (.flog/.db), name, index, or 'latest'")
     p_lbl.add_argument("--json", action="store_true", help="Output JSON")
 
-    p_pull = sub.add_parser("pull", help="Download active flight .db from Pi 4")
+    p_pull = sub.add_parser("pull", help="Download the active flight recording (.flog) from Pi 4")
     p_pull.add_argument("--host", default=None, help="Pi 4 hostname or IP")
-    p_pull.add_argument("--out", default=None, help="Output .db path")
+    p_pull.add_argument("--out", default=None, help="Output path (.flog or .db, matching what the Pi serves)")
     p_pull.add_argument("--digest", action="store_true", help="Print AI digest immediately after download")
     p_pull.add_argument("--export", action="store_true", help="Export AI/ML bundle after download")
 
@@ -385,6 +409,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    global _REBUILD
+    _REBUILD = bool(args.rebuild)
 
     cmd = args.command
     if cmd == "list":

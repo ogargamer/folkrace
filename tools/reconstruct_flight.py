@@ -394,6 +394,9 @@ def reconstruct_flog_to_db(
             telem["accel_lat"] = round(f["accel_lat"], 3)
             telem["slip_state"] = f["slip_state"]
             telem["slip_ratio"] = round(f["slip_ratio"], 3)
+            for _k in ("slip_diff_err", "slip_axle_disc", "slip_accel_mismatch"):
+                if f.get(_k) is not None:  # .flog v2 only
+                    telem[_k] = f[_k]
             telem["servo_pulse_us"] = f["servo_pulse_us"]
             telem["winner_id"] = f["winner_id"]
             telem["osqp_iters"] = f["osqp_iters"]

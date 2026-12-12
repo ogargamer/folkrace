@@ -11,6 +11,10 @@ struct FusionOutputs {
     float v_rear_avg;         // Average unsteered rear axle speed (m/s)
     float v_front_avg;        // Average projected front axle speed (m/s)
     float slip_ratio;         // Dynamic slip indicator [0.0 = full grip, 1.0 = severe slip]
+    // Raw (unweighted, unclamped) inputs of slip_ratio, exposed for diagnostics:
+    float slip_diff_err;      // |rear (v_rr - v_rl)/track - gyro_z|  (rad/s), weight 0.40 at 4 rad/s
+    float slip_axle_disc;     // |v_front_avg - v_rear_avg|           (m/s),   weight 0.35 at 0.5 m/s
+    float slip_accel_mismatch;// |(v_wheel_ref - v_est)/dt - accel_fwd| (m/s^2), weight 0.25 at 8 m/s^2
     float yaw_rate;           // Calibrated Z-axis yaw rate (rad/s)
     float yaw_est;            // Estimated vehicle heading (rad)
     float total_distance_m;   // Integrated distance traveled (m)

@@ -175,6 +175,9 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     );
     slip_ratio_ = slip_indicator;
     out.slip_ratio = slip_indicator;
+    out.slip_diff_err = diff_error;
+    out.slip_axle_disc = axle_discrepancy;
+    out.slip_accel_mismatch = accel_mismatch;
 
     // 7. Inertial Prediction & Torque/Slip-Gated Complementary Fusion
     float min_axle_vtrq = 0.0f;
