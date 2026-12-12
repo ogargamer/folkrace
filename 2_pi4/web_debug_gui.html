@@ -1442,9 +1442,11 @@
             <input type="range" id="steerSlider" class="bench-slider" min="-20.6" max="20.6" step="0.1" value="0.0"
               oninput="onSteerInput(this.value)">
             <div class="preset-row">
-              <button class="btn-preset" onclick="setSteer(20.6)">◀ Hard Left (+20.6°)</button>
+              <button id="btnHardLeft" class="btn-preset" onclick="steerToLock('left')"
+                title="Drive the servo to the saved Min PWM">◀ Hard Left (Min PWM)</button>
               <button class="btn-preset" onclick="setSteer(0.0)">Center (0°)</button>
-              <button class="btn-preset" onclick="setSteer(-20.6)">Hard Right (-20.6°) ▶</button>
+              <button id="btnHardRight" class="btn-preset" onclick="steerToLock('right')"
+                title="Drive the servo to the saved Max PWM">Hard Right (Max PWM) ▶</button>
             </div>
 
             <!-- Live Servo Neutral Trim (±60 µs) -->
@@ -3658,6 +3660,32 @@
       }, 100);
     }
 
+    // Slider range = symmetric steering limit (lower of the L/R lock angles);
+    // Hard Left/Right buttons = the saved Min/Max PWM of each side.
+    let steerLimitDeg = 20.6;
+
+    function applySteerLimit(cal) {
+      const leftBtn = document.getElementById("btnHardLeft");
+      const rightBtn = document.getElementById("btnHardRight");
+      if (cal.servo_min_us != null) leftBtn.innerText = `◀ Hard Left (${formatUs(cal.servo_min_us)} µs)`;
+      if (cal.servo_max_us != null) rightBtn.innerText = `Hard Right (${formatUs(cal.servo_max_us)} µs) ▶`;
+      const lim = Math.round(Number(cal.effective_max_steer_deg) * 10) / 10;
+      if (!Number.isFinite(lim) || lim <= 0 || lim === steerLimitDeg) return;
+      steerLimitDeg = lim;
+      const slider = document.getElementById("steerSlider");
+      slider.min = -lim;
+      slider.max = lim;  // the browser clamps the current value into the new range
+      document.getElementById("steerSliderVal").innerText = `${Number(slider.value).toFixed(1)}°`;
+    }
+
+    function steerToLock(side) {
+      const left = side === "left";
+      const lockDeg = Number(left ? latestServoCal?.left_angle_deg : latestServoCal?.right_angle_deg) || steerLimitDeg;
+      document.getElementById("steerSlider").value = left ? steerLimitDeg : -steerLimitDeg;
+      document.getElementById("steerSliderVal").innerText = `${(left ? lockDeg : -lockDeg).toFixed(1)}°`;
+      executeButtonCommand(null, { action: "steer_lock", side: side });
+    }
+
     function setSteer(deg) {
       document.getElementById("steerSlider").value = deg;
       document.getElementById("steerSliderVal").innerText = `${Number(deg).toFixed(1)}°`;
@@ -3929,6 +3957,7 @@
     function applyServoCalibrationUI(cal, overwriteInputs = false) {
       if (!cal || typeof cal !== "object") return;
       latestServoCal = cal;
+      applySteerLimit(cal);
       const minEl = document.getElementById("steerCalMinPwmInput");
       const maxEl = document.getElementById("steerCalMaxPwmInput");
       const activeEl = document.activeElement;

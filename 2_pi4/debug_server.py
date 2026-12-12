@@ -862,6 +862,18 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 # Convert steering angle (-max_deg..+max_deg) to servo dial angle (0..180 deg, 90=Center, 0=Left, 180=Right)
                 dial_deg = max(0.0, min(180.0, 90.0 - (deg / max_deg) * 90.0))
                 cmd_str = f"A {dial_deg:.1f}\n"
+            elif action == "steer_lock":
+                # Bench Hard Left/Right: drive the saved Min/Max PWM itself (PRAW = absolute, no trim),
+                # not the symmetric limit that "steer" and the planner use.
+                cal = STATE.get_servo_calibration()
+                if data.get("side") == "left":
+                    pwm_us, lock_deg = cal["servo_min_us"], float(cal["left_angle_deg"])
+                elif data.get("side") == "right":
+                    pwm_us, lock_deg = cal["servo_max_us"], -float(cal["right_angle_deg"])
+                else:
+                    self._send_json({"error": "steer_lock side must be 'left' or 'right'"}, 400)
+                    return
+                cmd_str = f"PRAW {float(pwm_us):.1f} {lock_deg:.2f}\n"
             elif action == "trim":
                 slider_trim = max(-60.0, min(60.0, float(data.get("trim_us", 0.0))))
                 with STATE.lock:
@@ -1002,7 +1014,7 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"Unknown action: {action}"}, 400)
                 return
 
-            if action in ("estop", "reset", "speed", "steer", "pulse", "bench", "servo_hold_neutral") or (action == "motors" and not data.get("enable", True)) or (action == "planner" and data.get("enable", False)):
+            if action in ("estop", "reset", "speed", "steer", "steer_lock", "pulse", "bench", "servo_hold_neutral") or (action == "motors" and not data.get("enable", True)) or (action == "planner" and data.get("enable", False)):
                 if STATE.auto_servo_center.is_running():
                     STATE.auto_servo_center.stop(f"Aborted due to {action}")
                 if STATE.auto_steering_cal.is_running():
@@ -1061,6 +1073,8 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                     STATE.latest_pkt["v_cmd"] = float(data.get("v", 0.0))
                 elif action == "steer":
                     STATE.latest_pkt["steer_cmd_deg"] = float(data.get("deg", 0.0))
+                elif action == "steer_lock":
+                    STATE.latest_pkt["steer_cmd_deg"] = lock_deg
                 elif action == "estop":
                     STATE.latest_pkt["v_cmd"] = 0.0
                     STATE.latest_pkt["mode"] = "ESTOP"
