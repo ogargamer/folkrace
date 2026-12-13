@@ -210,6 +210,10 @@ SIM_TOF_SIGMA_FRAC = 0.004
 SIM_TOF_JUMP_PROB = 0.008         # per zone and frame: range off by 15-40 %
 SIM_TOF_OPEN_PROB = 0.001         # per zone and frame: obstacle missed, zone reads open
 
+# IMU orientation noise, sized as the 0.001 noise of Webots' InertialUnit was. It is added here because
+# Webots draws its own from one stream for the whole run, so a scenario's result depended on what ran before.
+SIM_IMU_SIGMA_RAD = 0.001 * math.pi
+
 # The car's 4 ToF chips run freely: each measures at its own moment, at a slightly different rate, and now
 # and then skips a frame. Off = all measure together.
 SIM_TOF_UNEVEN = os.environ.get("SIM_TOF_UNEVEN", "0") != "0"
@@ -258,6 +262,33 @@ def add_tof_noise(val: float, rng: np.random.Generator) -> float:
     return max(TOF_MIN_RANGE_M, min(TOF_MAX_RANGE_M, val))
 
 
+class NoisyImu:
+    """The InertialUnit with seeded noise. Both readings of a step carry the same noise."""
+
+    def __init__(self, device: Any):
+        self.device = device
+        self.rng = np.random.default_rng([SIM_TOF_NOISE_SEED, 2])
+        self._rpy = (0.0, 0.0, 0.0)
+
+    def seed(self, seed: int) -> None:
+        self.rng = np.random.default_rng([seed, 2])
+
+    def enable(self, period_ms: int) -> None:
+        self.device.enable(period_ms)
+
+    def getRollPitchYaw(self) -> Tuple[float, float, float]:
+        noise = self.rng.normal(0.0, SIM_IMU_SIGMA_RAD, 3)
+        roll, pitch, yaw = (float(a) + float(n) for a, n in zip(self.device.getRollPitchYaw(), noise))
+        self._rpy = (roll, pitch, wrap_to_pi(yaw))
+        return self._rpy
+
+    def getQuaternion(self) -> Tuple[float, float, float, float]:
+        """(x, y, z, w) of the angles getRollPitchYaw() last returned."""
+        (cr, sr), (cp, sp), (cy, sy) = ((math.cos(0.5 * a), math.sin(0.5 * a)) for a in self._rpy)
+        return (sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
+                cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy)
+
+
 class FolkraceVehicle:
     """
     Encapsulates all actuators, sensors, and the full multi-rate control
@@ -285,6 +316,8 @@ class FolkraceVehicle:
         self.robot_node = robot.getSelf() if (is_supervisor and hasattr(robot, "getSelf")) else None
         self._trans_field = self.robot_node.getField("translation") if (self.is_supervisor and self.robot_node) else None
         self._rot_field = self.robot_node.getField("rotation") if (self.is_supervisor and self.robot_node) else None
+        if self.is_supervisor and self.robot_node:
+            self.robot_node.saveState("start")  # before the first step: what reset() returns the joints to
         self._step_gt_pose = None
         self._step_gt_vel = None
         self._step_rear_flow = None
@@ -377,12 +410,7 @@ class FolkraceVehicle:
                     for node, lidars in found:
                         self._bridge_robots.append({"node": node, "trans": node.getField("translation"),
                                                     "lidars": lidars, "hidden": {}})
-                    for def_name in ("BRIDGE_DECK_VISUAL", "TRACK_FLOOR", "START_FINISH_LINE"):
-                        node = robot.getFromDef(def_name)
-                        if node is not None:
-                            for rob in self._bridge_robots:
-                                for lnode in rob["lidars"]:
-                                    node.setVisibility(lnode, False)
+                    self._hide_deck_from_tofs(robot)
                     self._underpass_walls_node = robot.getFromDef("UNDERPASS_CROSSING_WALLS")
             except Exception as e:
                 print(f"[VehicleHarness] Warning: Bridge ToF visibility setup failed: {e}", flush=True)
@@ -393,6 +421,7 @@ class FolkraceVehicle:
             or robot.getDevice("inertial unit")
         )
         if self.imu_dev:
+            self.imu_dev = NoisyImu(self.imu_dev)
             self.imu_dev.enable(step_ms_int)
 
         self.gyro = (
@@ -581,6 +610,12 @@ class FolkraceVehicle:
         if self.is_supervisor and self.robot_node:
             trans_field = self._trans_field if self._trans_field is not None else self.robot_node.getField("translation")
             rot_field = self._rot_field if self._rot_field is not None else self.robot_node.getField("rotation")
+            # Moving the robot alone leaves its wheels, steering and suspension as the last run left them.
+            # Not without a new pose: a rival resets after our supervisor has placed it, and still reads its
+            # old pose then.
+            if start_pos:
+                self.robot_node.loadState("start")
+                self._hide_deck_from_tofs(self.robot)  # loading undoes setVisibility()
             if start_pos and trans_field:
                 trans_field.setSFVec3f([float(start_pos[0]), float(start_pos[1]), float(start_pos[2])])
             if start_rot and rot_field:
@@ -668,6 +703,8 @@ class FolkraceVehicle:
     def _seed_tof(self) -> None:
         """Restarts the sensor noise and timing. Set tof_seed before reset() for another random run."""
         seed = getattr(self, "tof_seed", SIM_TOF_NOISE_SEED)
+        if getattr(self, "imu_dev", None):
+            self.imu_dev.seed(seed)
         self._tof_rng = np.random.default_rng(seed)
         self._tof_timing = UnevenTofTiming(seed) if SIM_TOF_UNEVEN else None
         self._tof_recent: Any = collections.deque(maxlen=UnevenTofTiming.MAX_STEPS + 1)
@@ -692,6 +729,17 @@ class FolkraceVehicle:
             if dev is not None:
                 dev.enable(int(round(TIME_STEP_MS)) if SIM_TOF_UNEVEN else self._tof_step_ms_int)
         self._tofs_enabled = True
+
+    def _hide_deck_from_tofs(self, robot: Any) -> None:
+        """Makes the bridge deck, the floor and the start line invisible to every robot's ToF Lidars."""
+        for def_name in ("BRIDGE_DECK_VISUAL", "TRACK_FLOOR", "START_FINISH_LINE"):
+            node = robot.getFromDef(def_name) if self._bridge_robots else None
+            if node is not None:
+                for rob in self._bridge_robots:
+                    for lnode in rob["lidars"]:
+                        node.setVisibility(lnode, False)
+        for rob in self._bridge_robots:
+            rob["hidden"].clear()  # what is below the bridge is sent again with the next reading
 
     def _update_bridge_tof_visibility(self) -> None:
         """

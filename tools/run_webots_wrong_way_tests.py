@@ -7,6 +7,7 @@
   using WEBOTS_CONTROLLER_MODE=wrong_way_eval, collects structured JSON results,
   and prints a pass/fail summary table. Runs in the background with no window
   (tools/webots_background.py); pass --render to watch it.
+  Each scenario gets its own Webots: inside one, a scenario's result shifts with what ran before it.
 ================================================================================
 """
 
@@ -35,7 +36,49 @@ WORLDS = {
 }
 
 
+# The controller's scenario names; a run fails when they no longer match
+SCENARIOS = {
+    "test_wrong_way": [
+        "W1_straight_180", "W2_wall_hug_right_170", "W3_wall_hug_left_170", "W4_shoved_fwd_180",
+        "W5_diagonal_135_spin", "W6_pillar_occluded_spin", "W7_hairpin_clean_endurance",
+    ],
+    "track_main": [
+        "T1_clean_fwd_opponents_25s", "T2_clean_rev_opponents_25s", "T3_midrace_straight_180",
+        "T4_midrace_corner_160", "T5_midrace_shoved_wall_180",
+    ],
+}
+
+
 def run_world_eval(
+    world_key: str,
+    scenarios: str,
+    render: bool,
+    timeout_s: float,
+    params_json: str = "",
+    port: Optional[int] = None,
+) -> dict:
+    """Runs the named scenarios of one world, one after another. timeout_s is per Webots run."""
+    wanted = [s.strip() for s in scenarios.split(",")]
+    names = [n for n in SCENARIOS[world_key] if scenarios == "all" or n in wanted]
+    if render:  # someone is watching: keep the one window
+        return _run_webots(world_key, ",".join(names), render, timeout_s, params_json, port)
+
+    merged = {"world": world_key, "all_passed": True, "results": [], "stdout": "", "elapsed_s": 0.0}
+    for name in names:
+        data = _run_webots(world_key, name, render, timeout_s, params_json, port)
+        results = data.get("results") or [{"name": name, "passed": False, "error": "no result"}]
+        if data.get("suite", SCENARIOS[world_key]) != SCENARIOS[world_key]:
+            results = results + [{"name": "scenario_list", "passed": False,
+                                  "error": f"SCENARIOS in the runner is out of date: {data['suite']}"}]
+        merged["results"] += results
+        merged["elapsed_s"] = round(merged["elapsed_s"] + data.get("elapsed_s", 0.0), 2)
+        if not all(r.get("passed") for r in results):
+            merged["all_passed"] = False
+            merged["stdout"] += data.get("stdout", "")
+    return merged
+
+
+def _run_webots(
     world_key: str,
     scenarios: str,
     render: bool,
@@ -142,6 +185,12 @@ def main() -> int:
     args = parser.parse_args()
 
     world_list = ["test_wrong_way", "track_main"] if args.world == "all" else [args.world]
+    if args.scenario != "all":
+        known = [n for wk in world_list for n in SCENARIOS[wk]]
+        unknown = [s.strip() for s in args.scenario.split(",") if s.strip() not in known]
+        if unknown:
+            parser.error(f"unknown scenario {unknown}; choose from {known}")
+        world_list = [wk for wk in world_list if any(s.strip() in SCENARIOS[wk] for s in args.scenario.split(","))]
 
     print("=" * 80)
     print("  HEADLESS WEBOTS 3D WRONG-WAY & RECOVERY TEST SUITE")

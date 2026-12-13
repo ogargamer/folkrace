@@ -39,7 +39,38 @@ WEBOTS_BIN = os.environ.get(
 )
 
 
+# The controller's scenario names; a run fails when they no longer match
+SCENARIOS = ["clean_tire_pace", "upward_clean_recovery", "dusty_degrading_adaptive", "proximity_recovery_freeze"]
+
+
 def run_traction_suite(
+    scenarios: str = "all",
+    render: bool = False,
+    timeout_s: float = 240.0,
+    port: Optional[int] = None,
+) -> dict:
+    """Each scenario gets its own Webots: inside one, a result shifts with what ran before it."""
+    if render:  # someone is watching: keep the one window
+        return _run_webots(scenarios, render, timeout_s, port)
+
+    wanted = [s.strip().lower() for s in scenarios.split(",")]
+    names = [n for n in SCENARIOS if "all" in wanted or n in wanted]
+    merged = {"world": "track_main", "all_passed": bool(names), "results": [], "stdout": "", "elapsed_s": 0.0}
+    for name in names:
+        data = _run_webots(name, render, timeout_s, port)
+        results = data.get("results") or [{"name": name, "passed": False, "error": "no result"}]
+        if data.get("suite", SCENARIOS) != SCENARIOS:
+            results = results + [{"name": "scenario_list", "passed": False,
+                                  "error": f"SCENARIOS in the runner is out of date: {data['suite']}"}]
+        merged["results"] += results
+        merged["elapsed_s"] = round(merged["elapsed_s"] + data.get("elapsed_s", 0.0), 2)
+        if not all(r.get("passed") for r in results):
+            merged["all_passed"] = False
+            merged["stdout"] += data.get("stdout", "")
+    return merged
+
+
+def _run_webots(
     scenarios: str = "all",
     render: bool = False,
     timeout_s: float = 240.0,

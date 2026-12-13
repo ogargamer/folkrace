@@ -11,5 +11,5 @@ Test as little as proves the change. Test once, when the change is finished, not
 
 - **Filter by name:** `python tools/run_tests.py <name part>` runs only the matching tests. The test files are `tools/test_*.py` and `test_*.py` next to the planner controller.
 - **One Webots scenario:** `python tools/run_webots_wrong_way_tests.py --world track_main --scenario T1_clean_fwd_opponents_25s` checks that the robot still drives. Traction and opponent detection have their own runners (`tools/run_webots_*_tests.py`).
-- **Compare alone:** results change with which scenarios ran before. To judge a change, run the same scenario alone with and without it, not one full run.
+- **Compare one scenario:** the wrong-way and traction runners give each scenario its own Webots, so it gives the same result alone and in a full run. To judge a change, run that scenario with and without it. One run is still one noise sequence: it shows breakage, not a tuning gain.
 - **No repeat runs** to confirm a pass. Repeats are for proving a tuning gain.

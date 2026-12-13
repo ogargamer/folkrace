@@ -361,8 +361,7 @@ PROTO only_front_tofs [
       }
       InertialUnit {
         translation 0 %<= (-0.01 * fields.hullLength.value / 0.203).toFixed(6) >% 0.015
-        name "bno08x_imu"
-        noise 0.001
+        name "bno08x_imu"  # noise is added in vehicle_harness.py, restarted every trial
       }
       Accelerometer {
         translation 0 %<= (-0.01 * fields.hullLength.value / 0.203).toFixed(6) >% 0.015

@@ -1307,7 +1307,8 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         results.append(res)
         print(f"[WrongWayEval] {'PASS' if res['passed'] else 'FAIL'} {s_name}: {res}", flush=True)
 
-    payload = {"world": world_tag, "results": results, "all_passed": all(r["passed"] for r in results)}
+    payload = {"world": world_tag, "results": results, "all_passed": all(r["passed"] for r in results),
+               "suite": list(suite)}
     if out_path:
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
@@ -1616,6 +1617,7 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         "tire_contact_controlled": tire_friction_field is not None,
         "results": results,
         "all_passed": all(r["passed"] for r in results) if results else False,
+        "suite": all_names,
     }
     if out_path:
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
