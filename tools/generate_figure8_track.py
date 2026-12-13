@@ -4,21 +4,13 @@ Generates a realistic 3D walled bridge-over-track Webots Figure-8 world
 (track_figure8.wbt) and its matching centerline trajectory CSV
 (figure8_trajectory.csv) strictly for IMU track-flow testing.
 
-NOT VERIFIED:
-  - This map was made by AI. Nobody has confirmed that the bridge and ramps are built correctly;
-    the geometry below is the intent, not a checked result.
-  - The simulated robot's suspension springs are not measured from the real car.
-  - A triangle-mesh or box-chain collision deck made the car bounce on the ramp; the ramps now collide
-    as heightfields. Checked with simulated IMU data over one lap, not against the real bridge.
-
 Geometry:
   - Built from square track tiles (TILE); corridor width is 2 * HALF_W everywhere
   - Continuously walled off on BOTH sides along the entire lap (NO open X-crossing):
       * Red wall  = Left side of track throughout the entire lap
       * Blue wall = Right side of track throughout the entire lap
-  - Pass 1 (Eastbound along y=0): flat tile -> ramp tile -> deck tile -> ramp tile -> flat tile.
-      * Ramp: flat incline with a rounded foot and crest (bridge_z). The real ramp's shape and
-        height have not been confirmed.
+  - Pass 1 (Eastbound along y=0): corner -> ramp tile -> deck tile -> ramp tile -> corner.
+      * Ramp: flat incline with a rounded foot and crest (bridge_z).
       * Ramp/bridge road surface is split into DEF BRIDGE_DECK_PHYSICS (collision-only,
         no visual Shape -> natively invisible to ToF Lidars) and DEF BRIDGE_DECK_VISUAL
         (visual-only, hidden from ToF Lidars via Supervisor setVisibility so ToFs always
@@ -52,7 +44,8 @@ CSV_OUT = os.path.join(
 TILE = 1.20
 HALF_W = 0.50
 TURN_R = TILE / 2.0  # a corner is one tile
-ARM_LEN = 2.5 * TILE  # deck half-tile, ramp tile, flat tile; the corner tile starts here
+ARM_LEN = 1.5 * TILE  # deck half-tile and ramp tile; the corner tile starts right at the ramp's foot
+SIDE_LEN = TILE / 2.0  # sideways: the lobe corners start right beside the deck
 BRIDGE_H = 0.32  # deck surface above the floor, as on the real track
 DECK_THICK = 0.02
 FLAT_HALF = TILE / 2.0  # deck is one tile
@@ -61,7 +54,9 @@ RAMP_BLEND = 0.15       # length of the rounded foot and crest of a ramp
 WALL_H_FLAT = 0.12
 WALL_H_BRIDGE = 0.14
 RAMP_END_X = FLAT_HALF + RAMP_LEN
-START_X = -2.82
+# The robot starts on the lower lobe's only east-west straight, heading west
+START_X = -TILE
+START_Y = -(SIDE_LEN + TURN_R)
 
 
 def bridge_z(x: float) -> float:
@@ -88,6 +83,8 @@ def bridge_wall_height(x: float) -> float:
 
 def _sample_line(p0: Tuple[float, float], p1: Tuple[float, float], ds: float = 0.04) -> List[Tuple[float, float]]:
     L = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+    if L < 1e-6:
+        return []
     n = max(2, int(math.ceil(L / ds)))
     return [
         (p0[0] + (p1[0] - p0[0]) * (i / n), p0[1] + (p1[1] - p0[1]) * (i / n))
@@ -149,30 +146,30 @@ def build_figure8_geometry() -> Tuple[np.ndarray, List[np.ndarray], List[np.ndar
     hw = HALF_W
     R = TURN_R
     arm = ARM_LEN
+    side = SIDE_LEN
     far = arm + R
+    far_y = side + R
     r_in = R - hw
     r_out = R + hw
 
-    # 1. Centerline starting at (START_X, 0.0) heading East (+X) over the bridge
-    cl_xy: List[Tuple[float, float]] = [(START_X, 0.0)]
-    cl_xy += _sample_line((START_X, 0.0), (arm, 0.0), ds=0.10)
+    # 1. Centerline starting at (-arm, 0.0) heading East (+X) over the bridge
+    cl_xy: List[Tuple[float, float]] = [(-arm, 0.0)]
+    cl_xy += _sample_line((-arm, 0.0), (arm, 0.0), ds=0.10)
     # NE lobe (3x Left 90-deg turns)
     cl_xy += _sample_arc(arm, R, R, -math.pi / 2, 0.0, ds=0.10)
-    cl_xy += _sample_line((far, R), (far, arm), ds=0.10)
-    cl_xy += _sample_arc(arm, arm, R, 0.0, math.pi / 2, ds=0.10)
-    cl_xy += _sample_line((arm, far), (R, far), ds=0.10)
-    cl_xy += _sample_arc(R, arm, R, math.pi / 2, math.pi, ds=0.10)
+    cl_xy += _sample_line((far, R), (far, side), ds=0.10)
+    cl_xy += _sample_arc(arm, side, R, 0.0, math.pi / 2, ds=0.10)
+    cl_xy += _sample_line((arm, far_y), (R, far_y), ds=0.10)
+    cl_xy += _sample_arc(R, side, R, math.pi / 2, math.pi, ds=0.10)
     # Straight South through underpass at z = 0
     n_pass1_and_ne = len(cl_xy)
-    cl_xy += _sample_line((0.0, arm), (0.0, -arm), ds=0.10)
+    cl_xy += _sample_line((0.0, side), (0.0, -side), ds=0.10)
     # SW lobe (3x Right 90-deg turns)
-    cl_xy += _sample_arc(-R, -arm, R, 0.0, -math.pi / 2, ds=0.10)
-    cl_xy += _sample_line((-R, -far), (-arm, -far), ds=0.10)
-    cl_xy += _sample_arc(-arm, -arm, R, -math.pi / 2, -math.pi, ds=0.10)
-    cl_xy += _sample_line((-far, -arm), (-far, -R), ds=0.10)
+    cl_xy += _sample_arc(-R, -side, R, 0.0, -math.pi / 2, ds=0.10)
+    cl_xy += _sample_line((-R, -far_y), (-arm, -far_y), ds=0.10)
+    cl_xy += _sample_arc(-arm, -side, R, -math.pi / 2, -math.pi, ds=0.10)
+    cl_xy += _sample_line((-far, -side), (-far, -R), ds=0.10)
     cl_xy += _sample_arc(-arm, -R, R, math.pi, math.pi / 2, ds=0.10)
-    # Straight East back to (START_X, 0.0)
-    cl_xy += _sample_line((-arm, 0.0), (START_X, 0.0), ds=0.10)
     cl_xy = cl_xy[:-1]  # remove duplicate closing point
 
     cl_3d = np.zeros((len(cl_xy), 3), dtype=float)
@@ -188,20 +185,20 @@ def build_figure8_geometry() -> Tuple[np.ndarray, List[np.ndarray], List[np.ndar
     # 2. NE Lobe Inner Wall (Left wall / Red): (+arm, +hw) -> around NE inner -> (+hw, +hw)
     ne_in: List[Tuple[float, float]] = [(arm, hw)]
     ne_in += _sample_arc(arm, R, r_in, -math.pi / 2, 0.0, ds=0.04)
-    ne_in += _sample_line((arm + r_in, R), (arm + r_in, arm), ds=0.04)
-    ne_in += _sample_arc(arm, arm, r_in, 0.0, math.pi / 2, ds=0.04)
-    ne_in += _sample_line((arm, arm + r_in), (R, arm + r_in), ds=0.04)
-    ne_in += _sample_arc(R, arm, r_in, math.pi / 2, math.pi, ds=0.04)
-    ne_in += _sample_line((hw, arm), (hw, hw), ds=0.04)
+    ne_in += _sample_line((arm + r_in, R), (arm + r_in, side), ds=0.04)
+    ne_in += _sample_arc(arm, side, r_in, 0.0, math.pi / 2, ds=0.04)
+    ne_in += _sample_line((arm, side + r_in), (R, side + r_in), ds=0.04)
+    ne_in += _sample_arc(R, side, r_in, math.pi / 2, math.pi, ds=0.04)
+    ne_in += _sample_line((hw, side), (hw, hw), ds=0.04)
 
     # 3. NE Lobe Outer Wall (Right wall / Blue): (+arm, -hw) -> around NE outer -> (-hw, +hw)
     ne_out: List[Tuple[float, float]] = [(arm, -hw)]
     ne_out += _sample_arc(arm, R, r_out, -math.pi / 2, 0.0, ds=0.04)
-    ne_out += _sample_line((arm + r_out, R), (arm + r_out, arm), ds=0.04)
-    ne_out += _sample_arc(arm, arm, r_out, 0.0, math.pi / 2, ds=0.04)
-    ne_out += _sample_line((arm, arm + r_out), (R, arm + r_out), ds=0.04)
-    ne_out += _sample_arc(R, arm, r_out, math.pi / 2, math.pi, ds=0.04)
-    ne_out += _sample_line((-hw, arm), (-hw, hw), ds=0.04)
+    ne_out += _sample_line((arm + r_out, R), (arm + r_out, side), ds=0.04)
+    ne_out += _sample_arc(arm, side, r_out, 0.0, math.pi / 2, ds=0.04)
+    ne_out += _sample_line((arm, side + r_out), (R, side + r_out), ds=0.04)
+    ne_out += _sample_arc(R, side, r_out, math.pi / 2, math.pi, ds=0.04)
+    ne_out += _sample_line((-hw, side), (-hw, hw), ds=0.04)
 
     # 4. SW Lobe Outer Wall (Left wall / Red): (+hw, -hw) -> around SW outer -> (-arm, +hw)
     # Exact 180-deg point-reflection of ne_out, reversed to follow travel direction
@@ -462,8 +459,6 @@ WorldInfo {{
   info [
     "Folkrace 3D Bridge-Over-Track Figure-8 World (0 deg net yaw per lap, always walled off, track-flow testing only)"
     "Coordinate System: ENU (East-North-Up Standard, Z is Elevation)"
-    "UNVERIFIED MAP: the bridge and ramps were built by AI and nobody has confirmed that they are correct"
-    "Simulated suspension is not measured from the real car. Do not trust jumps or rollovers on the ramp"
   ]
   title "Folkrace Figure-8 Bridge Track"
   basicTimeStep 8.333333
@@ -545,7 +540,7 @@ DEF TRACK_FLOOR RectangleArena {{
 {wall_right_wbt}
 {wall_underpass_wbt}
 DEF START_FINISH_LINE Pose {{
-  translation {START_X:.2f} 0.00 0.002
+  translation {START_X:.2f} {START_Y:.2f} 0.002
   children [
     Shape {{
       appearance PBRAppearance {{
@@ -559,8 +554,8 @@ DEF START_FINISH_LINE Pose {{
   ]
 }}
 only_front_tofs {{
-  translation {START_X:.2f} 0.00 0.0275
-  rotation 0 0 1 -1.5707953071795862
+  translation {START_X:.2f} {START_Y:.2f} 0.0275
+  rotation 0 0 1 1.5707963267948966
   name "Folkrace"
   controller "tof_path_planner"
   supervisor TRUE

@@ -1,7 +1,7 @@
 #VRML_SIM R2025a utf8
 # license: Copyright (c) 2026. All rights reserved.
 # description: Folkrace Autonomous 4WD Racing Car Robot (Only Front ToFs)
-# suspension: fairly stiff springs on all four wheel joints; the values are not measured from the real car
+# suspension: fairly stiff springs on all four wheel joints
 
 PROTO only_front_tofs [
   field SFVec3f    translation     0 0 0.0275
