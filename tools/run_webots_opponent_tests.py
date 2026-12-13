@@ -2,7 +2,7 @@
 """
 Webots test for the opponent detector (brain/opponent_detector.py).
 
-Drives against three rivals that are almost as fast as we are (track_rivals.wbt) in the background, records
+Drives against three rivals that are almost as fast as we are (track_main_rivals.wbt) in the background, records
 what the detector was given together with the true positions of all robots, then runs the detector over the
 recordings and scores it. Every run starts from another random line-up (--seed):
 
@@ -11,7 +11,7 @@ recordings and scores it. Every run starts from another random line-up (--seed):
   found encounters   times an opponent was in front and visible, and was reported at least once
   following          time behind a robot driving the same way, and how much of it the robot was reported
 
-The recordings are kept, so settings can be compared in seconds without driving again:
+A robot on the other level of the bridge counts as not there. The recordings are kept, so settings can be compared in seconds without driving again:
 
   python tools/run_webots_opponent_tests.py                                  # drive, record, score
   python tools/run_webots_opponent_tests.py --replay                         # score the last recordings
@@ -44,11 +44,13 @@ for p in (REPO_ROOT, GA_DIR, MY_PROJECT_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+RIVALS_WORLD = os.path.join(MY_PROJECT_DIR, "worlds", "track_main_rivals.wbt")
 TRACE_DIR = os.path.join(REPO_ROOT, "scratch", "opponent_traces")
 LOG_DIR = os.path.join(REPO_ROOT, "scratch", "opponent_logs")  # real logs converted once; delete after changing the brain
 
 MATCH_M = 0.30           # a report this close to the middle of a real robot is right
 NEAR_M = 0.45            # a false one this close was still a robot, just placed badly
+OTHER_LEVEL_M = 0.25     # this far apart in height: one is on the bridge, the other below it; less is a robot on a ramp
 VISIBLE_RANGE_M = 1.2    # an encounter: a robot this near, ahead, and hit by some zone
 VISIBLE_ANGLE_RAD = math.radians(45.0)
 ENCOUNTER_GAP_S = 0.5
@@ -60,7 +62,7 @@ FOLLOW_GAP_S = 0.3
 # ------------------------------------------------------------------------------ driving
 def record(args: argparse.Namespace) -> None:
     from brain.planner_config import load_best_genome_genes
-    from ga_evaluator import DEFAULT_WORLD_PATH, FIGURE8_WORLD_PATH, HeadlessWebotsWorker
+    from ga_evaluator import HeadlessWebotsWorker
     from ga_planner_config import ACTIVE_PLANNER
 
     shutil.rmtree(args.traces, ignore_errors=True)
@@ -68,32 +70,28 @@ def record(args: argparse.Namespace) -> None:
     os.environ["FOLKRACE_OPP_TRACE_DIR"] = args.traces
     genes = dict(load_best_genome_genes()[0])
 
-    # (label, world, scenario or None for a solo run)
-    rivals_world = os.path.join(os.path.dirname(DEFAULT_WORLD_PATH), "track_rivals.wbt")
-    jobs = [("rivals", rivals_world, "forward")] * args.repeats
-    jobs += [("solo", rivals_world, None)] * args.solo_repeats
-    jobs += [("solo_bridge", FIGURE8_WORLD_PATH, None)] * args.bridge_repeats
-    n_bridge = min(args.bridge_repeats, max(1, args.cores // 4))
-    worlds = [FIGURE8_WORLD_PATH] * n_bridge + [rivals_world] * max(1, args.cores - n_bridge)
-    print(f"Driving {len(jobs)} runs of {args.duration:.0f} s with {len(worlds)} background workers...", flush=True)
+    # (label, scenario or None for a solo run)
+    jobs = [("rivals", "forward")] * args.repeats + [("solo", None)] * args.solo_repeats
+    n_workers = max(1, min(args.cores, len(jobs)))
+    print(f"Driving {len(jobs)} runs of {args.duration:.0f} s with {n_workers} background workers...", flush=True)
 
     workers: List[Any] = []
-    pools: Dict[str, queue.Queue] = {w: queue.Queue() for w in set(worlds)}
+    pool: queue.Queue = queue.Queue()
 
     def spawn(i: int) -> None:
-        w = HeadlessWebotsWorker(worker_id=i, base_port=args.base_port, world_path=worlds[i])
+        w = HeadlessWebotsWorker(worker_id=i, base_port=args.base_port, world_path=RIVALS_WORLD)
         workers.append(w)
-        pools[worlds[i]].put(w)
+        pool.put(w)
 
     def drive(k: int) -> None:
-        label, world, scenario = jobs[k]
-        w = pools[world].get()
+        label, scenario = jobs[k]
+        w = pool.get()
         try:
             _, m = w.evaluate(ACTIVE_PLANNER, genes, duration_s=args.duration, use_track2=False,
                               park_opponents=scenario is None, scenarios=[scenario] if scenario else None,
                               line_up_seed=args.seed + k if scenario else None)
         finally:
-            pools[world].put(w)
+            pool.put(w)
         m = (m.get("scenario_metrics") or {}).get(scenario, m)
         if m.get("opp_trace"):
             os.replace(m["opp_trace"], os.path.join(args.traces, f"{label}_{k:02d}.npz"))
@@ -101,8 +99,8 @@ def record(args: argparse.Namespace) -> None:
             print(f"  {label}: no recording ({m.get('crash_reason', 'worker failed')})", flush=True)
 
     try:
-        with ThreadPoolExecutor(max_workers=len(worlds)) as ex:
-            list(ex.map(spawn, range(len(worlds))))
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            list(ex.map(spawn, range(n_workers)))
             list(ex.map(drive, range(len(jobs))))
     finally:
         for w in workers:
@@ -141,7 +139,7 @@ def score(path: str, speed_error: float = 1.0) -> Dict[str, Any]:
     from brain.wall_strip import WallStrip
 
     d = dict(np.load(path))
-    meta, tof, opp = d["meta"], d["tof"], d["opp"]
+    meta, tof, opp, opp_z = d["meta"], d["tof"], d["opp"], d.get("opp_z")
     places = Places(d, speed_error)
     n_opp = opp.shape[1] // 2 if opp.ndim == 2 else 0
     det = OpponentDetector()
@@ -172,6 +170,9 @@ def score(path: str, speed_error: float = 1.0) -> Dict[str, Any]:
         c, s = math.cos(gyaw), math.sin(gyaw)
         rel = []
         for o in range(n_opp):
+            if opp_z is not None and abs(opp_z[j][o] - meta[j][11]) > OTHER_LEVEL_M:
+                rel.append((99.0, 99.0))
+                continue
             wx, wy = opp[j][2 * o] - gx, opp[j][2 * o + 1] - gy
             rel.append((c * wx + s * wy, -s * wx + c * wy))
         for o, (rx, ry) in enumerate(rel):
@@ -277,31 +278,29 @@ def _groups(ts: List[float]) -> List[Tuple[float, float]]:
 
 
 def true_walls(world: str) -> np.ndarray:
-    """Walls, boxes and pillars of a flat track as segments (x1, y1, x2, y2)."""
+    """Walls, boxes and pillars as segments (x1, y1, x2, y2, height of the track between them)."""
     sys.path.insert(0, os.path.join(MY_PROJECT_DIR, "controllers", "tof_path_planner"))
-    from progress_tracker import load_track_walls
+    from progress_tracker import load_track_walls_3d
 
-    out = []
-    for p in load_track_walls(world):
-        p = p[:len(p) // 2]
-        out.append(np.hstack([p, np.roll(p, -1, axis=0)]))
+    cols = load_track_walls_3d(world)  # all walls in one list; a jump is where the next wall starts
+    p, top = cols[:, :2], cols[:, 3]
+    joined = np.hypot(*np.diff(p, axis=0).T) < 0.2
+    out = [np.column_stack([p[:-1], p[1:], top[:-1] - top.min()])[joined]]
     with open(world, encoding="utf-8") as fh:
         text = fh.read()
-    for m in re.finditer(r"Solid \{\s*translation ([-\d. ]+)\n(.*?)\n\}", text, re.S):
-        x, y = (float(v) for v in m[1].split()[:2])
-        if "slalom_pillar" in m[2]:
+    for m in re.finditer(r'^Solid \{\n  name "(slalom_pillar|obstacle_box)_\d+"(.*?)\n\}', text, re.S | re.M):
+        x, y = (float(v) for v in re.search(r"^  translation ([-\d.]+) ([-\d.]+)", m[2], re.M).groups())
+        if m[1] == "slalom_pillar":
             r = float(re.search(r"radius ([\d.]+)", m[2])[1])
             a = np.linspace(0.0, 2.0 * math.pi, 13)
             c = np.stack([r * np.cos(a), r * np.sin(a)], axis=1)
-        elif "obstacle_box" in m[2]:
+        else:
             w, h = (0.5 * float(v) for v in re.search(r"size ([\d.]+) ([\d.]+)", m[2]).groups())
             rot = re.search(r"^  rotation 0 0 (-?1) ([-\d.]+)", m[2], re.M)
             a = float(rot[1]) * float(rot[2]) if rot else 0.0
             c = np.array([(-w, -h), (w, -h), (w, h), (-w, h), (-w, -h)]) @ np.array([[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]])
-        else:
-            continue
         c = c + (x, y)
-        out.append(np.hstack([c[:-1], c[1:]]))
+        out.append(np.column_stack([c[:-1], c[1:], np.zeros(len(c) - 1)]))
     return np.vstack(out)
 
 
@@ -314,23 +313,23 @@ def _walls_job(job: Tuple[str, str]) -> Dict[str, List[float]]:
     d = dict(np.load(path))
     meta, tof, places, strip, segs = d["meta"], d["tof"], Places(d), WallStrip(), true_walls(world)
     out: Dict[str, List[float]] = {"off": [], "beyond": [], "along": [], "sideways": [], "ready": []}
-    truth: Dict[int, Tuple[np.ndarray, float]] = {}  # true pose at each point of the guide line
+    truth: Dict[int, np.ndarray] = {}  # true place and height at each point of the guide line
     for k in range(len(meta)):
         place = places.at(k)
         ok = strip.update(tof[k], tuple(meta[k][1:4]), *place, usable=not meta[k][7] and meta[k][4] >= 0.0)
-        gx, gy, gyaw = meta[max(0, k - 1)][8:11]
+        gx, gy, gyaw, gz = meta[max(0, k - 1)][8:12]
         turn = np.array([[math.cos(gyaw - place[0]), -math.sin(gyaw - place[0])], [math.sin(gyaw - place[0]), math.cos(gyaw - place[0])]])
         if strip.n <= 1:
             truth.clear()
         if strip.lap_n == 0 or strip.n < strip.lap_n:
-            truth[strip.n - 1] = np.array([gx, gy])
+            truth[strip.n - 1] = np.array([gx, gy, gz])
         if not ok:
             continue
         out["ready"] = out["ready"] or [meta[k][0]]
         left = strip._left[strip.i]
         fwd = np.array([left[1], -left[0]])
         if strip.i in truth:  # own place beside the guide line: believed minus true
-            e = np.array([strip.x, strip.y]) - strip._line[strip.i] - turn.T @ (np.array([gx, gy]) - truth[strip.i])
+            e = np.array([strip.x, strip.y]) - strip._line[strip.i] - turn.T @ (np.array([gx, gy]) - truth[strip.i][:2])
             out["along"].append(float(e @ fwd))
             out["sideways"].append(float(e @ left))
         if k % 12:
@@ -342,7 +341,8 @@ def _walls_job(job: Tuple[str, str]) -> Dict[str, List[float]]:
                 foot = turn @ (strip._line[i] - (strip.x, strip.y)) + (gx, gy)
                 nrm = turn @ (sign * strip._left[i])
                 w = foot + strip.walls[i, side] * nrm
-                a, e = segs[:, :2], segs[:, 2:] - segs[:, :2]
+                level = segs[np.abs(segs[:, 4] - (truth[i][2] if i in truth else gz)) < OTHER_LEVEL_M]
+                a, e = level[:, :2], level[:, 2:4] - level[:, :2]
                 u = np.clip(((w - a) * e).sum(1) / np.maximum((e * e).sum(1), 1e-12), 0.0, 1.0)
                 out["off"].append(float(np.sqrt(((w - a - u[:, None] * e) ** 2).sum(1).min())))
                 den = nrm[0] * e[:, 1] - nrm[1] * e[:, 0]
@@ -459,10 +459,13 @@ def check_logs(pattern: str, cores: int, show: int, variants: List[Dict[str, Any
 
 
 def check_walls(trace_dir: str, world: str, cores: int) -> None:
-    files = [f for f in sorted(glob.glob(os.path.join(trace_dir, "*.npz"))) if "bridge" not in f]
+    files = sorted(glob.glob(os.path.join(trace_dir, "*.npz")))
     with ProcessPoolExecutor(max_workers=cores) as ex:
         rs = list(ex.map(_walls_job, [(f, world) for f in files]))
     ready = [r["ready"][0] for r in rs if r["ready"]]
+    if not any(r["off"] for r in rs):
+        print(f"No walls were learned in the {len(files)} recordings in {trace_dir}; drive longer (--duration).")
+        return
     print(f"{len(files)} recordings, walls known in {len(ready)}, from t = {np.median(ready):.0f} s (median), {max(ready):.0f} s (latest)")
     print(f"{'cm, share of cases below:':<52}{'50%':>7}{'80%':>7}{'90%':>7}{'95%':>7}")
     for key, name in (("off", "learned wall to the nearest true wall"), ("beyond", "learned too far away (- = too near, the safe side)"),
@@ -555,8 +558,7 @@ def main() -> int:
     ap.add_argument("--repeats", type=int, default=24, help="runs against the rivals")
     ap.add_argument("--seed", type=int, default=0, help="line-ups of this drive; use a new one to check tuned settings")
     ap.add_argument("--solo-repeats", type=int, default=0, help="runs without other robots")
-    ap.add_argument("--bridge-repeats", type=int, default=0, help="solo runs on the figure-8 bridge track")
-    ap.add_argument("--duration", type=float, default=20.0, help="later the robots are spread out and seldom meet")
+    ap.add_argument("--duration", type=float, default=40.0, help="the walls are only known after two laps")
     ap.add_argument("--cores", type=int, default=8)
     ap.add_argument("--base-port", type=int, default=10700)
     args = ap.parse_args()
@@ -572,7 +574,7 @@ def main() -> int:
         check_logs(args.logs, args.cores, args.show, variants)
         return 0
     if args.walls:
-        check_walls(args.traces, os.path.join(MY_PROJECT_DIR, "worlds", "track_rivals.wbt"), args.cores)
+        check_walls(args.traces, RIVALS_WORLD, args.cores)
         return 0
     if args.compare is not None:
         compare(args.traces, args.speed_error, variants, args.cores)

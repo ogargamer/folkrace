@@ -39,7 +39,6 @@ def _find_world_path(start_dir: str) -> str:
     return os.path.join(start_dir, "track_main.wbt")
 
 DEFAULT_WORLD_PATH = _find_world_path(CURR_DIR)
-FIGURE8_WORLD_PATH = os.path.join(os.path.dirname(DEFAULT_WORLD_PATH), "track_figure8.wbt")
 OPTIMIZER_PROJECT_DIR = os.path.dirname(os.path.dirname(DEFAULT_WORLD_PATH)) if os.path.exists(DEFAULT_WORLD_PATH) else CURR_DIR
 MY_PROJECT_DIR = OPTIMIZER_PROJECT_DIR
 WEBOTS_DIR = os.path.dirname(os.path.dirname(MY_PROJECT_DIR))

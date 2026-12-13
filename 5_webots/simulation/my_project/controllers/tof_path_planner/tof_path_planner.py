@@ -64,8 +64,6 @@ STEP_MS_INT = int(round(TIME_STEP_MS))
 # Line along the lap for each world that does not have the main track (written by tools/import_track.py)
 LAP_LINES = {
     "test_wrong_way.wbt": "cyan_champion_trajectory.csv",
-    "track_rivals.wbt": "cyan_champion_trajectory.csv",
-    "track_figure8.wbt": "figure8_trajectory.csv",
 }
 
 
@@ -2118,8 +2116,8 @@ OPPONENT_PROFILES: Dict[str, Dict[str, Any]] = {
     # track_main_rivals.wbt: almost as fast as we are, for overtaking. The factors are tuned so that they lap at about
     # 97, 91 and 85% of our speed; tools/run_webots_opponent_tests.py --solo-repeats 4 prints the real speeds.
     "rival_400g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.99},
-    "rival_450g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.945},
-    "rival_500g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.89},
+    "rival_450g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.92},
+    "rival_500g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.845},
 }
 
 

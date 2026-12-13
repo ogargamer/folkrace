@@ -24,7 +24,7 @@ let WALL_MARGIN = 0.1;   // 100mm (computed: (TILE_SIZE - TRACK_WIDTH) / 2)
 let WALL_HEIGHT = 0.12;  // 120mm (for 3D Webots World export)
 let BRIDGE_HEIGHT = 0.32; // deck surface above the floor
 const DECK_THICK = 0.02;
-const RAMP_BLEND = 0.15; // rounded foot and crest of a ramp, as in tools/generate_figure8_track.py
+const RAMP_BLEND = 0.15; // rounded foot and crest of a ramp
 
 // Track Definition
 // Block Types: 'straight', 'turn_left', 'turn_right', 'ramp_up', 'deck', 'ramp_down'
