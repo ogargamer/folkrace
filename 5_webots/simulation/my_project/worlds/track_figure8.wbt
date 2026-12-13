@@ -9,6 +9,8 @@ WorldInfo {
   info [
     "Folkrace 3D Bridge-Over-Track Figure-8 World (0 deg net yaw per lap, always walled off, track-flow testing only)"
     "Coordinate System: ENU (East-North-Up Standard, Z is Elevation)"
+    "UNVERIFIED MAP: the bridge and ramps were built by AI and nobody has confirmed that they are correct"
+    "NO SUSPENSION: the simulated robot has none, the real robot does. Do not trust jumps or rollovers on the ramp"
   ]
   title "Folkrace Figure-8 Bridge Track"
   basicTimeStep 8.333333

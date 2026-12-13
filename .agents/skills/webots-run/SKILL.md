@@ -10,7 +10,7 @@ description: Run and automate Webots simulations on Windows in the background wi
 ### Automated runs: background, no window
 Webots has no headless mode, and `--minimize` still shows its windows. `tools/webots_background.py` starts it on a separate, never-shown Windows desktop instead. Use it for every run the user did not ask to watch:
 
-- **Ready-made runners** (already in the background): `tools/run_webots_traction_tests.py`, `tools/run_webots_wrong_way_tests.py`, `tools/run_webots_shield_tests.py`, `tools/benchmark_track_flow.py`, and the GA (`ga_evaluator.py`).
+- **Ready-made runners** (already in the background): `tools/run_webots_traction_tests.py`, `tools/run_webots_wrong_way_tests.py`, `tools/run_webots_shield_tests.py`, `tools/run_webots_opponent_tests.py` (opponent detector: found, missed and false; `--replay` rescores the last recordings without Webots), `tools/benchmark_track_flow.py`, and the GA (`ga_evaluator.py`).
 - **New script**:
   ```python
   from webots_background import BACKGROUND_FLAGS, WEBOTS_BIN, popen_background
@@ -34,6 +34,7 @@ Do not hide these, and start them only when the user asks:
 - **Clean exit**: Use the Webots `Supervisor` API (`robot.simulationQuit(0)`) when a target duration or lap count completes.
 - **Controller hangs on start**: Verify the controller name in `.wbt` matches the directory name under `5_webots/simulation/my_project/controllers/`.
 - **Empty logs on exit**: Use `flush=True` in `print()` and line-buffered file opens (`buffering=1`).
+- **Bridge map (`track_figure8.wbt`) is not verified**: it was made by AI and nobody has confirmed that the bridge and ramps are built correctly. The simulated robot also has no suspension, the real one does. Do not judge a planner by jumps or rollovers on this ramp; check them on the real car's logs.
 - **Moving obstacles not moving**: Ensure `.wbt` defines `DEF MOVING_OBSTACLE Solid { ... }`.
 
 ## 3. Coordinate Frame & Steering Conventions

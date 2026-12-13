@@ -4,6 +4,13 @@ Generates a realistic 3D walled bridge-over-track Webots Figure-8 world
 (track_figure8.wbt) and its matching centerline trajectory CSV
 (figure8_trajectory.csv) strictly for IMU track-flow testing.
 
+NOT VERIFIED:
+  - This map was made by AI. Nobody has confirmed that the bridge and ramps are built correctly;
+    the geometry below is the intent, not a checked result.
+  - The simulated robot has no suspension, the real one does, so the ramp throws it around more.
+  - By the curvature below the car should not leave the ramp at its top speed, yet in simulation it
+    pitches far beyond the ramp angle and rolls over. The cause is open.
+
 Geometry:
   - 1.00 m corridor width everywhere (half_w = 0.50 m, matches track_racing.wbt)
   - Continuously walled off on BOTH sides along the entire lap (NO open X-crossing):
@@ -436,6 +443,8 @@ WorldInfo {{
   info [
     "Folkrace 3D Bridge-Over-Track Figure-8 World (0 deg net yaw per lap, always walled off, track-flow testing only)"
     "Coordinate System: ENU (East-North-Up Standard, Z is Elevation)"
+    "UNVERIFIED MAP: the bridge and ramps were built by AI and nobody has confirmed that they are correct"
+    "NO SUSPENSION: the simulated robot has none, the real robot does. Do not trust jumps or rollovers on the ramp"
   ]
   title "Folkrace Figure-8 Bridge Track"
   basicTimeStep 8.333333
