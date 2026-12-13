@@ -52,6 +52,8 @@ Every candidate drives each scenario with a weight above 0. The score is the wei
 | `opponent_500g` | Slightly slower |
 | `opponent_700g` | Very slow |
 
+`track_rivals.wbt` is the same track with three robots that are almost as fast as we are (`rival_*` in `OPPONENT_PROFILES`), all going our way. It is for overtaking and the opponent detector (`tools/run_webots_opponent_tests.py`); the optimizer does not use it.
+
 Sizes and masses are in the world file, speed limits in `OPPONENT_PROFILES`. Their other genes are in `data/opponent_genome.json`. The optimizer never writes that file, so the opponents do not change during a run.
 
 ### Tyre grip

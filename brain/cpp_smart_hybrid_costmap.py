@@ -58,6 +58,10 @@ _lib.costmap_process_frame.argtypes = [
 ]
 _lib.costmap_process_frame.restype = None
 
+if hasattr(_lib, "costmap_set_sensor_motion"):
+    _lib.costmap_set_sensor_motion.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
+    _lib.costmap_set_sensor_motion.restype = None
+
 _lib.costmap_probe_path.argtypes = [
     ctypes.c_void_p,
     ctypes.POINTER(ctypes.c_float),
@@ -252,6 +256,7 @@ class CppSmartHybridCostmap:
         self._unk_ptr = self.unknown_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
         self._lib = _lib
         self.raw_ranges_c = (ctypes.c_float * 16)()
+        self._motion_c = (ctypes.c_float * 12)()
 
         # Preallocated C-types outputs for fast C++ gap scouting
         self._out_act_x = ctypes.c_float(0.0)
@@ -384,6 +389,15 @@ class CppSmartHybridCostmap:
             if leg_name in readings:
                 return float(readings[leg_name])
         return 2.40
+
+    def set_sensor_motion(self, motion: Optional[List[float]]) -> None:
+        """Where the robot was when each of the 4 ToF chips measured: x, y, yaw per chip, relative to the pose
+        the map is drawn for. None = all chips measured at that pose. Holds until the next call."""
+        if not hasattr(_lib, "costmap_set_sensor_motion"):
+            return
+        if motion is not None:
+            self._motion_c[:] = motion
+        _lib.costmap_set_sensor_motion(self._handle, self._motion_c if motion is not None else None)
 
     def process_tof_frame(
         self, readings: Dict[str, float], noise_pct: float = 0.0, need_prob_map: bool = True, need_unknown_mask: bool = True

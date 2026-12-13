@@ -10,6 +10,7 @@
 ================================================================================
 """
 
+import csv
 import os
 import sys
 import time
@@ -39,7 +40,7 @@ try:
 except ImportError:
     WEBOTS_AVAILABLE = False
 
-from vehicle_harness import FolkraceVehicle, read_tof_multi_ray
+from vehicle_harness import SIM_TOF_NOISE_SEED, FolkraceVehicle, read_tof_multi_ray
 from progress_tracker import WebotsTrackProgressTracker, load_track_walls, load_track_walls_3d, min_wall_distance_3d
 from obstacle_engine import ReverseObstacleEngine, MovingObstacleManager
 from brain.planner_config import (
@@ -70,6 +71,28 @@ def find_trajectory_csv() -> str:
         if os.path.exists(c):
             return c
     return ""
+
+
+def random_line_up(traj_csv: str, n_rivals: int, seed: int) -> List[Tuple[List[float], List[float]]]:
+    """Start poses (translation, rotation) for our robot and then each rival, on the racing line.
+
+    We start at a random place with the rivals ahead of us in random order and with random gaps, so that
+    repeated runs are different races. The same seed gives the same line-up.
+    """
+    rng = np.random.default_rng(seed)
+    with open(traj_csv, "r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    dist = np.array([float(r["dist_m"]) for r in rows])
+    s = [float(rng.uniform(0.0, dist[-1]))]
+    for _ in range(n_rivals):
+        s.append(s[-1] + float(rng.uniform(0.45, 1.3)))
+    order = [0] + [1 + int(k) for k in rng.permutation(n_rivals)]
+    poses = []
+    for k in order:
+        row = rows[int(np.argmin(np.abs(dist - s[k] % dist[-1])))]
+        poses.append(([float(row["x_m"]), float(row["y_m"]), 0.0275],
+                      [0.0, 0.0, 1.0, float(row["yaw_rad"]) - math.pi / 2.0]))
+    return poses
 
 
 def _json_default(obj):
@@ -1618,6 +1641,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
     )
 
     worker_port = int(os.environ.get("GA_WORKER_PORT", BASE_WORKER_PORT))
+    opp_trace_dir = os.environ.get("FOLKRACE_OPP_TRACE_DIR", "").strip()
     world_path_env = os.environ.get("GA_WORLD_PATH", "").strip()
     is_figure8 = ("figure8" in os.path.basename(world_path_env).lower()) or bool(getattr(vehicle, "_has_bridge_world", False))
     print(f"[GA Worker] Initializing on TCP port {worker_port} (world={os.path.basename(world_path_env) or ('track_figure8.wbt' if is_figure8 else 'track_racing.wbt')})...", flush=True)
@@ -1668,8 +1692,15 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         scenario = scenario or {}
         reverse_lap = bool(scenario.get("reverse_lap", False))
         trial_rot = [0.0, 0.0, 1.0, start_rot[3] + math.pi] if reverse_lap else start_rot
+        trial_pos = start_pos
+        if "line_up_seed" in scenario:
+            poses = random_line_up(traj_csv, len(obs_manager.opponent_robots), scenario["line_up_seed"])
+            trial_pos, trial_rot = poses[0]
+            for opp, (pos, rot) in zip(obs_manager.opponent_robots, poses[1:]):
+                opp["spawn_pos"], opp["spawn_rot"] = pos, rot
 
-        vehicle.reset(start_pos=start_pos, start_rot=trial_rot)
+        vehicle.tof_seed = int(scenario.get("line_up_seed", SIM_TOF_NOISE_SEED))
+        vehicle.reset(start_pos=trial_pos, start_rot=trial_rot)
         obs_manager.reset(scenario.get("opponent_dirs"), scenario.get("start_slots"))
         if park_opponents and obs_manager.is_physical_robots:
             obs_manager.set_paused(True)
@@ -1698,7 +1729,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             robot.step(STEP_MS_INT)
 
         track_tracker = WebotsTrackProgressTracker(traj_csv, reverse=reverse_lap)
-        track_tracker.reset(start_pos[:2])
+        track_tracker.reset(trial_pos[:2])
 
         sim_time = 0.0
         crashed = False
@@ -1724,6 +1755,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         recovery_steps = 0
         near_wall_steps = 0
         trace_ring: Any = deque(maxlen=25)
+        opp_trace: Any = {"meta": [], "tof": [], "opp": []} if opp_trace_dir else None
 
         total_steps = int(math.ceil(duration_s / DT))
 
@@ -1763,6 +1795,12 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
 
             if planner_ran:
                 planner_steps += 1
+                det_in = vehicle.brain.opponent_detector.last_input
+                if opp_trace is not None and det_in is not None:
+                    r_, p_, v_, dt_, pitch_, blocked_ = det_in
+                    opp_trace["meta"].append([sim_time, *p_, v_, dt_, pitch_, float(blocked_), gx, gy, gyaw, gz])
+                    opp_trace["tof"].append(list(r_))
+                    opp_trace["opp"].append([c for o in obs_positions for c in o])
                 if telemetry.get("track_flow_locked"):
                     flow_confs.append(float(telemetry.get("track_flow_conf", 0.0)))
                 mode_s = str(telemetry.get("mode", ""))
@@ -1902,15 +1940,26 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             "flow_mean_conf": flow_mean_conf,
             "obstacle_speed_mps": float(obstacle_speed_mps),
         }
+        if opp_trace is not None and opp_trace["meta"]:
+            # Detector input and true positions, scored by tools/run_webots_opponent_tests.py
+            path = os.path.join(opp_trace_dir, f"trace_{worker_port}_{time.time_ns()}.npz")
+            np.savez_compressed(path, **{k: np.array(v, dtype=np.float64) for k, v in opp_trace.items()})
+            trial_metrics["opp_trace"] = path
         trial_metrics["compute_multiplier"] = round(compute_efficiency_multiplier(gene_dict), 4)
         trial_metrics["fitness"] = round(compute_scalar_fitness(trial_metrics, gene_dict=gene_dict, eval_duration_s=duration_s), 2)
         return trial_metrics
 
-    def evaluate_scenarios(gene_dict: Dict[str, Any], duration_s: float, names: List[str]) -> Dict[str, Any]:
-        """Drives the named GA scenarios and combines them into one result."""
+    def evaluate_scenarios(
+        gene_dict: Dict[str, Any], duration_s: float, names: List[str], line_up_seed: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Drives the named GA scenarios and combines them into one result.
+
+        line_up_seed: start from a random line-up instead of the poses in the world file.
+        """
+        extra = {} if line_up_seed is None else {"line_up_seed": int(line_up_seed)}
         runs = {
             name: _run_single_trial(
-                gene_dict, duration_s, TRACK1_MOVING_OBSTACLE_SPEED_MPS, scenario=GA_SCENARIOS[name]
+                gene_dict, duration_s, TRACK1_MOVING_OBSTACLE_SPEED_MPS, scenario={**GA_SCENARIOS[name], **extra}
             )
             for name in names
         }
@@ -1936,6 +1985,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         duration_s: float,
         use_track2: bool = USE_TRACK2,
         park_opponents: bool = False,
+        line_up_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         # Track 1: Primary track with moving obstacles at 1.00 m/s (or Figure-8 with traffic)
         m1 = _run_single_trial(
@@ -1943,6 +1993,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             duration_s,
             obstacle_speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS,
             park_opponents=park_opponents,
+            scenario=None if line_up_seed is None else {"line_up_seed": int(line_up_seed)},
         )
         fit1 = float(m1.get("fitness", -5000.0))
 
@@ -2034,9 +2085,12 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 park_opponents = bool(req_data.get("park_opponents", False))
                 scenarios = req_data.get("scenarios")
                 if scenarios:
-                    metrics = evaluate_scenarios(genes, duration_s, list(scenarios))
+                    metrics = evaluate_scenarios(genes, duration_s, list(scenarios), req_data.get("line_up_seed"))
                 else:
-                    metrics = evaluate_candidate(genes, duration_s, use_track2=use_track2, park_opponents=park_opponents)
+                    metrics = evaluate_candidate(
+                        genes, duration_s, use_track2=use_track2, park_opponents=park_opponents,
+                        line_up_seed=req_data.get("line_up_seed"),
+                    )
                 resp = json.dumps({"status": "OK", "metrics": metrics}) + "\n"
                 conn.sendall(resp.encode("utf-8"))
             else:
@@ -2060,7 +2114,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
 # ==============================================================================
 # MODE 4: PHYSICAL OPPONENT ROBOT DRIVER (FROZEN RIVAL PROFILES)
 # ==============================================================================
-# Sizes and masses are in track_racing.wbt. All other genes come from data/opponent_genome.json, which
+# Sizes and masses are in track_racing.wbt and track_rivals.wbt. All other genes come from data/opponent_genome.json, which
 # the optimizer never writes, so the opponents stay the same during and between runs.
 OPPONENT_PROFILES: Dict[str, Dict[str, Any]] = {
     "opponent_400g": {  # as fast as it can go
@@ -2078,6 +2132,11 @@ OPPONENT_PROFILES: Dict[str, Dict[str, Any]] = {
         "planner_phase": 3,
         "genes": {"v_cruise_max": 0.90, "v_cruise_min": 0.60},
     },
+    # track_rivals.wbt: almost as fast as we are, for overtaking. The factors are tuned so that they lap at about
+    # 97, 91 and 85% of our speed; tools/run_webots_opponent_tests.py --solo-repeats 4 prints the real speeds.
+    "rival_400g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.99},
+    "rival_450g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.945},
+    "rival_500g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.89},
 }
 
 
@@ -2108,6 +2167,7 @@ def run_opponent_driver(robot: any, role: str) -> None:
         defer_tof_enable=(phase > 0),
         disable_alt_solver=True,
     )
+    vehicle.speed_factor = float(profile.get("speed_factor", 1.0))
     print(
         f"[Opponent:{role}] Active (decim={decim}, phase={phase}, v_max={base_v_max:.2f} m/s, "
         f"mu={frozen_genes.get('mu_friction', 0.8):.2f})",

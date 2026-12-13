@@ -209,6 +209,40 @@ SIM_TOF_SIGMA_FRAC = 0.004
 SIM_TOF_JUMP_PROB = 0.008         # per zone and frame: range off by 15-40 %
 SIM_TOF_OPEN_PROB = 0.001         # per zone and frame: obstacle missed, zone reads open
 
+# The car's 4 ToF chips run freely: each measures at its own moment, at a slightly different rate, and now
+# and then skips a frame. Off = all measure together.
+SIM_TOF_UNEVEN = os.environ.get("SIM_TOF_UNEVEN", "0") != "0"
+SIM_TOF_AGE_KNOWN = os.environ.get("SIM_TOF_AGE_KNOWN", "1") != "0"  # the planner gets each chip's age
+SIM_TOF_RATE_SPREAD = 0.01        # chip clocks differ by up to this fraction
+SIM_TOF_MISS_PROB = 0.06          # per chip and frame
+SIM_TOF_STAMP_SIGMA_S = 0.001     # error of the age the planner gets
+
+
+class UnevenTofTiming:
+    """Age of the newest reading of each ToF chip, in physics steps. On average TOF_LATENCY_STEPS."""
+
+    MAX_STEPS = 6
+
+    def __init__(self, seed: int):
+        self.rng = np.random.default_rng([seed, 1])
+        period = DT * PLANNER_DECIMATION
+        self.periods = period * (1.0 + self.rng.uniform(-SIM_TOF_RATE_SPREAD, SIM_TOF_RATE_SPREAD, 4))
+        self.phases = self.rng.uniform(0.0, period, 4)
+        self.base_s = TOF_LATENCY_STEPS * DT - 0.5 * period
+        self.frame_no = [-1] * 4
+        self.missed = [False] * 4
+
+    def ages(self, t: float) -> List[int]:
+        out = []
+        for c in range(4):
+            n, since = divmod(t - self.phases[c], self.periods[c])
+            if n != self.frame_no[c]:
+                self.frame_no[c] = n
+                self.missed[c] = bool(self.rng.random() < SIM_TOF_MISS_PROB)
+            age = self.base_s + since + (self.periods[c] if self.missed[c] else 0.0)
+            out.append(max(1, min(self.MAX_STEPS, int(round(age / DT)))))
+        return out
+
 
 def add_tof_noise(val: float, rng: np.random.Generator) -> float:
     """Real-car ToF noise on one zone range (m). Open zones stay open."""
@@ -244,6 +278,7 @@ class FolkraceVehicle:
         self.planner_decimation = max(1, int(planner_decimation))
         self.planner_phase = int(planner_phase) % self.planner_decimation
         self._global_step_counter = self.planner_phase
+        self.speed_factor = 1.0  # scales every speed the planner asks for; rivals use it to be a bit slower
         self._tof_step_ms_int = max(1, int(round(TIME_STEP_MS)) * self.planner_decimation)
         self._tofs_enabled = False
         self.robot_node = robot.getSelf() if (is_supervisor and hasattr(robot, "getSelf")) else None
@@ -485,7 +520,7 @@ class FolkraceVehicle:
         tof_queue_steps = max(1, int(round(TOF_LATENCY_STEPS / max(1, self.planner_decimation))))
         self.tof_queue = LatencyQueue(steps=tof_queue_steps, default_val=initial_tofs)
         self.servo_queue = LatencyQueue(steps=int(round(SIM_STEER_DEAD_TIME_S / DT)), default_val=(0.0, 0.0))
-        self._tof_rng = np.random.default_rng(SIM_TOF_NOISE_SEED)
+        self._seed_tof()
         start_x = float(self.x_est)
         start_y = float(self.y_est)
         start_yaw = float(self.yaw_est)
@@ -617,7 +652,7 @@ class FolkraceVehicle:
         initial_tofs = {name: TOF_MAX_RANGE_M for name in TOF_SENSOR_NAMES}
         self.tof_queue.reset(initial_tofs)
         self.servo_queue.reset((0.0, 0.0))
-        self._tof_rng = np.random.default_rng(SIM_TOF_NOISE_SEED)
+        self._seed_tof()
         sx = float(self.x_est)
         sy = float(self.y_est)
         syaw = float(self.yaw_est)
@@ -629,11 +664,32 @@ class FolkraceVehicle:
         self.proj_v = 0.0
         self.proj_steer = 0.0
 
+    def _seed_tof(self) -> None:
+        """Restarts the sensor noise and timing. Set tof_seed before reset() for another random run."""
+        seed = getattr(self, "tof_seed", SIM_TOF_NOISE_SEED)
+        self._tof_rng = np.random.default_rng(seed)
+        self._tof_timing = UnevenTofTiming(seed) if SIM_TOF_UNEVEN else None
+        self._tof_recent: Any = collections.deque(maxlen=UnevenTofTiming.MAX_STEPS + 1)
+        self._tof_age_s: Optional[List[float]] = None
+
+    def _uneven_tofs(self, sim_time: float) -> Dict[str, float]:
+        """What the planner has in hand now: from each chip its newest finished reading."""
+        out: Dict[str, float] = {}
+        ages = [min(a, len(self._tof_recent) - 1) for a in self._tof_timing.ages(sim_time)]
+        for c, age in enumerate(ages):
+            frame = self._tof_recent[-1 - age]
+            for name in TOF_SENSOR_NAMES[4 * c:4 * c + 4]:
+                out[name] = frame[name]
+        if SIM_TOF_AGE_KNOWN:
+            err = self._tof_timing.rng.normal(0.0, SIM_TOF_STAMP_SIGMA_S, 4)
+            self._tof_age_s = [a * DT + float(e) for a, e in zip(ages, err)]
+        return out
+
     def enable_tof_sensors(self) -> None:
         """Enables ToF Lidar/DistanceSensor devices at the configured decimated period."""
         for dev in self.tof_devices:
             if dev is not None:
-                dev.enable(self._tof_step_ms_int)
+                dev.enable(int(round(TIME_STEP_MS)) if SIM_TOF_UNEVEN else self._tof_step_ms_int)
         self._tofs_enabled = True
 
     def _update_bridge_tof_visibility(self) -> None:
@@ -824,6 +880,8 @@ class FolkraceVehicle:
         self._step_gt_vel = None
         self._step_rear_flow = None
         sim_time = self.step_counter * dt
+        if SIM_TOF_UNEVEN:
+            self._tof_recent.append(self.read_tof_sensors())
 
         # Initial physics warmup pause (0.50 s)
         if sim_time < 0.50:
@@ -833,8 +891,10 @@ class FolkraceVehicle:
             for s in self.servos.values():
                 if s:
                     s.setPosition(0.0)
-            raw_tofs = self.read_tof_sensors()
-            tof_readings = self.tof_queue.update(raw_tofs)
+            if SIM_TOF_UNEVEN:
+                tof_readings = self._uneven_tofs(sim_time)
+            else:
+                tof_readings = self.tof_queue.update(self.read_tof_sensors())
             self.last_tofs = tof_readings
             self.pose_history.append((self.x_est, self.y_est, self.yaw_est))
             if not build_telemetry:
@@ -920,8 +980,10 @@ class FolkraceVehicle:
         # Closed-loop Control Tick (60 Hz Pi/ToF with configurable decimation on 120 Hz ESP/physics)
         if is_planner_tick:
             planner_ran = True
-            raw_tofs = self.read_tof_sensors()
-            tof_readings = self.tof_queue.update(raw_tofs)
+            if SIM_TOF_UNEVEN:
+                tof_readings = self._uneven_tofs(sim_time)
+            else:
+                tof_readings = self.tof_queue.update(self.read_tof_sensors())
             self.last_tofs = tof_readings
 
         f_tof = min(
@@ -947,6 +1009,7 @@ class FolkraceVehicle:
                 accel_fwd=self.fusion.a_forward,
                 accel_lat=self.fusion.a_lateral,
                 slip_state=self._last_slip_state,
+                tof_age_s=self._tof_age_s,
             )
 
             self.was_recovering = (self.recovery_manager.state != StuckRecoveryState.NORMAL_DRIVE)
@@ -1035,7 +1098,7 @@ class FolkraceVehicle:
         if override_speed is not None:
             cmd_target_v = float(override_speed)
         else:
-            cmd_target_v = float(self.cached_target_speed)
+            cmd_target_v = float(self.cached_target_speed) * self.speed_factor
             # Hardware Ramp Speed Governor (mirrors ESP32 main.cpp pitch >= 8 deg + brain hysteresis)
             if ramp_res["is_on_ramp"] or abs(self.fusion.pitch_deg) >= RAMP_ENTER_PITCH_DEG:
                 ramp_cap = float(ramp_res["speed_limit"])

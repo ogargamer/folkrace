@@ -1,0 +1,471 @@
+"""
+Opponent detector: finds another moving robot ahead from the 16 ToF zones and the car's own motion.
+
+Built to never call a wall, pillar or sensor phantom an opponent, at the price of missing some real
+ones. "Not detected" therefore never means "nobody there", and a robot standing still is not reported.
+
+An object becomes an opponent only when it passes every test below:
+  1. Both sensor pods, or several zones of one pod, see it at the same place, and no zone of either
+     pod looks straight through that place. (The bridge tunnel gives a phantom that one pod sees
+     while the other looks past it. One zone as proof works in Webots, but lets that phantom through.)
+  2. It moved over the ground, along a steady path.
+  3. Zones now look straight through the places where it was. Fixed things rarely pass this: a
+     curved wall seems to slide along ahead of the car, but its old places stay solid.
+  4. Its distance to the car changed, or it clearly stands out from the wall beside it (a rival that is
+     as fast as us). A ceiling, the floor, or a wall the wheels are spinning against keep a constant
+     distance and only look like they drive along with the car.
+  5. There is open space on both sides of it. A wall always goes on at one side, so it fails even when
+     the wheels slip and the measured speed is wrong.
+
+It is marked `sure` once several frames in a row agree and it stands out from the wall. In the middle,
+where the beams of both pods cross, being seen by both while it moves proves the same (`_crossed`), so a
+robot driving close to a wall counts there too. On the sides only one pod sees it and the strict rule
+stays.
+
+From then on it is followed with looser rules (`_follow`): it may keep a constant distance and vanish for
+a moment. It is dropped when it stops, when its old places stay solid or it no longer stands out from the wall beside it
+(the track slid onto the wall), when zones see through it, or when it stays lost. While lost it is
+reported where it should be by now, but not as `sure`.
+
+Overtaking should use `rival()` only.
+
+Frame: +X right, +Y forward, yaw counter-clockwise (as PoseTracker). Parameters: OPP_* in planner_config.py.
+"""
+
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    from . import planner_config as cfg
+    from .tof_gap_scout import FRONT_TOF_SENSOR_RIG
+except ImportError:
+    import planner_config as cfg
+    from tof_gap_scout import FRONT_TOF_SENSOR_RIG
+
+Pose = Tuple[float, float, float]
+
+_OX = np.array([r[1] for r in FRONT_TOF_SENSOR_RIG])
+_OY = np.array([r[2] for r in FRONT_TOF_SENSOR_RIG])
+_DX = np.array([math.cos(r[3]) for r in FRONT_TOF_SENSOR_RIG])
+_DY = np.array([math.sin(r[3]) for r in FRONT_TOF_SENSOR_RIG])
+_AHEAD = np.abs(np.degrees(np.arctan2(_DX, _DY))) <= cfg.OPP_MAX_ZONE_ANGLE_DEG
+_AHEAD_IDX = np.flatnonzero(_AHEAD).tolist()
+_RAYS = list(zip(_OX.tolist(), _OY.tolist(), _DX.tolist(), _DY.tolist(), np.arctan2(_DX, _DY).tolist()))
+_ZONE_STEP = 2.0 * math.sin(0.5 * (_RAYS[2][4] - _RAYS[1][4]))  # gap between two neighbouring zones, per metre of range
+_SIDE_RAD = math.radians(cfg.OPP_SIDE_ANGLE_DEG)
+_VIEW_RAD = max(abs(ray[4]) for ray in _RAYS)
+_BY_BEARING = sorted(range(16), key=lambda k: _RAYS[k][4])  # zones from left to right
+_RANK = {k: i for i, k in enumerate(_BY_BEARING)}
+
+
+@dataclass
+class Opponent:
+    """A confirmed opponent, in the car's frame at the time the ToF frame was measured."""
+
+    x: float              # m, + = right
+    y: float              # m, + = ahead
+    distance: float       # m from the front bumper line of the sensors
+    bearing_rad: float    # + = right
+    closing_mps: float    # + = the gap is shrinking
+    speed_mps: float      # over the ground
+    oncoming: bool        # moves against our heading; also a robot coming back out of a hairpin
+    track_id: int
+    age_s: float          # since first seen
+    sure: bool = False    # seen now and beyond doubt; anything that may touch the opponent must wait for this
+    followed: bool = False    # was sure before and is followed with looser rules since
+
+
+@dataclass
+class _Track:
+    id: int
+    pts: Deque[Tuple[float, float, float, float]]      # t, world x, world y, distance
+    seen_through: Deque[int] = field(default_factory=deque)  # bit mask of zones per point
+    alone: Deque[bool] = field(default_factory=deque)        # open space on both sides, per point
+    stands_out: Deque[bool] = field(default_factory=deque)   # in front of the wall beside it, per point
+    both: Deque[bool] = field(default_factory=deque)         # seen by both pods, per point
+    t0: float = 0.0
+    misses: int = 0
+    passes: int = 0    # frames in a row that passed every test
+    held: bool = False     # was sure once, followed with looser rules
+    doubt_s: float = 0.0   # how long a followed track has looked wrong
+    seen_t: float = 0.0    # last time some zone hit it
+    vx: float = 0.0
+    vy: float = 0.0
+    rms: float = 1e9   # m, distance of the points from the straight line
+    rate: float = 0.0  # m/s, change of the distance to us
+
+
+class OpponentDetector:
+    def __init__(self, enabled: bool = True):
+        self.enabled = bool(enabled)
+        self.opponents: List[Opponent] = []
+        self.reset()
+
+    def reset(self) -> None:
+        self._tracks: List[_Track] = []
+        self._next_id = 1
+        self._t = 0.0
+        self.opponents = []
+        self.last_input: Optional[tuple] = None
+
+    # ------------------------------------------------------------------ per frame
+    def update(
+        self,
+        ranges: Sequence[float],
+        pose: Pose,
+        v_est: float,
+        dt: float,
+        pitch_rad: float = 0.0,
+        blocked: bool = False,
+    ) -> List[Opponent]:
+        """Takes one ToF frame (16 ranges in m, <= 0 = offline) and the pose it was measured at.
+
+        blocked: own motion cannot be trusted now (recovery, reversing), so start over.
+        """
+        self._t += dt
+        self.opponents = []
+        self.last_input = (ranges, pose, v_est, dt, pitch_rad, blocked)  # for recorders
+        if not self.enabled:
+            return self.opponents
+        if blocked or v_est < 0.0:
+            self._tracks.clear()
+            return self.opponents
+        searching = v_est >= cfg.OPP_MIN_OWN_SPEED_MPS and abs(pitch_rad) <= cfg.OPP_MAX_PITCH_RAD
+        held = [tr for tr in self._tracks if tr.held]
+        if not searching:
+            self._tracks = held
+            if not held:
+                return self.opponents
+
+        r = np.asarray(ranges, dtype=np.float64)
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        rr = r.tolist()
+        for tr in held:
+            self._find_again(tr, rr, pose, c, s)
+        self._associate(self._find_objects(r) if searching else [], pose, c, s)
+        if self._tracks:
+            self._check_old_places(r, pose, c, s)
+            for tr in self._tracks:
+                if tr.held:
+                    opp = self._follow(tr, rr, pose, c, s, dt)
+                    tr.held = opp is not None  # a dropped track has to pass the strict tests again
+                else:
+                    opp = self._report(tr, tr.pts[-1][1], tr.pts[-1][2], pose, c, s) if self._judge(tr, c, s) else None
+                    tr.passes = tr.passes + 1 if opp is not None else 0
+                    if tr.passes >= cfg.OPP_SURE_FRAMES and (tr.stands_out[-1] or self._crossed(tr)):
+                        opp.sure = tr.held = True
+                        tr.doubt_s, tr.seen_t = 0.0, self._t
+                if opp is not None:
+                    self.opponents.append(opp)
+            self.opponents.sort(key=lambda o: o.distance)
+        return self.opponents
+
+    def rival(self) -> Optional[Opponent]:
+        """The robot to overtake: the nearest one that is `sure` and drives our way. None = act as if there
+        were only walls; also for a robot that stands still."""
+        return next((o for o in self.opponents if o.sure and not o.oncoming), None)  # sorted by distance
+
+    # ------------------------------------------------------------------ test 1
+    def _find_objects(self, r: np.ndarray) -> List[Tuple[float, float, bool, bool, bool]]:
+        """Groups near returns into objects: (x, y, open space on both sides, stands out from the wall).
+
+        A return counts as the middle of its zone, so further away two neighbouring zones on the same robot
+        are a whole zone step apart. Such a group must stand out from the wall.
+        """
+        rr = r.tolist()
+        pts = []
+        for k in _AHEAD_IDX:
+            d = rr[k]
+            if cfg.OPP_MIN_RANGE_M < d < cfg.OPP_MAX_RANGE_M:
+                x0, y0, dx, dy, _ = _RAYS[k]
+                pts.append((y0 + d * dy, x0 + d * dx, k, d))
+        pts.sort()
+        out: List[Tuple[float, float, bool, bool, bool]] = []
+        while len(pts) >= 2:
+            cy, cx, _, d1 = pts[0]
+            near, beside = cfg.OPP_CLUSTER_RADIUS_M, _ZONE_STEP * d1 + cfg.OPP_CLUSTER_MARGIN_M
+            for _ in range(2):
+                group, wide = [], False
+                for p in pts:
+                    gap = math.hypot(p[1] - cx, p[0] - cy)
+                    if gap < near:
+                        group.append(p)
+                    elif gap < beside and abs(p[3] - d1) < cfg.OPP_CLUSTER_DEPTH_M:
+                        group.append(p)
+                        wide = True
+                if not group:
+                    break
+                cx, cy = sum(p[1] for p in group) / len(group), sum(p[0] for p in group) / len(group)
+                if len({p[2] < 8 for p in group}) < 2:
+                    break
+                # Straight ahead both pods see it with up to six zones and the nearest return can be at its edge:
+                # collect again around the middle, or it splits in two halves
+            pods = {p[2] < 8 for p in group}
+            if len(pods) == 2 or 0 < cfg.OPP_ONE_POD_MIN_ZONES <= len(group):
+                seen_past, alone = self._look_around(rr, cx, cy)
+                stands = self._stands_out(rr, sorted(p[2] for p in group))
+                if not seen_past and (stands or not wide):  # a wall also fills zones side by side
+                    out.append((cx, cy, alone, stands, len(pods) == 2))
+                    pts = [p for p in pts if p not in group]
+                    continue
+            pts.pop(0)
+        return out
+
+    @staticmethod
+    def _look_around(rr: List[float], cx: float, cy: float) -> Tuple[bool, bool]:
+        """(some zone sees straight past this point, there is open space on both sides of it)"""
+        fy = cy - _RAYS[0][1]
+        bearing, past = math.atan2(cx, fy), math.hypot(cx, fy) + cfg.OPP_SEE_PAST_M
+        open_left = open_right = False
+        for d, (x0, y0, dx, dy, b) in zip(rr, _RAYS):
+            along = (cx - x0) * dx + (cy - y0) * dy
+            if d > along + cfg.OPP_SEE_PAST_M and along > 0.08:
+                if abs((cx - x0) * dy - (cy - y0) * dx) < cfg.OPP_BEAM_CORE * along:
+                    return True, False
+            if d > past and abs(b - bearing) < _SIDE_RAD:
+                if b < bearing:
+                    open_left = True
+                elif b > bearing:
+                    open_right = True
+        return False, open_left and open_right
+
+    @staticmethod
+    def _zones_through(r: np.ndarray, px: np.ndarray, py: np.ndarray) -> np.ndarray:
+        """For each point: which zones see past it."""
+        rx, ry = px[:, None] - _OX, py[:, None] - _OY
+        along = rx * _DX + ry * _DY
+        off = np.abs(rx * _DY - ry * _DX)
+        in_beam = (along > 0.08) & (off < cfg.OPP_BEAM_CORE * along)
+        return in_beam & (r > along + cfg.OPP_SEE_PAST_M)
+
+    # ------------------------------------------------------------------ tracking
+    def _associate(self, objects: List[Tuple[float, float, bool, bool, bool]], pose: Pose, c: float, s: float) -> None:
+        world = [(pose[0] + c * x - s * y, pose[1] + s * x + c * y, math.hypot(x, y), alone, stands, both) for x, y, alone, stands, both in objects]
+        pairs = []
+        for tr in self._tracks:  # returns of a followed object must not start a second track
+            if tr.held:
+                _, x, y, _ = tr.pts[-1]
+                world = [w for w in world if math.hypot(w[0] - x, w[1] - y) > cfg.OPP_HOLD_GATE_M]
+        for ti, tr in enumerate(self._tracks):
+            if tr.held:
+                continue
+            t, x, y, _ = tr.pts[-1]
+            ex, ey = x + tr.vx * (self._t - t), y + tr.vy * (self._t - t)
+            for wi, (wx, wy, _, _, _, _) in enumerate(world):
+                d = math.hypot(wx - ex, wy - ey)
+                if d < cfg.OPP_GATE_M:
+                    pairs.append((d, ti, wi))
+        used_t, used_w = set(), set()
+        for d, ti, wi in sorted(pairs):
+            if ti in used_t or wi in used_w:
+                continue
+            used_t.add(ti)
+            used_w.add(wi)
+            self._add_point(self._tracks[ti], world[wi])
+        for ti, tr in enumerate(self._tracks):
+            if ti not in used_t and not tr.held:
+                tr.misses += 1
+        self._tracks = [tr for tr in self._tracks if tr.misses <= cfg.OPP_MAX_MISSES]
+        for wi, w in enumerate(world):
+            if wi not in used_w and len(self._tracks) < cfg.OPP_MAX_TRACKS:
+                tr = _Track(id=self._next_id, pts=deque(), t0=self._t)
+                self._next_id += 1
+                self._add_point(tr, w)
+                self._tracks.append(tr)
+
+    def _add_point(self, tr: _Track, w: Tuple[float, float, float, bool, bool, bool]) -> None:
+        tr.misses = 0
+        tr.pts.append((self._t, w[0], w[1], w[2]))
+        tr.seen_through.append(0)
+        tr.alone.append(w[3])
+        tr.stands_out.append(w[4])
+        tr.both.append(w[5])
+        while self._t - tr.pts[0][0] > cfg.OPP_WINDOW_S:
+            tr.pts.popleft()
+            tr.seen_through.popleft()
+            tr.alone.popleft()
+            tr.stands_out.popleft()
+            tr.both.popleft()
+        if len(tr.pts) >= 4:
+            tr.vx, tr.vy, tr.rms, tr.rate = self._fit(tr.pts)
+
+    @staticmethod
+    def _fit(pts: Sequence[Tuple[float, float, float, float]]) -> Tuple[float, float, float, float]:
+        """Straight-line fit of the track: velocity, rms error, distance rate."""
+        n = len(pts)
+        t0, x0, y0, r0 = pts[0]
+        st = sx = sy = sr = stt = stx = sty = strr = sxx = syy = 0.0
+        for t, x, y, r in pts:  # plain floats: faster than numpy for so few points
+            t, x, y, r = t - t0, x - x0, y - y0, r - r0
+            st += t
+            sx += x
+            sy += y
+            sr += r
+            stt += t * t
+            stx += t * x
+            sty += t * y
+            strr += t * r
+            sxx += x * x
+            syy += y * y
+        tt = stt - st * st / n
+        if tt < 1e-9:
+            return 0.0, 0.0, 1e9, 0.0
+        tx, ty, tr_ = stx - st * sx / n, sty - st * sy / n, strr - st * sr / n
+        left_over = (sxx - sx * sx / n) + (syy - sy * sy / n) - (tx * tx + ty * ty) / tt
+        return tx / tt, ty / tt, math.sqrt(max(0.0, left_over) / n), tr_ / tt
+
+    # ------------------------------------------------------------------ test 3
+    def _check_old_places(self, r: np.ndarray, pose: Pose, c: float, s: float) -> None:
+        idx = [(tr, k) for tr in self._tracks for k in range(len(tr.pts) - 1)]
+        if not idx:
+            return
+        wx = np.array([tr.pts[k][1] for tr, k in idx]) - pose[0]
+        wy = np.array([tr.pts[k][2] for tr, k in idx]) - pose[1]
+        through = self._zones_through(r, c * wx + s * wy, -s * wx + c * wy)
+        bits = through @ (1 << np.arange(16))
+        for (tr, k), b in zip(idx, bits.tolist()):
+            if b:
+                tr.seen_through[k] |= b
+
+    # ------------------------------------------------------------------ tests 2-4
+    def _judge(self, tr: _Track, c: float, s: float) -> bool:
+        n = len(tr.pts)
+        if n < cfg.OPP_MIN_POINTS or tr.misses > 0 or self._t - tr.pts[0][0] < cfg.OPP_MIN_TRACK_S:
+            return False
+        vx, vy, rms, rate = tr.vx, tr.vy, tr.rms, tr.rate
+        speed = math.hypot(vx, vy)
+        moved = math.hypot(tr.pts[-1][1] - tr.pts[0][1], tr.pts[-1][2] - tr.pts[0][2])
+        if not cfg.OPP_MIN_SPEED_MPS <= speed <= cfg.OPP_MAX_SPEED_MPS or moved < cfg.OPP_MIN_MOVED_M or rms > cfg.OPP_MAX_FIT_ERR_M:
+            return False
+        v_fwd = -s * vx + c * vy
+        if v_fwd < 0.0 and speed < cfg.OPP_MIN_ONCOMING_MPS:  # a fixed thing when our speed reads too low
+            return False
+        if sum(tr.alone) < cfg.OPP_MIN_ALONE_FRAC * n:
+            return False
+        if abs(rate) < cfg.OPP_MIN_GAP_RATE_MPS and sum(tr.stands_out) < cfg.OPP_MIN_STANDS_FRAC * n:
+            return False
+        return self._old_places_clear(tr, cfg.OPP_MIN_LEFT_POINTS, cfg.OPP_MIN_CLEAR_FRAC) is True
+
+    @staticmethod
+    def _old_places_clear(tr: _Track, min_points: int, min_frac: float) -> Optional[bool]:
+        """Zones see through the places it has left. None = it has not left enough places yet."""
+        left = [k for k in range(len(tr.pts)) if math.hypot(tr.pts[-1][1] - tr.pts[k][1], tr.pts[-1][2] - tr.pts[k][2]) > cfg.OPP_LEFT_M]
+        if len(left) < min_points:
+            return None
+        clear = sum(1 for k in left if bin(tr.seen_through[k]).count("1") >= cfg.OPP_MIN_ZONES_THROUGH)
+        return clear >= min_frac * len(left)
+
+    def _report(self, tr: _Track, wx: float, wy: float, pose: Pose, c: float, s: float) -> Opponent:
+        wx, wy = wx - pose[0], wy - pose[1]
+        x, y = c * wx + s * wy, -s * wx + c * wy
+        return Opponent(
+            x=x, y=y, distance=math.hypot(x, y - float(_OY[0])), bearing_rad=math.atan2(x, y), closing_mps=-tr.rate,
+            speed_mps=math.hypot(tr.vx, tr.vy), oncoming=bool(-s * tr.vx + c * tr.vy < 0.0), track_id=tr.id,
+            age_s=self._t - tr.t0, followed=tr.held,
+        )
+
+    # ------------------------------------------------------------------ following a sure opponent
+    def _expected(self, tr: _Track) -> Tuple[float, float]:
+        t, x, y, _ = tr.pts[-1]
+        return x + tr.vx * (self._t - t), y + tr.vy * (self._t - t)
+
+    def _find_again(self, tr: _Track, rr: List[float], pose: Pose, c: float, s: float) -> None:
+        """Takes the returns around the place where the object should be now. One zone is enough."""
+        ex, ey = self._expected(tr)
+        wx, wy = ex - pose[0], ey - pose[1]
+        x, y = c * wx + s * wy, -s * wx + c * wy
+        gate = cfg.OPP_HOLD_GATE_M
+        hits = []
+        for k, (d, (x0, y0, dx, dy, _)) in enumerate(zip(rr, _RAYS)):
+            if d > 0.0:
+                px, py = x0 + d * dx, y0 + d * dy
+                off = math.hypot(px - x, py - y)
+                if off < gate:
+                    hits.append((off, px, py, k))
+        if not hits:
+            return
+        _, nx, ny, _ = min(hits)
+        near = [h for h in hits if math.hypot(h[1] - nx, h[2] - ny) < cfg.OPP_HOLD_SIZE_M]
+        px, py = sum(h[1] for h in near) / len(near), sum(h[2] for h in near) / len(near)
+        tr.seen_t = self._t
+        stands = self._stands_out(rr, [h[3] for h in near])
+        self._add_point(tr, (pose[0] + c * px - s * py, pose[1] + s * px + c * py, math.hypot(px, py), True, stands, len({h[3] < 8 for h in near}) == 2))
+
+    @staticmethod
+    def _stands_out(rr: List[float], zones: List[int]) -> bool:
+        """These zones end clearly in front of the straight line between the returns on either side of them.
+
+        A wall, straight or bent around the car, lies on or behind that line. Straight ahead the object is at
+        the edge of each pod's view, so there the neighbours are taken from both pods.
+        """
+        pods = [[k for k in zones if k < 8], [k for k in zones if k >= 8]]
+        for pod in pods:
+            if pod and pod[0] % 8 > 0 and pod[-1] % 8 < 7 and OpponentDetector._in_front(rr, pod, pod[0] - 1, pod[-1] + 1):
+                return True
+        if pods[0] and pods[1]:
+            first, last = min(_RANK[k] for k in zones), max(_RANK[k] for k in zones)
+            return first > 0 and last < 15 and OpponentDetector._in_front(rr, zones, _BY_BEARING[first - 1], _BY_BEARING[last + 1])
+        return False
+
+    @staticmethod
+    def _in_front(rr: List[float], zones: List[int], a: int, b: int) -> bool:
+        """Some of these zones end clearly in front of the line between the returns of zones a and b."""
+        if rr[a] <= 0.0 or rr[b] <= 0.0:
+            return False
+        ax, ay = _RAYS[a][0] + rr[a] * _RAYS[a][2], _RAYS[a][1] + rr[a] * _RAYS[a][3]
+        ex, ey = _RAYS[b][0] + rr[b] * _RAYS[b][2] - ax, _RAYS[b][1] + rr[b] * _RAYS[b][3] - ay
+        for k in zones:
+            x0, y0, dx, dy, _ = _RAYS[k]
+            den = dx * ey - dy * ex
+            if abs(den) > 1e-6 and ((ax - x0) * ey - (ay - y0) * ex) / den - rr[k] > cfg.OPP_HOLD_STAND_OUT_M:
+                return True
+        return False
+
+    def _crossed(self, tr: _Track) -> bool:
+        """Proof for the middle, where the beams of both pods cross: both see it, it moves right now and the
+        places it left are free. So a robot close to a wall counts too, although it does not stand out."""
+        return (
+            sum(tr.both) >= cfg.OPP_MIN_BOTH_FRAC * len(tr.both) and tr.both[-1] and not self._stands_still(tr)
+            and self._old_places_clear(tr, cfg.OPP_MIN_LEFT_POINTS, cfg.OPP_MIN_CLEAR_FRAC) is True
+        )
+
+    def _stands_still(self, tr: _Track) -> bool:
+        """Hardly moved lately. Shows within a few frames that the track jumped onto a wall corner, which
+        also stands out; the fit over the whole track still has the speed of the robot in it."""
+        recent = [p for p in tr.pts if self._t - p[0] <= cfg.OPP_HOLD_RECENT_S]
+        if len(recent) < 4:
+            return False
+        vx, vy, _, _ = self._fit(recent)
+        return math.hypot(vx, vy) < cfg.OPP_HOLD_MIN_SPEED_MPS
+
+    def _follow(self, tr: _Track, rr: List[float], pose: Pose, c: float, s: float, dt: float) -> Optional[Opponent]:
+        """Keeps reporting an object that was sure once, until it is lost or stops looking like a robot."""
+        ex, ey = self._expected(tr)
+        opp = self._report(tr, ex, ey, pose, c, s)
+        if self._t - tr.seen_t > cfg.OPP_HOLD_LOST_S or abs(opp.bearing_rad) > _VIEW_RAD:
+            return None
+        seen = tr.seen_t == self._t
+        doubt = (
+            not cfg.OPP_HOLD_MIN_SPEED_MPS <= opp.speed_mps <= cfg.OPP_MAX_SPEED_MPS
+            or self._old_places_clear(tr, cfg.OPP_MIN_LEFT_POINTS, cfg.OPP_HOLD_CLEAR_FRAC) is False
+            or self._stands_still(tr)
+            or not (tr.stands_out[-1] or self._crossed(tr))
+            or self._look_around(rr, opp.x, opp.y)[0]
+        )
+        tr.doubt_s = tr.doubt_s + dt if doubt else max(0.0, tr.doubt_s - dt)
+        if tr.doubt_s > cfg.OPP_HOLD_DOUBT_S:
+            return None
+        opp.sure = seen and tr.doubt_s == 0.0 and tr.rms <= cfg.OPP_HOLD_MAX_FIT_ERR_M
+        return opp
+
+    def get_telemetry(self) -> List[Dict[str, Any]]:
+        return [
+            {"x": round(o.x, 3), "y": round(o.y, 3), "dist": round(o.distance, 3), "closing": round(o.closing_mps, 2),
+             "speed": round(o.speed_mps, 2), "oncoming": o.oncoming, "id": o.track_id, "age": round(o.age_s, 2),
+             "sure": o.sure, "followed": o.followed}
+            for o in self.opponents
+        ]

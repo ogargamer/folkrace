@@ -247,6 +247,7 @@ class HeadlessWebotsWorker:
         use_track2: bool = USE_TRACK2,
         park_opponents: bool = False,
         scenarios: Optional[List[str]] = None,
+        line_up_seed: Optional[int] = None,
     ) -> Tuple[float, Dict[str, Any]]:
         """Sends candidate genome to Webots supervisor and receives 20s run metrics."""
         fallback_metrics = {
@@ -279,6 +280,7 @@ class HeadlessWebotsWorker:
                     "use_track2": use_track2,
                     "park_opponents": bool(park_opponents),
                     "scenarios": scenarios,
+                    "line_up_seed": line_up_seed,
                 }) + "\n"
 
                 s.sendall(req.encode("utf-8"))

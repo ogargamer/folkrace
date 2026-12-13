@@ -92,6 +92,9 @@ PLANNER_HZ: float = PI_LOOP_HZ                 # ToF scan processing & trajector
 
 # Realistic Hardware Latency & Lookahead Compensation (Time-Based)
 TOF_LATENCY_S: float = 0.01667          # 16.67 ms (nominal 1 frame @ 60 Hz ToF integration & transport delay)
+# The 4 ToF chips measure at different moments. The costmap draws each chip from where the robot was then,
+# relative to TOF_LATENCY_S ago; this limits how far from that moment a chip may be moved.
+TOF_AGE_SHIFT_MAX_S: float = 0.030
 # Steering command -> chassis turning takes ~80-85 ms on the car (2026-12-12 logs; reads as 100 ms in the .flog
 # because of sampling), mostly servo travel and tyre build-up. 50 ms is a deliberate
 # middle value: the yaw-rate projection is accurate that far, and 25-55 ms drove equally well in Webots.
@@ -380,6 +383,55 @@ TRACTION_EST_UP_MARGIN: float = 0.02         # Deadband above mu_est before nudg
 # Grip the tyres demonstrably held (planar g for 100 ms) bounds the estimate from below until the proof expires:
 TRACTION_EST_PROOF_FADE_RATE: float = 0.03   # Normal expiry of that proof (mu/s)
 TRACTION_EST_PROOF_BREAK_RATE: float = 0.60  # Expiry while overloaded tyres deliver clearly less than the proof (mu/s)
+
+
+# ==============================================================================
+# 8c. OPPONENT DETECTOR (brain/opponent_detector.py)
+# ==============================================================================
+# Strict on purpose: a missed opponent costs little, a wall taken for an opponent would be rammed.
+OPP_DETECTOR_ENABLED: bool = True       # only reports, does not change driving
+OPP_MAX_ZONE_ANGLE_DEG: float = 65.0    # zones further to the side are not searched
+OPP_MIN_RANGE_M: float = 0.10
+OPP_MAX_RANGE_M: float = 1.50           # further away a robot fills less than one zone
+OPP_ONE_POD_MIN_ZONES: int = 2          # zones needed when only one pod sees the object (0 = both pods always)
+OPP_CLUSTER_RADIUS_M: float = 0.16      # returns this close together are one object
+OPP_CLUSTER_MARGIN_M: float = 0.03      # or one zone step at their range plus this, if they stand out from the wall
+OPP_CLUSTER_DEPTH_M: float = 0.12       # and their ranges differ by less than this
+OPP_BEAM_CORE: float = 0.07             # tan of the half-angle of a zone that surely covers a point
+OPP_SEE_PAST_M: float = 0.20            # a zone sees past a place when it reads this much further
+OPP_SIDE_ANGLE_DEG: float = 30.0        # how far to each side of the object open space is searched
+OPP_MIN_ALONE_FRAC: float = 0.20        # share of the track with open space on both sides
+OPP_GATE_M: float = 0.12                # largest jump from the expected place between frames
+OPP_MAX_TRACKS: int = 6
+OPP_MAX_MISSES: int = 2                 # frames an object may vanish before it is forgotten
+OPP_WINDOW_S: float = 0.35              # how much of the track is judged
+OPP_MIN_TRACK_S: float = 0.12
+OPP_MIN_POINTS: int = 8
+OPP_SURE_FRAMES: int = 3                # frames in a row that must pass every test to be "sure"
+OPP_MIN_OWN_SPEED_MPS: float = 0.40
+OPP_MAX_PITCH_RAD: float = 0.14         # on slopes the zones see floor and bridge parts
+OPP_MIN_SPEED_MPS: float = 0.80
+OPP_MIN_ONCOMING_MPS: float = 1.00      # slower things that come toward us may be standing still
+OPP_MAX_SPEED_MPS: float = 3.00         # faster than any opponent: a measuring error
+OPP_MIN_MOVED_M: float = 0.20
+OPP_MAX_FIT_ERR_M: float = 0.04
+OPP_MIN_GAP_RATE_MPS: float = 0.25      # the distance to us must change at least this fast
+OPP_LEFT_M: float = 0.20                # a place counts as left when the object is this far from it
+OPP_MIN_LEFT_POINTS: int = 3
+OPP_MIN_ZONES_THROUGH: int = 1          # different zones that must see through each left place
+OPP_MIN_CLEAR_FRAC: float = 0.50        # share of the left places that must be seen through
+OPP_MIN_STANDS_FRAC: float = 0.90       # unless it stood out from the wall beside it this often: a rival at our speed
+# Following an opponent that was sure once (looser rules)
+OPP_HOLD_GATE_M: float = 0.20           # how far from the expected place its returns are searched
+OPP_HOLD_SIZE_M: float = 0.16           # returns this close to the best one belong to it
+OPP_MIN_BOTH_FRAC: float = 0.70         # in the middle: or both pods saw it in this share of its track
+OPP_HOLD_STAND_OUT_M: float = 0.09      # it must stand this far in front of the wall line beside it
+OPP_HOLD_LOST_S: float = 0.35           # forgotten after this long without a return
+OPP_HOLD_DOUBT_S: float = 0.17          # dropped after looking wrong for this long
+OPP_HOLD_MIN_SPEED_MPS: float = 0.70
+OPP_HOLD_RECENT_S: float = 0.12         # it must also have moved that fast over just this last moment
+OPP_HOLD_MAX_FIT_ERR_M: float = 0.05    # "sure" only while its path is this smooth: it bends when the track slides to a wall
+OPP_HOLD_CLEAR_FRAC: float = 0.40       # share of the left places that must be seen through
 
 
 # ==============================================================================

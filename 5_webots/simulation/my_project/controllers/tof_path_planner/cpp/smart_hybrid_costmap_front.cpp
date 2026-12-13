@@ -79,7 +79,7 @@ static inline float wrap_angle(float a) {
 
 // Precomputed static polar cell within a sensor's cone
 struct ConeCell {
-  uint32_t cell_idx;
+  int16_t col, row;   // May lie up to CONE_MARGIN_CELLS outside the grid
   float r;            // Geometric distance to sensor origin
   float hit_log_odds; // Precomputed continuous Gaussian angular decay weight
 };
@@ -128,10 +128,23 @@ public:
   float t_total_ms = 0.0f;
 
   // Static cone cells for each of the 16 sensors (precomputed once, sorted by
-  // r)
-  std::vector<ConeCell> sensor_cones[16];
+  // r), one table per small turn of the robot: see set_sensor_motion()
+  static constexpr int CONE_YAW_BINS = 10; // on each side of straight
+  static constexpr float CONE_YAW_STEP = 3.14159265358979323846f / 180.0f;
+  static constexpr int CONE_MARGIN_CELLS = 8;
+  std::vector<ConeCell> sensor_cones[2 * CONE_YAW_BINS + 1][16];
 
-  // Precomputed ray LUTs for fast gap scouting (zero runtime trig / div)
+  // Where each ToF chip (4 channels) was when it measured, relative to the
+  // grid: the turned cone table to use and a shift in whole cells
+  struct ChipView {
+    int yaw_bin = CONE_YAW_BINS;
+    int dcol = 0, drow = 0;
+  };
+  ChipView chip_view[4];
+
+  // Sight lines for gap scouting, moved along with the chips
+  float sensor_x0[16];
+  float sensor_y0[16];
   float sensor_cos[16];
   float sensor_sin[16];
   float sensor_col0[16];
@@ -197,16 +210,7 @@ public:
     _precompute_sensor_cones();
 
     // Precompute 16 ToF beam ray LUTs and 180 corner pod ray LUTs
-    for (int i = 0; i < 16; ++i) {
-      float ch = std::cos(SENSOR_RIG[i].heading);
-      float sh = std::sin(SENSOR_RIG[i].heading);
-      sensor_cos[i] = ch;
-      sensor_sin[i] = sh;
-      sensor_col0[i] = (SENSOR_RIG[i].x0 - x_min) * inv_res;
-      sensor_row0[i] = (SENSOR_RIG[i].y0 - y_min) * inv_res;
-      sensor_dcol[i] = scout_step_ds * ch * inv_res;
-      sensor_drow[i] = scout_step_ds * sh * inv_res;
-    }
+    set_sensor_motion(nullptr);
 
     constexpr int NUM_CORNER_RAYS = 90;
     constexpr float PI_F = 3.14159265358979323846f;
@@ -239,51 +243,110 @@ public:
     }
   }
 
+  // The 4 ToF chips measure at different moments. motion_12 = (x, y, yaw) of the
+  // robot at each chip's measurement, relative to the pose the grid is drawn for
+  // (+X right, +Y forward, yaw CCW). nullptr = all measured there. Accurate to
+  // half a cell and half a CONE_YAW_STEP; larger turns use the last table.
+  void set_sensor_motion(const float *motion_12) {
+    for (int i = 0; i < 16; ++i) {
+      const auto &s = SENSOR_RIG[i];
+      const float *m = motion_12 ? motion_12 + 3 * (i / 4) : nullptr;
+      float yaw = m ? m[2] : 0.0f;
+      float cy = std::cos(yaw), sy = std::sin(yaw);
+      float x0 = s.x0 * cy - s.y0 * sy + (m ? m[0] : 0.0f);
+      float y0 = s.x0 * sy + s.y0 * cy + (m ? m[1] : 0.0f);
+      float ch = std::cos(s.heading + yaw);
+      float sh = std::sin(s.heading + yaw);
+      sensor_x0[i] = x0;
+      sensor_y0[i] = y0;
+      sensor_cos[i] = ch;
+      sensor_sin[i] = sh;
+      sensor_col0[i] = (x0 - x_min) * inv_res;
+      sensor_row0[i] = (y0 - y_min) * inv_res;
+      sensor_dcol[i] = scout_step_ds * ch * inv_res;
+      sensor_drow[i] = scout_step_ds * sh * inv_res;
+      if (i % 4 == 0) {
+        ChipView &v = chip_view[i / 4];
+        int bin = static_cast<int>(std::lround(yaw / CONE_YAW_STEP));
+        v.yaw_bin = CONE_YAW_BINS +
+                    std::max(-CONE_YAW_BINS, std::min(CONE_YAW_BINS, bin));
+        auto shift = [this](float d) {
+          int cells = static_cast<int>(std::lround(d * inv_res));
+          return std::max(-CONE_MARGIN_CELLS, std::min(CONE_MARGIN_CELLS, cells));
+        };
+        v.dcol = shift(x0 - s.x0);
+        v.drow = shift(y0 - s.y0);
+      }
+    }
+  }
+
+  // Grid index of a cone cell after the chip's shift, -1 = outside the grid
+  inline int _cell_index(const ConeCell &cell, const ChipView &v) const {
+    int col = cell.col + v.dcol;
+    int row = cell.row + v.drow;
+    if (static_cast<unsigned>(col) >= static_cast<unsigned>(width) ||
+        static_cast<unsigned>(row) >= static_cast<unsigned>(height))
+      return -1;
+    return row * width + col;
+  }
+
   void _precompute_sensor_cones() {
     constexpr float L_OCC_CENTER = 5.5f;
     // Winning sweet spot flank overlap weight: 2.9 (locks adjacent beams
     // without bloat)
     constexpr float L_OCC_EDGE = 2.9f;
 
+    // The 4 channels of a chip share one origin: measure and sort its cells
+    // once, then deal them out to every channel and turn
+    struct PolarCell {
+      int16_t col, row;
+      float r, phi;
+    };
+    std::vector<PolarCell> polar;
     for (int s_idx = 0; s_idx < 16; ++s_idx) {
       const auto &s = SENSOR_RIG[s_idx];
-      sensor_cones[s_idx].clear();
+      if (s_idx % 4 == 0) {
+        polar.clear();
+        for (int r = -CONE_MARGIN_CELLS; r < height + CONE_MARGIN_CELLS; ++r) {
+          float dy = y_min + r * res + res * 0.5f - s.y0;
+          for (int c = -CONE_MARGIN_CELLS; c < width + CONE_MARGIN_CELLS; ++c) {
+            float dx = x_min + c * res + res * 0.5f - s.x0;
+            float dist = std::hypot(dx, dy);
+            if (dist < s.min_range || dist > s.max_range)
+              continue;
+            polar.push_back({static_cast<int16_t>(c), static_cast<int16_t>(r),
+                             dist, std::atan2(dy, dx)});
+          }
+        }
+        std::sort(polar.begin(), polar.end(),
+                  [](const PolarCell &a, const PolarCell &b) { return a.r < b.r; });
+      }
 
       float half_fov = s.fov_rad * 0.5f; // exact physical beam edge
       // Optimal Gaussian standard deviation factor: 2.10
       float sigma_theta = half_fov / 2.10f;
       float two_sigma_theta_sq = 2.0f * sigma_theta * sigma_theta;
+      float max_turn = CONE_YAW_BINS * CONE_YAW_STEP;
 
-      for (int r = 0; r < height; ++r) {
-        float cell_y = y_min + r * res + res * 0.5f;
-        float dy = cell_y - s.y0;
-        int row_off = r * width;
-
-        for (int c = 0; c < width; ++c) {
-          float cell_x = x_min + c * res + res * 0.5f;
-          float dx = cell_x - s.x0;
-
-          float dist = std::hypot(dx, dy);
-          if (dist < s.min_range || dist > s.max_range)
-            continue;
-
-          float phi = std::atan2(dy, dx);
-          float dth = std::abs(wrap_angle(phi - s.heading));
+      for (const auto &p : polar) {
+        float rel = wrap_angle(p.phi - s.heading);
+        if (std::abs(rel) > half_fov + max_turn)
+          continue;
+        int first = std::max(-CONE_YAW_BINS, static_cast<int>(std::ceil(
+                                                 (rel - half_fov) / CONE_YAW_STEP)));
+        for (int b = first; b <= CONE_YAW_BINS; ++b) {
+          float dth = rel - b * CONE_YAW_STEP;
           if (dth > half_fov)
             continue;
-
+          if (dth < -half_fov)
+            break;
           // Continuous Gaussian angular decay weight
           float ang_factor = std::exp(-(dth * dth) / two_sigma_theta_sq);
           float hit_val = L_OCC_EDGE + (L_OCC_CENTER - L_OCC_EDGE) * ang_factor;
-
-          uint32_t idx = static_cast<uint32_t>(row_off + c);
-          sensor_cones[s_idx].push_back({idx, dist, hit_val});
+          sensor_cones[b + CONE_YAW_BINS][s_idx].push_back(
+              {p.col, p.row, p.r, hit_val});
         }
       }
-
-      // Sort cells by radial distance for fast sequential evaluation
-      std::sort(sensor_cones[s_idx].begin(), sensor_cones[s_idx].end(),
-                [](const ConeCell &a, const ConeCell &b) { return a.r < b.r; });
     }
   }
 
@@ -328,17 +391,15 @@ public:
       float r_hit_min = z - 0.12f * sigma_r;
       float r_hit_max = z + std::max(0.075f, 1.25f * sigma_r);
 
-      const auto &cells = sensor_cones[s_idx];
-      size_t n = cells.size();
-      for (size_t i = 0; i < n; ++i) {
-        float r = cells[i].r;
-        if (r < r_hit_min)
-          continue;
-        if (r <= r_hit_max) {
-          log_odds[cells[i].cell_idx] += cells[i].hit_log_odds;
-        } else {
-          break;
-        }
+      const ChipView &view = chip_view[s_idx / 4];
+      const auto &cells = sensor_cones[view.yaw_bin][s_idx];
+      auto first = std::lower_bound(
+          cells.begin(), cells.end(), r_hit_min,
+          [](const ConeCell &cell, float r) { return cell.r < r; });
+      for (auto cell = first; cell != cells.end() && cell->r <= r_hit_max; ++cell) {
+        int idx = _cell_index(*cell, view);
+        if (idx >= 0)
+          log_odds[idx] += cell->hit_log_odds;
       }
     }
     auto t_step2a = std::chrono::high_resolution_clock::now();
@@ -369,17 +430,15 @@ public:
       }
 
       if (r_carve_max > SENSOR_RIG[s_idx].min_range) {
-        const auto &cells = sensor_cones[s_idx];
-        size_t n = cells.size();
-        for (size_t i = 0; i < n; ++i) {
-          if (cells[i].r < r_carve_max) {
-            uint32_t c_idx = cells[i].cell_idx;
-            // Space-carve: reset/override any phantom hit evidence to confirmed
-            // free
-            log_odds[c_idx] = std::min(log_odds[c_idx], L_FREE);
-          } else {
+        const ChipView &view = chip_view[s_idx / 4];
+        for (const auto &cell : sensor_cones[view.yaw_bin][s_idx]) {
+          if (cell.r >= r_carve_max)
             break;
-          }
+          // Space-carve: reset/override any phantom hit evidence to confirmed
+          // free
+          int idx = _cell_index(cell, view);
+          if (idx >= 0)
+            log_odds[idx] = std::min(log_odds[idx], L_FREE);
         }
       }
     }
@@ -412,9 +471,11 @@ public:
         for (int s_idx = 0; s_idx < 16; ++s_idx) {
           if (!(ranges_16[s_idx] <= 0.0f || std::isnan(ranges_16[s_idx])))
             continue;
-          for (const auto &cell : sensor_cones[s_idx]) {
-            if (std::abs(log_odds[cell.cell_idx]) < 0.5f)
-              blind_mask[cell.cell_idx] = 1;
+          const ChipView &view = chip_view[s_idx / 4];
+          for (const auto &cell : sensor_cones[view.yaw_bin][s_idx]) {
+            int idx = _cell_index(cell, view);
+            if (idx >= 0 && std::abs(log_odds[idx]) < 0.5f)
+              blind_mask[idx] = 1;
           }
         }
       }
@@ -605,7 +666,7 @@ public:
           continue;
         float max_rk = SENSOR_RIG[k].max_range;
         float rc = std::min(max_rk, std::max(SENSOR_RIG[k].min_range, rk));
-        float x_end = SENSOR_RIG[k].x0 + rc * sensor_cos[k];
+        float x_end = sensor_x0[k] + rc * sensor_cos[k];
         float sigma_x = 0.04f + 0.06f * rc;
         float s = std::tanh(x_end / sigma_x);
         signed_def += s * (max_rk - rc);
@@ -658,8 +719,8 @@ public:
         float raw_rk = ranges_16[i];
         if (raw_rk <= 0.0f || std::isnan(raw_rk))
           continue;
-        float sx = SENSOR_RIG[i].x0;
-        float sy = SENSOR_RIG[i].y0;
+        float sx = sensor_x0[i];
+        float sy = sensor_y0[i];
         float max_range = SENSOR_RIG[i].max_range;
         float z = std::min(max_range, std::max(0.10f, raw_rk));
 
@@ -1115,6 +1176,13 @@ COSTMAP_API void costmap_process_frame(void *handle, const float *ranges_16,
     std::memcpy(out_hazard_mask, cm->hazard_mask.data(),
                 cm->total_cells * sizeof(uint8_t));
   }
+}
+
+// See set_sensor_motion(). Stays in force for the following frames and scouts.
+COSTMAP_API void costmap_set_sensor_motion(void *handle,
+                                           const float *motion_12) {
+  if (handle)
+    static_cast<SmartHybridCostmapFront *>(handle)->set_sensor_motion(motion_12);
 }
 
 COSTMAP_API void costmap_get_unknown_mask(void *handle,

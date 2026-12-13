@@ -39,6 +39,7 @@ try:
     from .anti_wrong_way_watchdog import AntiWrongWayWatchdog
     from .ramp_detector import RampDetector
     from .tof_health import ToFHealthMonitor
+    from .opponent_detector import OpponentDetector
     from .track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from .traction_estimator import OnlineTractionEstimator
 except ImportError:
@@ -50,6 +51,7 @@ except ImportError:
     from anti_wrong_way_watchdog import AntiWrongWayWatchdog
     from ramp_detector import RampDetector
     from tof_health import ToFHealthMonitor
+    from opponent_detector import OpponentDetector
     from track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from traction_estimator import OnlineTractionEstimator
 
@@ -73,6 +75,7 @@ try:
         RECOVERY_ARC_LOOKAHEAD_M,
         REV_GAP_MEMORY_TAU_S,
         WALL_BRAKE_DECEL,
+        OPP_DETECTOR_ENABLED,
         WALL_BRAKE_LAG_S,
         WALL_TURN_RADIUS_M,
         WALL_TURN_ROOM_M,
@@ -95,6 +98,7 @@ try:
         SCOUT_STRAIGHT_PEN_K,
         SCOUT_STRAIGHT_EXP_K,
         TOF_MAX_RANGE_M,
+        TOF_AGE_SHIFT_MAX_S,
         WHEELBASE,
         R_MIN_TURN,
         FLOW_OUTER_SETUP_BIAS,
@@ -152,6 +156,7 @@ except ImportError:
         RECOVERY_ARC_LOOKAHEAD_M,
         REV_GAP_MEMORY_TAU_S,
         WALL_BRAKE_DECEL,
+        OPP_DETECTOR_ENABLED,
         WALL_BRAKE_LAG_S,
         WALL_TURN_RADIUS_M,
         WALL_TURN_ROOM_M,
@@ -174,6 +179,7 @@ except ImportError:
         SCOUT_STRAIGHT_PEN_K,
         SCOUT_STRAIGHT_EXP_K,
         TOF_MAX_RANGE_M,
+        TOF_AGE_SHIFT_MAX_S,
         WHEELBASE,
         R_MIN_TURN,
         FLOW_OUTER_SETUP_BIAS,
@@ -253,6 +259,7 @@ class AutonomousBrain:
         self.watchdog.seed_initial_breadcrumbs(0.0, 0.0, 0.0)
         self.ramp_detector = RampDetector()
         self.tof_health_monitor = ToFHealthMonitor()
+        self.opponent_detector = OpponentDetector(enabled=OPP_DETECTOR_ENABLED and not self.disable_alt_solver)
         self.last_tof_health = None
         self.flow_outer_setup_bias = float(FLOW_OUTER_SETUP_BIAS)
         self.flow_apex_bias = float(FLOW_APEX_BIAS)
@@ -589,6 +596,7 @@ class AutonomousBrain:
         self.watchdog.reset(seed_pose=start_pose)
         self.ramp_detector.reset()
         self.tof_health_monitor.reset()
+        self.opponent_detector.reset()
         self.last_tof_health = None
         self.track_flow.reset()
         self.last_flow_query = TrackFlowQuery()
@@ -617,6 +625,23 @@ class AutonomousBrain:
         self.cached_f_tof = TOF_MAX_RANGE_M
         self.reset_traction_estimator()
 
+    def _chip_motion(
+        self, tof_age_s: Optional[List[float]], v_est: float, yaw_rate: float, dt: float
+    ) -> Optional[List[float]]:
+        """Robot pose (x, y, yaw) at each ToF chip's measurement, relative to the pose the costmap is drawn for.
+
+        Only the difference between the chips: the planner already allows for the common delay.
+        """
+        if tof_age_s is None:
+            return None
+        map_age = self.pose_tracker.tof_latency_steps * dt
+        out: List[float] = []
+        for age in tof_age_s:
+            older = max(-TOF_AGE_SHIFT_MAX_S, min(TOF_AGE_SHIFT_MAX_S, age - map_age))
+            fwd, yaw = -v_est * older, -yaw_rate * older
+            out += (-fwd * math.sin(0.5 * yaw), fwd * math.cos(0.5 * yaw), yaw)
+        return out
+
     def step(
         self,
         tof_readings: Union[Dict[str, float], List[float]],
@@ -633,6 +658,7 @@ class AutonomousBrain:
         accel_fwd: Optional[float] = None,
         accel_lat: Optional[float] = None,
         slip_state: Optional[str] = None,
+        tof_age_s: Optional[List[float]] = None,
     ) -> Tuple[float, float, Dict[str, Any]]:
         """
         Executes one full autonomous perception and trajectory optimization step (typically @ 60 Hz).
@@ -646,6 +672,7 @@ class AutonomousBrain:
             sim_time_s: Current wall or simulation timestamp in seconds.
             ground_truth_pose: Optional (x, y, yaw) from simulator supervisor for global tracking.
             full_telemetry: If False, skips constructing high-allocation trajectory arrays (lean fast-path).
+            tof_age_s: Time since each of the 4 ToF chips measured (chip = channel // 4). None = all TOF_LATENCY_S ago.
 
         Returns:
             Tuple[float, float, Dict[str, Any]]:
@@ -712,6 +739,12 @@ class AutonomousBrain:
         )
         self.last_flow_query = flow_q
 
+        # 2c. Opponent detection at the pose the ToF frame was measured at. Reported only, does not steer yet.
+        # Zones that tof_health filled in or held are guesses, so they go in as offline.
+        self.opponent_detector.update(
+            [r if r == h else 0.0 for r, h in zip(raw16, tof_health.ranges)], self.pose_tracker.pose_history[0], v_est, dt, pitch_rad, blocked=is_reversing
+        )
+
         # Phase-aware & traffic-gated gap bias direction:
         # - Attenuate smoothly when an obstacle/opponent is very close ahead (f_tof < 0.75 m)
         #   so reactive evasion ALWAYS wins over track-flow bias in head-on traffic!
@@ -742,6 +775,7 @@ class AutonomousBrain:
         # 3. C++ Smart Hybrid Costmap Processing
         t_map_0 = time.perf_counter()
         need_unknown = (getattr(self.watchdog, "mode", "DISABLED") != "DISABLED")
+        self.costmap.set_sensor_motion(self._chip_motion(tof_age_s, v_est, gyro_z_rad_s, dt))
         prob_map, hazard_mask, map_ms = self.costmap.process_tof_frame(
             clean_tofs, need_prob_map=full_telemetry, need_unknown_mask=need_unknown
         )
@@ -1286,6 +1320,7 @@ class AutonomousBrain:
                 "pitch_deg": float(ramp_res["pitch_deg"]),
                 "roll_deg": float(ramp_res["roll_deg"]),
                 "track_flow": self.track_flow.get_telemetry_dict(),
+                "opponents": self.opponent_detector.get_telemetry(),
                 "mu_est": float(trac_res["mu_est"]),
                 "mu_obs": float(trac_res["mu_obs"]),
                 "effective_mu": round(float(self.mu_val), 4),
