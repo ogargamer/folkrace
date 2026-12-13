@@ -19,35 +19,6 @@ CONTROLLERS_DIR = os.path.dirname(CURR_DIR)
 MY_PROJECT_DIR = os.path.dirname(CONTROLLERS_DIR)
 
 
-def load_track_walls(world_path: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Loads exact left and right wall point coordinates from a world file."""
-    if not os.path.exists(world_path):
-        return np.zeros((0, 2)), np.zeros((0, 2))
-
-    try:
-        with open(world_path, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read()
-
-        left_pos = text.find("track_left_wall")
-        right_pos = text.find("track_right_wall")
-
-        def extract_pts(start_idx: int) -> np.ndarray:
-            if start_idx == -1:
-                return np.zeros((0, 2))
-            m = re.search(r"Coordinate\s*\{\s*point\s*\[\s*([-\d\.\s,]+)\]", text[start_idx:])
-            if m:
-                return np.array([float(x) for x in m.group(1).replace(",", " ").split() if x]).reshape(-1, 3)[:, :2]
-            return np.zeros((0, 2))
-
-        left_pts = extract_pts(left_pos)
-        right_pts = extract_pts(right_pos)
-        return left_pts, right_pts
-    except Exception as e:
-        print(f"[ProgressTracker] Warning: Could not load track walls from {world_path}: {e}", flush=True)
-
-    return np.zeros((0, 2)), np.zeros((0, 2))
-
-
 def load_track_walls_3d(world_path: str) -> np.ndarray:
     """
     Loads 3D wall columns [x, y, z_bot, z_top] from a Webots world file
