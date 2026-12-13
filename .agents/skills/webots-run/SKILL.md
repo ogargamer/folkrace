@@ -34,7 +34,7 @@ Do not hide these, and start them only when the user asks:
 - **Clean exit**: Use the Webots `Supervisor` API (`robot.simulationQuit(0)`) when a target duration or lap count completes.
 - **Controller hangs on start**: Verify the controller name in `.wbt` matches the directory name under `5_webots/simulation/my_project/controllers/`.
 - **Empty logs on exit**: Use `flush=True` in `print()` and line-buffered file opens (`buffering=1`).
-- **Bridge map (`track_figure8.wbt`) is not verified**: it was made by AI and nobody has confirmed that the bridge and ramps are built correctly. The simulated robot also has no suspension, the real one does. Do not judge a planner by jumps or rollovers on this ramp; check them on the real car's logs.
+- **Bridge map (`track_figure8.wbt`) is not verified**: it was made by AI and nobody has confirmed that the bridge and ramps are built correctly. The simulated suspension springs are also not measured from the real car. Do not judge a planner by jumps or rollovers on this ramp; check them on the real car's logs.
 - **Moving obstacles not moving**: Ensure `.wbt` defines `DEF MOVING_OBSTACLE Solid { ... }`.
 
 ## 3. Coordinate Frame & Steering Conventions

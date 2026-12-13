@@ -7,29 +7,25 @@ Generates a realistic 3D walled bridge-over-track Webots Figure-8 world
 NOT VERIFIED:
   - This map was made by AI. Nobody has confirmed that the bridge and ramps are built correctly;
     the geometry below is the intent, not a checked result.
-  - The simulated robot has no suspension, the real one does, so the ramp throws it around more.
-  - By the curvature below the car should not leave the ramp at its top speed, yet in simulation it
-    pitches far beyond the ramp angle and rolls over. The cause is open.
+  - The simulated robot's suspension springs are not measured from the real car.
+  - A triangle-mesh or box-chain collision deck made the car bounce on the ramp; the ramps now collide
+    as heightfields. Checked with simulated IMU data over one lap, not against the real bridge.
 
 Geometry:
-  - 1.00 m corridor width everywhere (half_w = 0.50 m, matches track_racing.wbt)
+  - Built from square track tiles (TILE); corridor width is 2 * HALF_W everywhere
   - Continuously walled off on BOTH sides along the entire lap (NO open X-crossing):
       * Red wall  = Left side of track throughout the entire lap
       * Blue wall = Right side of track throughout the entire lap
-  - Pass 1 (Eastbound along y=0):
-      * Flat approach [-2.75, -2.30] -> smooth cosine up-ramp [-2.30, -0.65] ->
-        flat walled bridge deck [-0.65, +0.65] at z=0.19 m (underside z=0.17 m) ->
-        smooth cosine down-ramp [+0.65, +2.30] -> flat exit [+2.30, +2.75]
-      * Max ramp pitch ~10.25 deg (realistically triggers RampDetector >= 8 deg)
-      * Vertical radius of curvature >= 2.91 m (zero jumping, zero chassis scrape)
+  - Pass 1 (Eastbound along y=0): flat tile -> ramp tile -> deck tile -> ramp tile -> flat tile.
+      * Ramp: flat incline with a rounded foot and crest (bridge_z). The real ramp's shape and
+        height have not been confirmed.
       * Ramp/bridge road surface is split into DEF BRIDGE_DECK_PHYSICS (collision-only,
         no visual Shape -> natively invisible to ToF Lidars) and DEF BRIDGE_DECK_VISUAL
         (visual-only, hidden from ToF Lidars via Supervisor setVisibility so ToFs always
         read clear max distance on ramps while remaining visible in Webots 3D GUI).
   - Pass 2 (Southbound along x=0):
-      * Completely flat at z=0.0 m, continuously walled at x=+-0.50 m (height 0.12 m),
-        passing cleanly beneath the bridge deck (0.17 m headroom vs 0.123 m robot height).
-      * The crossing wall segment (x=+-0.50, y in [-0.50, +0.50]) is in
+      * Completely flat, continuously walled, passing beneath the bridge deck.
+      * The crossing wall segment (x=+-HALF_W, y in [-HALF_W, +HALF_W]) is in
         DEF UNDERPASS_CROSSING_WALLS so horizontal ToFs on the invisible up-ramp cannot
         see through the ramp deck to hit the lower tunnel wall behind it.
   - NE lobe: 3x Left 90-deg turns (+270 deg total)
@@ -51,29 +47,37 @@ CSV_OUT = os.path.join(
     REPO_ROOT, "5_webots", "optimization", "ga_planner_optimizer", "data", "figure8_trajectory.csv"
 )
 
-# Bridge & corridor dimensions
+# Bridge & corridor dimensions. The real track is built from square tiles, so every straight,
+# corner, ramp and deck has to fit one.
+TILE = 1.20
 HALF_W = 0.50
-TURN_R = 0.70
-ARM_LEN = 3.00
-BRIDGE_H = 0.19
+TURN_R = TILE / 2.0  # a corner is one tile
+ARM_LEN = 2.5 * TILE  # deck half-tile, ramp tile, flat tile; the corner tile starts here
+BRIDGE_H = 0.32  # deck surface above the floor, as on the real track
 DECK_THICK = 0.02
-FLAT_HALF = 0.65
-RAMP_LEN = 2.00
+FLAT_HALF = TILE / 2.0  # deck is one tile
+RAMP_LEN = TILE         # each ramp is one tile
+RAMP_BLEND = 0.15       # length of the rounded foot and crest of a ramp
 WALL_H_FLAT = 0.12
 WALL_H_BRIDGE = 0.14
-RAMP_END_X = FLAT_HALF + RAMP_LEN  # 2.65 m
+RAMP_END_X = FLAT_HALF + RAMP_LEN
 START_X = -2.82
 
 
 def bridge_z(x: float) -> float:
-    """Smooth C2 quintic S-curve bridge elevation profile (zero slope & curvature jump at ramp ends)."""
+    """Elevation profile: a flat incline per ramp tile with a rounded foot and crest."""
     ax = abs(x)
     if ax <= FLAT_HALF:
         return BRIDGE_H
     if ax >= RAMP_END_X:
         return 0.0
-    u = (RAMP_END_X - ax) / RAMP_LEN
-    return BRIDGE_H * (u * u * u * (u * (6.0 * u - 15.0) + 10.0))
+    u = RAMP_END_X - ax  # distance from the foot of the ramp
+    slope = BRIDGE_H / (RAMP_LEN - RAMP_BLEND)
+    if u < RAMP_BLEND:
+        return slope * u * u / (2.0 * RAMP_BLEND)
+    if u > RAMP_LEN - RAMP_BLEND:
+        return BRIDGE_H - slope * (RAMP_LEN - u) ** 2 / (2.0 * RAMP_BLEND)
+    return slope * (u - RAMP_BLEND / 2.0)
 
 
 def bridge_wall_height(x: float) -> float:
@@ -331,8 +335,8 @@ def _build_underpass_crossing_solid(east_strip: np.ndarray, west_strip: np.ndarr
 
 def _build_bridge_deck_solids(dx: float = 0.04) -> Tuple[str, str]:
     """
-    Builds a smooth closed manifold bridge + ramp slab from x = -RAMP_END_X to +RAMP_END_X:
-      - DEF BRIDGE_DECK_PHYSICS: boundingObject ONLY (no visual Shape -> 100% invisible to ToFs)
+    Builds the bridge + ramp surface from x = -RAMP_END_X to +RAMP_END_X:
+      - DEF BRIDGE_DECK_PHYSICS: heightfields + box, boundingObject ONLY (no visual Shape -> 100% invisible to ToFs)
       - DEF BRIDGE_DECK_VISUAL:  visual Shape ONLY (no boundingObject; hidden from ToFs via
                                  Supervisor setVisibility while visible in Webots 3D GUI)
     """
@@ -376,14 +380,29 @@ def _build_bridge_deck_solids(dx: float = 0.04) -> Tuple[str, str]:
     coord_str = ", ".join(pts)
     index_str = ", ".join(idxs)
 
+    # Collision surface: a heightfield per ramp and one box for the flat deck. A triangle mesh or a
+    # chain of boxes makes the wheels catch on the joints and bounce.
+    wall_to_wall = y_max - y_min
+    n_ramp = int(round(RAMP_LEN / dx)) + 1
+    ramp_dx = RAMP_LEN / (n_ramp - 1)
+    ramps: List[str] = []
+    for x0 in (-RAMP_END_X, FLAT_HALF):
+        row = " ".join(f"{bridge_z(x0 + i * ramp_dx):.5f}" for i in range(n_ramp))
+        ramps.append(
+            f"Pose {{ translation {x0:.5f} {y_min:.4f} 0 children [ ElevationGrid {{ "
+            f"xDimension {n_ramp} xSpacing {ramp_dx:.6f} yDimension 2 ySpacing {wall_to_wall:.4f} "
+            f"height [ {row} {row} ] }} ] }}"
+        )
+    ramp_str = "\n      ".join(ramps)
+
     physics_solid = f"""DEF BRIDGE_DECK_PHYSICS Solid {{
   name "bridge_deck_physics"
   contactMaterial "default"
-  boundingObject IndexedFaceSet {{
-    coord Coordinate {{
-      point [ {coord_str} ]
-    }}
-    coordIndex [ {index_str} ]
+  boundingObject Group {{
+    children [
+      Pose {{ translation 0 0 {BRIDGE_H - DECK_THICK / 2.0:.4f} children [ Box {{ size {2.0 * FLAT_HALF:.4f} {wall_to_wall:.4f} {DECK_THICK:.4f} }} ] }}
+      {ramp_str}
+    ]
   }}
 }}"""
 
@@ -444,7 +463,7 @@ WorldInfo {{
     "Folkrace 3D Bridge-Over-Track Figure-8 World (0 deg net yaw per lap, always walled off, track-flow testing only)"
     "Coordinate System: ENU (East-North-Up Standard, Z is Elevation)"
     "UNVERIFIED MAP: the bridge and ramps were built by AI and nobody has confirmed that they are correct"
-    "NO SUSPENSION: the simulated robot has none, the real robot does. Do not trust jumps or rollovers on the ramp"
+    "Simulated suspension is not measured from the real car. Do not trust jumps or rollovers on the ramp"
   ]
   title "Folkrace Figure-8 Bridge Track"
   basicTimeStep 8.333333
@@ -564,8 +583,8 @@ only_front_tofs {{
         if d < min_clear:
             min_clear = d
 
-    max_slope_deg = math.degrees(math.atan(BRIDGE_H * 1.875 / RAMP_LEN))
-    min_r_vert = (RAMP_LEN ** 2) / (BRIDGE_H * 5.7735)
+    max_slope_deg = math.degrees(math.atan(BRIDGE_H / (RAMP_LEN - RAMP_BLEND)))
+    min_r_vert = RAMP_BLEND * (RAMP_LEN - RAMP_BLEND) / BRIDGE_H
     print(f"[OK] Generated {WORLD_OUT}")
     print(f"[OK] Generated {CSV_OUT} ({len(cl_3d)} pts, lap length = {total_len:.3f} m)")
     print(f"     Bridge height = {BRIDGE_H:.2f} m (underside clearance = {BRIDGE_H - DECK_THICK:.2f} m)")
