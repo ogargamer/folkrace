@@ -8,6 +8,8 @@
 #include "sl_mpc_vehicle_params.hpp"
 #include "osqp.h"
 #include "workspace.h"
+#include "types.h" // solver internals, for load_shared_solver()
+#include "algebra_impl.h"
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #define SL_MPC_API __declspec(dllexport)
@@ -65,10 +67,22 @@ struct HermiteState {
   double ny;
 };
 
-// Cached OSQP matrix values for the global solver instance
-static bool g_osqp_mat_valid = false;
-static double g_osqp_last_P[MPC_NNZ_P];
-static double g_osqp_last_A[MPC_NNZ_A];
+// Every planner in the process solves on the one code-generated OSQP workspace, so
+// nothing from the previous solve may be left in it: a planner's result must depend
+// only on its own problem and warm start. The scaling is set back to identity and
+// computed again from this problem. Vectors go in first, because the scaling uses q.
+static void load_shared_solver(const double *P, const double *q, const double *A,
+                               const double *l, const double *u) {
+  OSQPScaling *scaling = solver.work->scaling;
+  scaling->c = 1.0;
+  scaling->cinv = 1.0;
+  std::fill_n(scaling->D->values, MPC_N_VARS, 1.0);
+  std::fill_n(scaling->Dinv->values, MPC_N_VARS, 1.0);
+  std::fill_n(scaling->E->values, MPC_N_CONSTR, 1.0);
+  std::fill_n(scaling->Einv->values, MPC_N_CONSTR, 1.0);
+  osqp_update_data_vec(&solver, q, l, u);
+  osqp_update_data_mat(&solver, P, OSQP_NULL, MPC_NNZ_P, A, OSQP_NULL, MPC_NNZ_A);
+}
 
 // ==============================================================================
 // OPTION 2: CURVILINEAR SL-MPC PLANNER CORE
@@ -296,6 +310,7 @@ public:
       solver.settings->max_iter = 35;
       solver.settings->check_termination = 5;
       solver.settings->polishing = 0;
+      solver.settings->adaptive_rho = 0; // rho would carry over to the next solve
     }
   }
 
@@ -1817,16 +1832,7 @@ public:
     }
 
     // 5. Update OSQP problem data and solve
-    if (!g_osqp_mat_valid ||
-        std::memcmp(P_data, g_osqp_last_P, sizeof(P_data)) != 0 ||
-        std::memcmp(A_data, g_osqp_last_A, sizeof(A_data)) != 0) {
-      osqp_update_data_mat(&solver, P_data, OSQP_NULL, MPC_NNZ_P, A_data,
-                           OSQP_NULL, MPC_NNZ_A);
-      std::memcpy(g_osqp_last_P, P_data, sizeof(P_data));
-      std::memcpy(g_osqp_last_A, A_data, sizeof(A_data));
-      g_osqp_mat_valid = true;
-    }
-    osqp_update_data_vec(&solver, q_vec, l_arr, u_arr);
+    load_shared_solver(P_data, q_vec, A_data, l_arr, u_arr);
 
     // Load instance-specific warm start to prevent dual-solve
     // cross-contamination

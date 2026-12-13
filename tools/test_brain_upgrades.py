@@ -7,6 +7,7 @@ Unit tests for Robotex Folkrace upgrades:
   4. Genome parameter wiring (scout_straight_pen_k, scout_straight_exp_k, aggr_min_scale)
      and dead-code cleanup (gap_latch_*, brain.planner_config Section 8)
   5. Ramp speed limit, with a separate, time-limited one on the flat deck
+  6. A planner's result does not depend on other planners (shared OSQP workspace)
 """
 
 import json
@@ -27,6 +28,7 @@ from brain.stuck_recovery_manager import StuckRecoveryState
 import brain.planner_config as brain_pc
 import brain.vehicle_params as vp
 from brain.cpp_smart_hybrid_costmap import SENSOR_NAMES
+from brain.planner_sl_mpc import CppCurvilinearSLMPC
 
 
 def _open_tofs(dist_m: float = 2.40) -> dict:
@@ -335,6 +337,31 @@ def test_ramp_and_bridge_speed_limit():
     print("  -> PASSED")
 
 
+def test_planner_results_ignore_other_planners():
+    print("\n[Test 6] A planner's result does not depend on what was solved before...")
+
+    def drive(planner, other=None):
+        """Same inputs every time; `other` solves something different in between."""
+        out = []
+        for i in range(40):
+            side = 0.5 * math.sin(0.2 * i)
+            v = 0.8 + 0.02 * i
+            r = planner.plan(side, 1.4, math.atan2(side, 1.4), 0.6, v, 0.1 * side, 0.0)
+            out.append((r["cmd_steer_rad"], r["cmd_speed_mps"], r["best_cost"]))
+            if other is not None:
+                other.plan(-0.9, 0.5, -1.0, 0.3, 2.5 - 0.03 * i, -0.3, 1.5)
+        return out
+
+    planner, other = CppCurvilinearSLMPC(), CppCurvilinearSLMPC()
+    first = drive(planner)
+    drive(other)
+    planner.reset_active_target()
+    assert drive(planner) == first, "an earlier run of another planner changed the result"
+    planner.reset_active_target()
+    assert drive(planner, other) == first, "a planner solving in between changed the result"
+    print("  -> PASSED")
+
+
 if __name__ == "__main__":
     test_synced_sl_mpc_params()
     test_open_front_stuck_detector()
@@ -343,4 +370,5 @@ if __name__ == "__main__":
     test_seeded_turn1_breadcrumbs()
     test_param_wiring_and_cleanup()
     test_ramp_and_bridge_speed_limit()
+    test_planner_results_ignore_other_planners()
     print("\nALL BRAIN UPGRADE TESTS PASSED!")
