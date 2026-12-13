@@ -3,9 +3,9 @@
 ================================================================================
   AUTOMATED WEBOTS 3D ONLINE TRACTION (MU) ESTIMATOR TEST RUNNER
 ================================================================================
-  Launches Webots against track_racing.wbt in a desktop-attached session
-  (--mode=fast --batch, avoiding Windows headless OpenGL crashes per
-  .agents/skills/webots-run/SKILL.md) with WEBOTS_CONTROLLER_MODE=traction_eval.
+  Launches Webots against track_racing.wbt in the background (no window, see
+  tools/webots_background.py) with WEBOTS_CONTROLLER_MODE=traction_eval.
+  Pass --render to watch it in a normal window.
 
   Scenarios:
     1. clean_tire_pace           - High clean-silicone friction (0.95)
@@ -25,6 +25,9 @@ import uuid
 from typing import Optional
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from webots_background import BACKGROUND_FLAGS, popen_background
+
 WEBOTS_DIR = os.path.join(REPO_ROOT, "5_webots")
 MY_PROJECT_DIR = os.path.join(WEBOTS_DIR, "simulation", "my_project")
 PLANNERS_DIR = os.path.join(MY_PROJECT_DIR, "controllers", "tof_path_planner")
@@ -73,38 +76,19 @@ def run_traction_suite(
     port_arg = [f"--port={port}"] if port is not None else []
     if render:
         cmd = [WEBOTS_BIN, *port_arg, "--mode=realtime", "--batch", "--stdout", "--stderr", WORLD_PATH]
-        startupinfo = None
-        creationflags = 0
+        launch = subprocess.Popen
     else:
-        cmd = [
-            WEBOTS_BIN,
-            *port_arg,
-            "--mode=fast",
-            "--no-rendering",
-            "--batch",
-            "--minimize",
-            "--stdout",
-            "--stderr",
-            WORLD_PATH,
-        ]
-        startupinfo = None
-        creationflags = 0
-        if sys.platform == "win32":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 0
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        cmd = [WEBOTS_BIN, *port_arg, *BACKGROUND_FLAGS, WORLD_PATH]
+        launch = popen_background
 
     t0 = time.perf_counter()
-    proc = subprocess.Popen(
+    proc = launch(
         cmd,
         env=env,
         cwd=MY_PROJECT_DIR,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        startupinfo=startupinfo,
-        creationflags=creationflags,
     )
     try:
         stdout_txt, _ = proc.communicate(timeout=timeout_s)

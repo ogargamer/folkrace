@@ -74,6 +74,6 @@ python 1_launchers/1_champion_preview.py
 # Launch ultra-lean champion drive without GUI overhead
 python 1_launchers/2_fast_champion_drive.py
 
-# Launch headless Genetic Algorithm optimizer dashboard
+# Launch Genetic Algorithm optimizer dashboard (Webots workers run in the background with no window)
 python 1_launchers/3_ga_dashboard.py
 ```

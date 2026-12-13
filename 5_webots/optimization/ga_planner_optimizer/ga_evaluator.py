@@ -5,6 +5,8 @@
   Spawns and manages long-lived headless Webots processes across CPU cores.
   Communicates with supervisor workers via local TCP sockets for sub-second trial
   dispatch, collecting 20-second distance metrics and scalar fitness.
+  Workers run with no window (tools/webots_background.py); only the rendered
+  preview opens one.
 ================================================================================
 """
 
@@ -47,6 +49,11 @@ for p in [OPTIMIZER_PROJECT_DIR, CURR_DIR]:
     if p not in sys.path and os.path.exists(p):
         sys.path.insert(0, p)
 
+TOOLS_DIR = os.path.join(WORKSPACE_ROOT, "tools")
+if TOOLS_DIR not in sys.path:
+    sys.path.append(TOOLS_DIR)
+
+from webots_background import BACKGROUND_FLAGS, popen_background
 from ga_planner_config import (
     NUM_CPU_CORES,
     WEBOTS_BINARY,
@@ -175,28 +182,11 @@ class HeadlessWebotsWorker:
                 "--batch",
                 self.world_path,
             ]
-            startupinfo = None
-            creationflags = 0
+            launch = subprocess.Popen
         else:
-            # Headless multi-core fast batch mode
-            cmd = [
-                self.webots_bin,
-                f"--port={self.port}",
-                "--mode=fast",
-                "--no-rendering",
-                "--batch",
-                "--minimize",
-                "--stdout",
-                "--stderr",
-                self.world_path,
-            ]
-            startupinfo = None
-            creationflags = 0
-            if sys.platform == "win32":
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                startupinfo.wShowWindow = 0  # SW_HIDE
-                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            # Multi-core fast batch mode on the hidden desktop (no windows)
+            cmd = [self.webots_bin, f"--port={self.port}", *BACKGROUND_FLAGS, self.world_path]
+            launch = popen_background
 
         if self._is_stopped or (self.controller and getattr(self.controller, "abort_requested", False)):
             return
@@ -207,12 +197,10 @@ class HeadlessWebotsWorker:
             self.log_path = os.path.join(log_dir, f"worker_{self.worker_id}.log")
             self.log_file = open(self.log_path, "w", encoding="utf-8")
 
-            self.proc = subprocess.Popen(
+            self.proc = launch(
                 cmd,
                 env=env,
                 cwd=OPTIMIZER_PROJECT_DIR,
-                startupinfo=startupinfo,
-                creationflags=creationflags,
                 stdout=self.log_file,
                 stderr=subprocess.STDOUT,
             )

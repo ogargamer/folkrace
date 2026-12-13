@@ -44,6 +44,7 @@ python 1_launchers/1_champion_preview.py
 ```
 * Launches Webots with the dynamic obstacle world (`track_racing.wbt`) and companion 2D telemetry radar GUI.
 * Use `python 1_launchers/2_fast_champion_drive.py` for maximum real-time FPS without GUI/UDP overhead.
+* Both open a normal Webots window for watching. GA workers and the automated tests in `tools/` run in the background with no window (`tools/webots_background.py`).
 
 ### Raspberry Pi 4 Dual-Core Debug Studio & Offline Replay:
 ```bash

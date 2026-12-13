@@ -7,6 +7,7 @@ Rules and skills are shared with Gemini/Antigravity and live in `.agents/`. Edit
 @.agents/rules/file_hygiene.md
 @.agents/rules/formatting.md
 @.agents/rules/pi_connectivity.md
+@.agents/rules/webots_background.md
 
 ## Skills
 

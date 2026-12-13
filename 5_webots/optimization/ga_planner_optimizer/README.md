@@ -77,7 +77,7 @@ With `--save-dir` the live genome is not touched. On the 5800H laptop 10 workers
 5_webots/optimization/ga_planner_optimizer/
 ├── ga_planner_config.py         # All exposed GA parameters and gene bounds
 ├── ga_optimizer.py              # Parallel GA engine (tournament selection, elitism, checkpointing)
-├── ga_evaluator.py              # Headless Webots worker pool manager
+├── ga_evaluator.py              # Webots worker pool manager (no windows, via tools/webots_background.py)
 ├── test_ga_optimizer_offline.py # Offline verification tests
 └── data/
     ├── cyan_champion_trajectory.csv # Racing line used to measure progress

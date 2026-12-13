@@ -5,7 +5,8 @@
 ================================================================================
   Launches headless Webots against test_wrong_way.wbt and track_racing.wbt
   using WEBOTS_CONTROLLER_MODE=wrong_way_eval, collects structured JSON results,
-  and prints a pass/fail summary table.
+  and prints a pass/fail summary table. Runs in the background with no window
+  (tools/webots_background.py); pass --render to watch it.
 ================================================================================
 """
 
@@ -19,6 +20,9 @@ from typing import Optional
 import uuid
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from webots_background import BACKGROUND_FLAGS, popen_background
+
 WEBOTS_DIR = os.path.join(REPO_ROOT, "5_webots")
 MY_PROJECT_DIR = os.path.join(WEBOTS_DIR, "simulation", "my_project")
 PLANNERS_DIR = os.path.join(MY_PROJECT_DIR, "controllers", "tof_path_planner")
@@ -74,38 +78,19 @@ def run_world_eval(
     port_arg = [f"--port={port}"] if port is not None else []
     if render:
         cmd = [WEBOTS_BIN, *port_arg, "--mode=realtime", "--batch", "--stdout", "--stderr", world_path]
-        startupinfo = None
-        creationflags = 0
+        launch = subprocess.Popen
     else:
-        cmd = [
-            WEBOTS_BIN,
-            *port_arg,
-            "--mode=fast",
-            "--no-rendering",
-            "--batch",
-            "--minimize",
-            "--stdout",
-            "--stderr",
-            world_path,
-        ]
-        startupinfo = None
-        creationflags = 0
-        if sys.platform == "win32":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 0
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        cmd = [WEBOTS_BIN, *port_arg, *BACKGROUND_FLAGS, world_path]
+        launch = popen_background
 
     t0 = time.perf_counter()
-    proc = subprocess.Popen(
+    proc = launch(
         cmd,
         env=env,
         cwd=MY_PROJECT_DIR,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        startupinfo=startupinfo,
-        creationflags=creationflags,
     )
     try:
         stdout_txt, _ = proc.communicate(timeout=timeout_s)

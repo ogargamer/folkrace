@@ -1,20 +1,34 @@
 ---
 name: webots-run
-description: Run and automate Webots simulations on Windows without OpenGL headless crashes, plus vehicle coordinate frame and steering sign conventions.
+description: Run and automate Webots simulations on Windows in the background with no window, plus vehicle coordinate frame and steering sign conventions.
 ---
 
 # Webots Execution & Conventions
 
-## 1. Launching Webots on Windows (Avoid `Exit Code 3221225477`)
-Webots on Windows requires an active desktop OpenGL context (`0xC0000005` `STATUS_ACCESS_VIOLATION` occurs if invoked in a pure headless/background session without DWM).
+## 1. Launching Webots
 
-- **Always** launch in a desktop-attached session with `--mode=fast --batch`:
-  ```powershell
-  "C:\Program Files\Webots\msys64\mingw64\bin\webots.exe" --mode=fast --batch "5_webots/simulation/my_project/worlds/track_racing.wbt"
+### Automated runs: background, no window
+Webots has no headless mode, and `--minimize` still shows its windows. `tools/webots_background.py` starts it on a separate, never-shown Windows desktop instead. Use it for every run the user did not ask to watch:
+
+- **Ready-made runners** (already in the background): `tools/run_webots_traction_tests.py`, `tools/run_webots_wrong_way_tests.py`, `tools/run_webots_shield_tests.py`, `tools/benchmark_track_flow.py`, and the GA (`ga_evaluator.py`).
+- **New script**:
+  ```python
+  from webots_background import BACKGROUND_FLAGS, WEBOTS_BIN, popen_background
+  proc = popen_background([WEBOTS_BIN, f"--port={port}", *BACKGROUND_FLAGS, world], env=env, cwd=project_dir,
+                          stdout=log, stderr=subprocess.STDOUT)
   ```
-- **Standard launchers**:
-  - `python 1_launchers/1_champion_preview.py` (3D Webots + live 2D telemetry GUI)
-  - `python 1_launchers/2_fast_champion_drive.py` (ultra-lean 3D drive without GUI/UDP overhead)
+  It returns a normal `Popen`. `env` needs `WEBOTS_HOME`, `PATH`, `PYTHONPATH` and `WEBOTS_CONTROLLER_MODE` as set in `tools/run_webots_traction_tests.py`.
+- **One-off from a terminal**: `python tools/webots_background.py <world.wbt>` (Ctrl+C stops it).
+- **Cleanup**: Webots and its controllers stop when `proc` is killed and when the calling script exits or crashes.
+- **Parallel runs**: give each instance its own `--port`.
+- **Exit code 3221225477** (`0xC0000005`): Webots crashes on the hidden desktop without `--minimize`. `popen_background` adds the flag when it is missing, so this points to a launch that bypassed it.
+- **Exit code 97**: the launcher itself failed; the reason is on stderr.
+
+### Runs the user watches: visible window
+Do not hide these, and start them only when the user asks:
+- `python 1_launchers/1_champion_preview.py` (3D Webots + live 2D telemetry GUI)
+- `python 1_launchers/2_fast_champion_drive.py` (3D drive without GUI/UDP overhead)
+- `--render` on the traction and wrong-way runners, `--preview` on the GA
 
 ## 2. Automated Benchmarks & Troubleshooting
 - **Clean exit**: Use the Webots `Supervisor` API (`robot.simulationQuit(0)`) when a target duration or lap count completes.
@@ -28,6 +42,6 @@ Webots on Windows requires an active desktop OpenGL context (`0xC0000005` `STATU
   - Positive (`+`) = **Steer Left / CCW**
   - Negative (`-`) = **Steer Right / CW**
   - Steering limits: ±32.8° (±0.5725 rad) virtual center, from the V2 steering calibration (`max_steering_rad` in `brain/vehicle_config.json`).
-- **Recovery Steering Rules**:
-  - Opening on **Left (`X < 0`)**: forward (`v > 0.1 m/s`) steer `+37.2°` (Left); reverse (`v <= 0.1 m/s`) steer `-37.2°` (Right).
-  - Opening on **Right (`X > 0`)**: forward (`v > 0.1 m/s`) steer `-37.2°` (Right); reverse (`v <= 0.1 m/s`) steer `+37.2°` (Left).
+- **Recovery Steering Rules** (full lock, `RECOVERY_STEER_ANGLE_RAD = MAX_STEERING_RAD`):
+  - Opening on **Left (`X < 0`)**: forward (`v > 0.1 m/s`) steer `+32.8°` (Left); reverse (`v <= 0.1 m/s`) steer `-32.8°` (Right).
+  - Opening on **Right (`X > 0`)**: forward (`v > 0.1 m/s`) steer `-32.8°` (Right); reverse (`v <= 0.1 m/s`) steer `+32.8°` (Left).
