@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """
 ================================================================================
-  MULTI-TRACK IMU TRACK FLOW BENCHMARK & METHOD ABLATION TOOL
+  IMU TRACK FLOW BENCHMARK & METHOD ABLATION TOOL
 ================================================================================
-  Evaluates candidate planner genomes across 4 real Webots scenarios in parallel:
-    1. track_racing.wbt SOLO  (35s, ~6 laps, 0 opponent noise -> pure lap times)
-    2. track_racing.wbt T1+T2 (30s each: forward & reverse physical opponents)
-    3. track_figure8.wbt      (45s, 3D walled bridge-over-track solo, 0 deg net yaw)
+  Evaluates candidate planner genomes on track_main.wbt (bridge, 0 deg net yaw per lap) in parallel:
+    1. SOLO  (no opponents -> pure lap times)
+    2. T1+T2 (forward & reverse physical opponents)
 
   Reports per-lap split times (Lap 1 vs Lap 2+), loop-closure accuracy,
-  flow confidence, shield/recovery counts, and multi-track aggregate fitness.
+  flow confidence, shield/recovery counts, and aggregate fitness.
 ================================================================================
 """
 
@@ -23,9 +22,6 @@ from typing import Any, Dict, List, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GA_DIR = os.path.join(REPO_ROOT, "5_webots", "optimization", "ga_planner_optimizer")
-WORLDS_DIR = os.path.join(REPO_ROOT, "5_webots", "simulation", "my_project", "worlds")
-RACING_WBT = os.path.join(WORLDS_DIR, "track_racing.wbt")
-FIG8_WBT = os.path.join(WORLDS_DIR, "track_figure8.wbt")
 
 for p in (REPO_ROOT, GA_DIR):
     if p not in sys.path:
@@ -125,30 +121,26 @@ def evaluate_candidates(
     candidates: List[Tuple[str, Dict[str, Any]]],
     solo_s: float = 35.0,
     race_s: float = 30.0,
-    fig8_s: float = 45.0,
     race_repeats: int = 1,
     base_port: int = 10310,
 ) -> List[Dict[str, Any]]:
     # Spin up persistent Webots workers in parallel:
-    #   Worker 0: track_racing.wbt (Solo)
-    #   Worker 1..race_repeats: track_racing.wbt (Track 1 + Track 2 opponents in parallel!)
-    #   Last Worker: track_figure8.wbt (Figure-8)
+    #   Worker 0: Solo
+    #   Worker 1..race_repeats: Track 1 + Track 2 opponents in parallel
     n_race = max(1, min(6, int(race_repeats)))
-    n_total = n_race + 2
+    n_total = n_race + 1
     print(
-        f"[Benchmark] Launching {n_total} Webots workers (1 Solo, {n_race}x T1+T2 parallel, 1 Figure-8)...",
+        f"[Benchmark] Launching {n_total} Webots workers (1 Solo, {n_race}x T1+T2 parallel)...",
         flush=True,
     )
     with ThreadPoolExecutor(max_workers=n_total) as ex:
-        f_solo = ex.submit(HeadlessWebotsWorker, 0, base_port, world_path=RACING_WBT)
+        f_solo = ex.submit(HeadlessWebotsWorker, 0, base_port)
         f_races = [
-            ex.submit(HeadlessWebotsWorker, 1 + i, base_port, world_path=RACING_WBT)
+            ex.submit(HeadlessWebotsWorker, 1 + i, base_port)
             for i in range(n_race)
         ]
-        f_fig8 = ex.submit(HeadlessWebotsWorker, 1 + n_race, base_port, world_path=FIG8_WBT)
         w_solo = f_solo.result()
         w_races = [f.result() for f in f_races]
-        w_fig8 = f_fig8.result()
 
     rows: List[Dict[str, Any]] = []
     try:
@@ -162,12 +154,8 @@ def evaluate_candidates(
                     ex.submit(w.evaluate, "OPTION_2_SL_MPC", genes, race_s, True, False)
                     for w in w_races
                 ]
-                fut_fig8 = ex.submit(
-                    w_fig8.evaluate, "OPTION_2_SL_MPC", genes, fig8_s, False, True
-                )
                 fit_solo, m_solo = fut_solo.result()
                 race_results = [f.result() for f in fut_races]
-                fit_fig8, m_fig8 = fut_fig8.result()
 
             t1_list = [r[1].get("track1_metrics") or {} for r in race_results]
             t2_list = [r[1].get("track2_metrics") or {} for r in race_results]
@@ -203,16 +191,15 @@ def evaluate_candidates(
                 "t1_all": t1_list,
                 "t2_all": t2_list,
                 "race_fit": round(float(fit_race), 1),
-                "fig8": m_fig8,
                 "overall_avg_fit": round(
-                    (float(fit_solo) + float(m_t1_avg["fitness"]) + float(m_t2_avg["fitness"]) + float(fit_fig8)) / 4.0,
+                    (float(fit_solo) + float(m_t1_avg["fitness"]) + float(m_t2_avg["fitness"])) / 3.0,
                     1,
                 ),
             }
             rows.append(row)
 
             print(
-                f"\n[{name}] ({elapsed:.1f}s) Overall4={row['overall_avg_fit']:.1f} | RaceFit({n_race}x)={fit_race:.1f}",
+                f"\n[{name}] ({elapsed:.1f}s) Overall={row['overall_avg_fit']:.1f} | RaceFit({n_race}x)={fit_race:.1f}",
                 flush=True,
             )
             print(
@@ -233,29 +220,21 @@ def evaluate_candidates(
                 f"lock={m_t2_avg.get('flow_locked')}@{m_t2_avg.get('flow_lock_time_s')}s(L={m_t2_avg.get('flow_lap_len_m')}m c={m_t2_avg.get('flow_mean_conf')})",
                 flush=True,
             )
-            print(
-                f"  FIG8 ({fig8_s:.0f}s): dist={m_fig8.get('distance_m',0):5.1f}m v={m_fig8.get('mean_speed_mps',0):.2f} "
-                f"{_fmt_splits(m_fig8)} fit={m_fig8.get('fitness',0):.1f} crash={m_fig8.get('crashed')} "
-                f"lock={m_fig8.get('flow_locked')}@{m_fig8.get('flow_lock_time_s')}s(L={m_fig8.get('flow_lap_len_m')}m c={m_fig8.get('flow_mean_conf')})",
-                flush=True,
-            )
     finally:
         w_solo.stop_process()
         for w in w_races:
             w.stop_process()
-        w_fig8.stop_process()
 
     return rows
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Multi-Track IMU Track Flow Benchmark & Ablation")
+    parser = argparse.ArgumentParser(description="IMU Track Flow Benchmark & Ablation")
     parser.add_argument("--genome", type=str, default=None, help="Path to genome JSON (default: best_planner_genome.json)")
     parser.add_argument("--compare", nargs="+", default=None, help="List of 'Label=path/to/genome.json' pairs to compare head-to-head")
     parser.add_argument("--single", action="store_true", help="Evaluate only the specified genome (no ablation suite)")
     parser.add_argument("--solo-s", type=float, default=35.0)
     parser.add_argument("--race-s", type=float, default=30.0)
-    parser.add_argument("--fig8-s", type=float, default=45.0)
     parser.add_argument("--repeats", type=int, default=1, help="Parallel repeats of T1+T2 traffic trials (1-6)")
     parser.add_argument("--quick", action="store_true", help="Run compact 4-config suite (Baseline, M1, CombGentle, CombAggr)")
     parser.add_argument("--out", type=str, default=None, help="Optional JSON output report path")
@@ -291,23 +270,19 @@ def main():
         candidates,
         solo_s=args.solo_s,
         race_s=args.race_s,
-        fig8_s=args.fig8_s,
         race_repeats=args.repeats,
     )
 
     print("\n" + "=" * 110)
-    print(f"{'Candidate':<24} {'Overall4':>8} {'SoloDist':>8} {'SoloL1/L2+':>13} {'T1Fit':>8} {'T2Fit':>8} {'Fig8Dist':>8} {'Fig8L1/L2+':>13}")
+    print(f"{'Candidate':<24} {'Overall':>8} {'SoloDist':>8} {'SoloL1/L2+':>13} {'T1Fit':>8} {'T2Fit':>8}")
     print("-" * 110)
     for r in rows:
         s_l1 = r["solo"].get("lap1_time_s")
         s_l2 = r["solo"].get("mean_lap2plus_s")
-        f_l1 = r["fig8"].get("lap1_time_s")
-        f_l2 = r["fig8"].get("mean_lap2plus_s")
         s_sp = f"{s_l1:.2f}/{s_l2:.2f}" if (s_l1 and s_l2) else "N/A"
-        f_sp = f"{f_l1:.2f}/{f_l2:.2f}" if (f_l1 and f_l2) else "N/A"
         print(
             f"{r['name']:<24} {r['overall_avg_fit']:8.1f} {r['solo'].get('distance_m',0):8.2f} {s_sp:>13} "
-            f"{r['t1'].get('fitness',0):8.1f} {r['t2'].get('fitness',0):8.1f} {r['fig8'].get('distance_m',0):8.2f} {f_sp:>13}"
+            f"{r['t1'].get('fitness',0):8.1f} {r['t2'].get('fitness',0):8.1f}"
         )
     print("=" * 110)
 

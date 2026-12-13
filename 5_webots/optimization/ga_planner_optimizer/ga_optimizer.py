@@ -87,7 +87,6 @@ from ga_planner_config import (
     GA_TRAINING_SCENARIOS,
     BasePlannerGenome,
     USE_TRACK2,
-    USE_FIGURE8_TRACK,
 )
 from ga_evaluator import ParallelWorkerPool, run_rendered_preview, BASE_WORKER_PORT
 
@@ -494,7 +493,6 @@ def run_genetic_algorithm(
     use_best_genome: bool = SEED_FROM_BEST_GENOME_DEFAULT,
     seed_genome_file: Optional[str] = None,
     use_track2: bool = USE_TRACK2,
-    use_figure8: bool = USE_FIGURE8_TRACK,
     sigma0: float = CMA_SIGMA0,
     active_genes: Optional[List[str]] = None,
     save_dir: Optional[str] = None,
@@ -518,7 +516,7 @@ def run_genetic_algorithm(
     cma_state_default = os.path.join(out_dir, "cma_state.pkl")
 
     scenarios = list(scenarios) if scenarios else (list(GA_TRAINING_SCENARIOS) if use_track2 else ["forward"])
-    print(f"  Scenarios: {', '.join(scenarios)}{' + figure-8' if use_figure8 else ''}", flush=True)
+    print(f"  Scenarios: {', '.join(scenarios)}", flush=True)
     print(f"  Save Directory: {out_dir}", flush=True)
 
     # --------------------------------------------------------------------------
@@ -580,7 +578,7 @@ def run_genetic_algorithm(
     if controller and controller.on_status_change:
         controller.on_status_change("RUNNING")
 
-    pool = ParallelWorkerPool(num_workers=num_cores, controller=controller, use_figure8=use_figure8)
+    pool = ParallelWorkerPool(num_workers=num_cores, controller=controller)
 
     # Wire pool into controller
     if controller is not None:
@@ -807,12 +805,9 @@ def run_genetic_algorithm(
                     top_runs[p] + list(zip(fitnesses, populations[p])), key=lambda r: r[0], reverse=True
                 )[:3]
 
-                f8_m = gen_best_metrics.get("figure8_metrics") or {}
                 extra_s = " | " + " ".join(
                     f"{n}:{m['fitness']:.0f}" for n, m in (gen_best_metrics.get("scenario_metrics") or {}).items()
                 )
-                if f8_m:
-                    extra_s += f" F8:{f8_m.get('fitness',0):.0f}({f8_m.get('distance_m',0):.1f}m)"
 
                 print(
                     f"[{p} Gen {gen + 1:02d}] Best Fit: {gen_best_fit:7.1f} | Mean Fit: {gen_mean_fit:7.1f} | "
@@ -1011,8 +1006,6 @@ if __name__ == "__main__":
     parser.add_argument("--seed-file", "--genome-file", dest="seed_file", type=str, default=None, help="Custom path to best genome JSON file to seed from")
     parser.add_argument("--no-track2", dest="use_track2", action="store_false", default=USE_TRACK2, help="Train on the forward scenario only")
     parser.add_argument("--use-track2", dest="use_track2", action="store_true", help="Train on all weighted scenarios (default)")
-    parser.add_argument("--no-figure8", dest="use_figure8", action="store_false", default=USE_FIGURE8_TRACK, help="Disable multi-world Figure-8 track evaluations")
-    parser.add_argument("--use-figure8", dest="use_figure8", action="store_true", help="Enable multi-world Figure-8 track evaluations alongside Track 1 & 2")
     parser.add_argument("--sigma0", type=float, default=CMA_SIGMA0, help="Initial CMA-ES step size in normalized [0, 1] space")
     parser.add_argument("--active-genes", type=str, default="all", help="Gene subset to evolve: 'all', 'quick' (13 speed, steering and contact genes), 'flow' (16 track-flow + cornering genes), 'shield', or comma-separated list")
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to store checkpoint, history CSV, and best_planner_genome.json")
@@ -1046,7 +1039,6 @@ if __name__ == "__main__":
         use_best_genome=args.use_best_genome,
         seed_genome_file=args.seed_file,
         use_track2=args.use_track2,
-        use_figure8=args.use_figure8,
         sigma0=args.sigma0,
         active_genes=active_gene_list,
         save_dir=args.save_dir,

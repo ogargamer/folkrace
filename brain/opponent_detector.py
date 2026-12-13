@@ -1,8 +1,8 @@
 """
 Opponent detector: finds another moving robot ahead from the 16 ToF zones and the car's own motion.
 
-Built to never call a wall, pillar or sensor phantom an opponent, at the price of missing some real
-ones. "Not detected" therefore never means "nobody there", and a robot standing still is not reported.
+Built to hardly ever call a wall, pillar or sensor phantom an opponent, and then only for a moment, at the
+price of missing some real ones. "Not detected" therefore never means "nobody there", and a robot standing still is not reported.
 
 An object becomes an opponent only when it passes every test below:
   1. Both sensor pods, or several zones of one pod, see it at the same place, and no zone of either
@@ -27,6 +27,13 @@ a moment. It is dropped when it stops, when its old places stay solid or it no l
 (the track slid onto the wall), when zones see through it, or when it stays lost. While lost it is
 reported where it should be by now, but not as `sure`.
 
+Known walls (wall_strip.py): after about two laps the car knows how far the walls are at every place on the
+lap, and where pillars stand. An object well in front of them, while the rest of the view fits them, stands
+free: tests 4 and 5 count as passed for it, one zone is enough, and less movement proves it (OPP_FREE_*). It
+must still move and leave free places behind (tests 2 and 3), so a wrong wall alone never makes an opponent.
+A single zone at a constant distance is not enough for `sure`: that is how the tunnel phantom looks. While
+the place on the lap is not known or uncertain, everything works as without known walls.
+
 Overtaking should use `rival()` only.
 
 Frame: +X right, +Y forward, yaw counter-clockwise (as PoseTracker). Parameters: OPP_* in planner_config.py.
@@ -42,11 +49,15 @@ import numpy as np
 try:
     from . import planner_config as cfg
     from .tof_gap_scout import FRONT_TOF_SENSOR_RIG
+    from .wall_strip import WallStrip
 except ImportError:
     import planner_config as cfg
     from tof_gap_scout import FRONT_TOF_SENSOR_RIG
+    from wall_strip import WallStrip
 
 Pose = Tuple[float, float, float]
+# x, y, open space on both sides, stands out from the wall beside it, seen by both pods, free of the known walls, one zone only
+_Object = Tuple[float, float, bool, bool, bool, bool, bool]
 
 _OX = np.array([r[1] for r in FRONT_TOF_SENSOR_RIG])
 _OY = np.array([r[2] for r in FRONT_TOF_SENSOR_RIG])
@@ -57,6 +68,7 @@ _AHEAD_IDX = np.flatnonzero(_AHEAD).tolist()
 _RAYS = list(zip(_OX.tolist(), _OY.tolist(), _DX.tolist(), _DY.tolist(), np.arctan2(_DX, _DY).tolist()))
 _ZONE_STEP = 2.0 * math.sin(0.5 * (_RAYS[2][4] - _RAYS[1][4]))  # gap between two neighbouring zones, per metre of range
 _SIDE_RAD = math.radians(cfg.OPP_SIDE_ANGLE_DEG)
+_NO_RETURNS = [0.0] * 16
 _VIEW_RAD = max(abs(ray[4]) for ray in _RAYS)
 _BY_BEARING = sorted(range(16), key=lambda k: _RAYS[k][4])  # zones from left to right
 _RANK = {k: i for i, k in enumerate(_BY_BEARING)}
@@ -87,6 +99,8 @@ class _Track:
     alone: Deque[bool] = field(default_factory=deque)        # open space on both sides, per point
     stands_out: Deque[bool] = field(default_factory=deque)   # in front of the wall beside it, per point
     both: Deque[bool] = field(default_factory=deque)         # seen by both pods, per point
+    free: Deque[bool] = field(default_factory=deque)         # well in front of the wall known from earlier laps, per point
+    thin: Deque[bool] = field(default_factory=deque)         # seen by a single zone, per point
     t0: float = 0.0
     misses: int = 0
     passes: int = 0    # frames in a row that passed every test
@@ -103,6 +117,7 @@ class OpponentDetector:
     def __init__(self, enabled: bool = True):
         self.enabled = bool(enabled)
         self.opponents: List[Opponent] = []
+        self.strip = WallStrip()
         self.reset()
 
     def reset(self) -> None:
@@ -110,6 +125,8 @@ class OpponentDetector:
         self._next_id = 1
         self._t = 0.0
         self.opponents = []
+        self.strip.reset()
+        self._yaw: Optional[float] = None  # IMU heading while the walls around the car are known
         self.last_input: Optional[tuple] = None
 
     # ------------------------------------------------------------------ per frame
@@ -121,16 +138,24 @@ class OpponentDetector:
         dt: float,
         pitch_rad: float = 0.0,
         blocked: bool = False,
+        place: Optional[Tuple[float, float, float, float]] = None,
     ) -> List[Opponent]:
         """Takes one ToF frame (16 ranges in m, <= 0 = offline) and the pose it was measured at.
 
+        place: IMU yaw, place on the lap (m), its confidence and the lap length (0 = not learned) at that pose.
+            Without it, or while it is uncertain, the detector works from the current view alone.
         blocked: own motion cannot be trusted now (recovery, reversing), so start over.
         """
         self._t += dt
         self.opponents = []
-        self.last_input = (ranges, pose, v_est, dt, pitch_rad, blocked)  # for recorders
+        self.last_input = (ranges, pose, v_est, dt, pitch_rad, blocked, place)  # for recorders
         if not self.enabled:
             return self.opponents
+        self._yaw = None
+        if place is not None and cfg.OPP_USE_WALL_STRIP:
+            level = abs(pitch_rad) <= cfg.OPP_MAX_PITCH_RAD  # on slopes the returns are partly floor
+            if self.strip.update(ranges if level else _NO_RETURNS, pose, *place, usable=not blocked and v_est >= 0.0):
+                self._yaw = place[0]
         if blocked or v_est < 0.0:
             self._tracks.clear()
             return self.opponents
@@ -156,7 +181,8 @@ class OpponentDetector:
                 else:
                     opp = self._report(tr, tr.pts[-1][1], tr.pts[-1][2], pose, c, s) if self._judge(tr, c, s) else None
                     tr.passes = tr.passes + 1 if opp is not None else 0
-                    if tr.passes >= cfg.OPP_SURE_FRAMES and (tr.stands_out[-1] or self._crossed(tr)):
+                    enough = cfg.OPP_FREE_SURE_FRAMES if self._free(tr) else cfg.OPP_SURE_FRAMES
+                    if tr.passes >= enough and not self._phantom_like(tr) and (tr.stands_out[-1] or self._crossed(tr)):
                         opp.sure = tr.held = True
                         tr.doubt_s, tr.seen_t = 0.0, self._t
                 if opp is not None:
@@ -169,9 +195,13 @@ class OpponentDetector:
         were only walls; also for a robot that stands still."""
         return next((o for o in self.opponents if o.sure and not o.oncoming), None)  # sorted by distance
 
+    def _room(self, x: float, y: float) -> Optional[float]:
+        """How far this point stands in front of the wall known from earlier laps. None = not known."""
+        return None if self._yaw is None else self.strip.room(x, y, self._yaw)
+
     # ------------------------------------------------------------------ test 1
-    def _find_objects(self, r: np.ndarray) -> List[Tuple[float, float, bool, bool, bool]]:
-        """Groups near returns into objects: (x, y, open space on both sides, stands out from the wall).
+    def _find_objects(self, r: np.ndarray) -> List[_Object]:
+        """Groups near returns into objects.
 
         A return counts as the middle of its zone, so further away two neighbouring zones on the same robot
         are a whole zone step apart. Such a group must stand out from the wall.
@@ -184,8 +214,11 @@ class OpponentDetector:
                 x0, y0, dx, dy, _ = _RAYS[k]
                 pts.append((y0 + d * dy, x0 + d * dx, k, d))
         pts.sort()
-        out: List[Tuple[float, float, bool, bool, bool]] = []
-        while len(pts) >= 2:
+        out: List[_Object] = []
+        fewest = 2 if self._yaw is None else cfg.OPP_FREE_MIN_ZONES
+        if fewest < 2:  # a lone zone must stand free; room() is never more than this gap, so most need no closer look
+            in_front = self.strip.gap.tolist()
+        while len(pts) >= fewest:
             cy, cx, _, d1 = pts[0]
             near, beside = cfg.OPP_CLUSTER_RADIUS_M, _ZONE_STEP * d1 + cfg.OPP_CLUSTER_MARGIN_M
             for _ in range(2):
@@ -205,11 +238,17 @@ class OpponentDetector:
                 # Straight ahead both pods see it with up to six zones and the nearest return can be at its edge:
                 # collect again around the middle, or it splits in two halves
             pods = {p[2] < 8 for p in group}
-            if len(pods) == 2 or 0 < cfg.OPP_ONE_POD_MIN_ZONES <= len(group):
+            if len(group) == 1 and (fewest > 1 or in_front[group[0][2]] < cfg.OPP_ROOM_M):
+                pts.pop(0)
+                continue
+            room = self._room(cx, cy)
+            free = (room is not None and room >= cfg.OPP_ROOM_M and len(group) >= cfg.OPP_FREE_MIN_ZONES
+                    and self.strip.explains([p[2] for p in group]))
+            if free or len(pods) == 2 or 0 < cfg.OPP_ONE_POD_MIN_ZONES <= len(group):
                 seen_past, alone = self._look_around(rr, cx, cy)
-                stands = self._stands_out(rr, sorted(p[2] for p in group))
+                stands = free or self._stands_out(rr, sorted(p[2] for p in group))
                 if not seen_past and (stands or not wide):  # a wall also fills zones side by side
-                    out.append((cx, cy, alone, stands, len(pods) == 2))
+                    out.append((cx, cy, alone, stands, len(pods) == 2, free, len(group) < 2))
                     pts = [p for p in pts if p not in group]
                     continue
             pts.pop(0)
@@ -243,8 +282,8 @@ class OpponentDetector:
         return in_beam & (r > along + cfg.OPP_SEE_PAST_M)
 
     # ------------------------------------------------------------------ tracking
-    def _associate(self, objects: List[Tuple[float, float, bool, bool, bool]], pose: Pose, c: float, s: float) -> None:
-        world = [(pose[0] + c * x - s * y, pose[1] + s * x + c * y, math.hypot(x, y), alone, stands, both) for x, y, alone, stands, both in objects]
+    def _associate(self, objects: List[_Object], pose: Pose, c: float, s: float) -> None:
+        world = [(pose[0] + c * x - s * y, pose[1] + s * x + c * y, math.hypot(x, y), *seen) for x, y, *seen in objects]
         pairs = []
         for tr in self._tracks:  # returns of a followed object must not start a second track
             if tr.held:
@@ -255,7 +294,7 @@ class OpponentDetector:
                 continue
             t, x, y, _ = tr.pts[-1]
             ex, ey = x + tr.vx * (self._t - t), y + tr.vy * (self._t - t)
-            for wi, (wx, wy, _, _, _, _) in enumerate(world):
+            for wi, (wx, wy, *_) in enumerate(world):
                 d = math.hypot(wx - ex, wy - ey)
                 if d < cfg.OPP_GATE_M:
                     pairs.append((d, ti, wi))
@@ -277,19 +316,23 @@ class OpponentDetector:
                 self._add_point(tr, w)
                 self._tracks.append(tr)
 
-    def _add_point(self, tr: _Track, w: Tuple[float, float, float, bool, bool, bool]) -> None:
+    def _add_point(self, tr: _Track, w: Tuple[float, float, float, bool, bool, bool, bool, bool]) -> None:
         tr.misses = 0
         tr.pts.append((self._t, w[0], w[1], w[2]))
         tr.seen_through.append(0)
         tr.alone.append(w[3])
         tr.stands_out.append(w[4])
         tr.both.append(w[5])
+        tr.free.append(w[6])
+        tr.thin.append(w[7])
         while self._t - tr.pts[0][0] > cfg.OPP_WINDOW_S:
             tr.pts.popleft()
             tr.seen_through.popleft()
             tr.alone.popleft()
             tr.stands_out.popleft()
             tr.both.popleft()
+            tr.free.popleft()
+            tr.thin.popleft()
         if len(tr.pts) >= 4:
             tr.vx, tr.vy, tr.rms, tr.rate = self._fit(tr.pts)
 
@@ -334,17 +377,21 @@ class OpponentDetector:
     # ------------------------------------------------------------------ tests 2-4
     def _judge(self, tr: _Track, c: float, s: float) -> bool:
         n = len(tr.pts)
-        if n < cfg.OPP_MIN_POINTS or tr.misses > 0 or self._t - tr.pts[0][0] < cfg.OPP_MIN_TRACK_S:
+        free = self._free(tr)
+        points, seconds, metres = cfg.OPP_MIN_POINTS, cfg.OPP_MIN_TRACK_S, cfg.OPP_MIN_MOVED_M
+        if free:
+            points, seconds, metres = cfg.OPP_FREE_MIN_POINTS, cfg.OPP_FREE_MIN_TRACK_S, cfg.OPP_FREE_MIN_MOVED_M
+        if n < points or tr.misses > 0 or self._t - tr.pts[0][0] < seconds:
             return False
         vx, vy, rms, rate = tr.vx, tr.vy, tr.rms, tr.rate
         speed = math.hypot(vx, vy)
         moved = math.hypot(tr.pts[-1][1] - tr.pts[0][1], tr.pts[-1][2] - tr.pts[0][2])
-        if not cfg.OPP_MIN_SPEED_MPS <= speed <= cfg.OPP_MAX_SPEED_MPS or moved < cfg.OPP_MIN_MOVED_M or rms > cfg.OPP_MAX_FIT_ERR_M:
+        if not cfg.OPP_MIN_SPEED_MPS <= speed <= cfg.OPP_MAX_SPEED_MPS or moved < metres or rms > cfg.OPP_MAX_FIT_ERR_M:
             return False
         v_fwd = -s * vx + c * vy
         if v_fwd < 0.0 and speed < cfg.OPP_MIN_ONCOMING_MPS:  # a fixed thing when our speed reads too low
             return False
-        if sum(tr.alone) < cfg.OPP_MIN_ALONE_FRAC * n:
+        if not free and sum(tr.alone) < cfg.OPP_MIN_ALONE_FRAC * n:
             return False
         if abs(rate) < cfg.OPP_MIN_GAP_RATE_MPS and sum(tr.stands_out) < cfg.OPP_MIN_STANDS_FRAC * n:
             return False
@@ -392,8 +439,11 @@ class OpponentDetector:
         near = [h for h in hits if math.hypot(h[1] - nx, h[2] - ny) < cfg.OPP_HOLD_SIZE_M]
         px, py = sum(h[1] for h in near) / len(near), sum(h[2] for h in near) / len(near)
         tr.seen_t = self._t
-        stands = self._stands_out(rr, [h[3] for h in near])
-        self._add_point(tr, (pose[0] + c * px - s * py, pose[1] + s * px + c * py, math.hypot(px, py), True, stands, len({h[3] < 8 for h in near}) == 2))
+        room = self._room(px, py)
+        free = room is not None and room >= cfg.OPP_ROOM_M and self.strip.explains([h[3] for h in near])
+        stands = free or self._stands_out(rr, [h[3] for h in near])
+        both = len({h[3] < 8 for h in near}) == 2
+        self._add_point(tr, (pose[0] + c * px - s * py, pose[1] + s * px + c * py, math.hypot(px, py), True, stands, both, free, False))
 
     @staticmethod
     def _stands_out(rr: List[float], zones: List[int]) -> bool:
@@ -432,6 +482,16 @@ class OpponentDetector:
             sum(tr.both) >= cfg.OPP_MIN_BOTH_FRAC * len(tr.both) and tr.both[-1] and not self._stands_still(tr)
             and self._old_places_clear(tr, cfg.OPP_MIN_LEFT_POINTS, cfg.OPP_MIN_CLEAR_FRAC) is True
         )
+
+    @staticmethod
+    def _free(tr: _Track) -> bool:
+        """It was well in front of the known walls for most of its track."""
+        return sum(tr.free) >= cfg.OPP_MIN_FREE_FRAC * len(tr.free)
+
+    @staticmethod
+    def _phantom_like(tr: _Track) -> bool:
+        """Mostly a single zone, at a distance that hardly changes: so does the phantom in the bridge tunnel."""
+        return abs(tr.rate) < cfg.OPP_THIN_GAP_RATE_MPS and sum(tr.thin) > cfg.OPP_MAX_THIN_FRAC * len(tr.thin)
 
     def _stands_still(self, tr: _Track) -> bool:
         """Hardly moved lately. Shows within a few frames that the track jumped onto a wall corner, which

@@ -647,7 +647,8 @@ def test_regression_fixes():
     assert is_ww_unk is False, "unknown_mask band must block LOS sightline!"
 
     # R2: Single leaked breadcrumb (< 3) does NOT trip; cluster >= 3 DOES trip with circular mean
-    dog_cluster = BreadcrumbWatchdog(lookback_m=8.0, spacing_m=0.05, min_confirmed=3)
+    # duration_scale=1.0: the hand-placed points must stay inside the window however it is tuned
+    dog_cluster = BreadcrumbWatchdog(lookback_m=8.0, spacing_m=0.05, min_confirmed=3, duration_scale=1.0)
     for i in range(5):
         dog_cluster.add_point(10.0, 10.0 + i * 0.1, 0.0, 1.5, i * 0.05, state="DRIVE")
     dog_cluster.cumulative_dist_m = 5.0

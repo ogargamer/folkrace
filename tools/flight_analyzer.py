@@ -31,8 +31,12 @@ DOWNLOADS_DIR = Path.home() / "Downloads"
 RECORDINGS_DIR = ROOT_DIR / "data" / "recordings"
 AI_EXPORTS_DIR = ROOT_DIR / "data" / "ai_exports"
 
-if str(PI4_DIR) not in sys.path:
-    sys.path.insert(0, str(PI4_DIR))
+for _dir in (ROOT_DIR, PI4_DIR):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
+
+from brain.planner_config import TOF_MAX_RANGE_M  # noqa: E402
+from brain.vehicle_params import MAX_STEERING_RAD  # noqa: E402
 
 from debug_recorder import (  # noqa: E402
     AnomalyFlag,
@@ -70,6 +74,9 @@ TOF_SENSOR_NAMES = [s[0] for s in FRONT_TOF_SENSOR_RIG]
 _SEVERITY_RANK = {"CRITICAL": 0, "WARN": 1, "INFO": 2}
 _EMERGENCY_KEYWORDS = ("PIVOT", "REVERSE", "DECEL", "STUCK", "EMERGENCY")
 _IDLE_MODES = ("STOPPED", "STANDBY", "OFFLINE", "IDLE", "WARMUP", "PAUSED")
+# How far below the planner limit a value still counts as saturated
+_TOF_SAT_MARGIN_M = 0.01
+_STEER_SAT_MARGIN_DEG = 1.0
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -332,6 +339,10 @@ class FlightSession:
         self.schema_version = int(self.session_info.get("schema_version") or 1)
         self.git_commit = str(self.session_info.get("git_commit") or "")
         self.config = self.session_info.get("config") or {}
+        self.tof_sat_m = self._recorded_limit("TOF_MAX_RANGE_M", TOF_MAX_RANGE_M) - _TOF_SAT_MARGIN_M
+        self.steer_sat_deg = (
+            math.degrees(self._recorded_limit("MAX_STEERING_RAD", MAX_STEERING_RAD)) - _STEER_SAT_MARGIN_DEG
+        )
 
         self.frames: List[Dict[str, Any]] = []
         self.frame_index_by_id: Dict[int, int] = {}
@@ -341,6 +352,11 @@ class FlightSession:
         self._load_frames()
         self._build_arrays()
         self._build_timelines()
+
+    def _recorded_limit(self, name: str, current: float) -> float:
+        """A planner limit as the recording was driven; today's value if the recording did not store it."""
+        recorded = self.config.get("planner_config") or {}
+        return _safe_float(recorded.get(name), current)
 
     def _load_frames(self):
         conn = _open_sqlite_ro(self.db_path)
@@ -805,7 +821,7 @@ class FlightSession:
             # 3. Steering tracking, saturation, oscillation
             str_err = self.steer_act[drv] - self.steer_cmd[drv]
             str_rmse = float(np.sqrt(np.mean(str_err ** 2)))
-            sat_pct = float(np.mean(np.abs(self.steer_cmd[drv]) >= 28.0) * 100.0)
+            sat_pct = float(np.mean(np.abs(self.steer_cmd[drv]) >= self.steer_sat_deg) * 100.0)
             # Count rapid sign flips across +-5 deg
             drv_steer = self.steer_cmd[drv]
             signs = np.where(drv_steer > 5.0, 1, np.where(drv_steer < -5.0, -1, 0))
@@ -818,7 +834,7 @@ class FlightSession:
                     "severity": "WARN" if str_rmse <= 10.0 else "CRITICAL",
                     "category": "STEERING",
                     "code": "STEERING_STRESS",
-                    "title": f"Steering error/saturation (RMSE {str_rmse:.1f} deg, {sat_pct:.1f}% saturated >=28 deg)",
+                    "title": f"Steering error/saturation (RMSE {str_rmse:.1f} deg, {sat_pct:.1f}% saturated >={self.steer_sat_deg:.1f} deg)",
                     "evidence": f"Large steering sign reversals (+/-5 deg): {flips} (~{flip_hz:.2f}/s over {drv_s:.1f}s driving).",
                     "sample_frames": [],
                 })
@@ -875,7 +891,7 @@ class FlightSession:
         if n_act > 0:
             tof_act = self.tof_ranges_raw[active]
             zero_pcts = np.mean(tof_act <= 0.001, axis=0) * 100.0
-            sat_pcts = np.mean(tof_act >= 1.79, axis=0) * 100.0
+            sat_pcts = np.mean(tof_act >= self.tof_sat_m, axis=0) * 100.0
             dead_chs = [(i, TOF_SENSOR_NAMES[i], float(zero_pcts[i])) for i in range(16) if zero_pcts[i] > 20.0]
             sat_chs = [(i, TOF_SENSOR_NAMES[i], float(sat_pcts[i])) for i in range(16) if sat_pcts[i] > 98.0]
             if dead_chs:
@@ -894,7 +910,7 @@ class FlightSession:
                     "severity": "INFO",
                     "category": "SENSORS",
                     "code": "TOF_SATURATED_CHANNELS",
-                    "title": f"{len(sat_chs)} ToF channel(s) saturated >=1.79m (>98% of active frames)",
+                    "title": f"{len(sat_chs)} ToF channel(s) saturated >={self.tof_sat_m:.2f}m (>98% of active frames)",
                     "evidence": desc,
                     "sample_frames": [],
                 })
@@ -1248,7 +1264,7 @@ class FlightSession:
                 "median": round(float(np.median(ch)), 3),
                 "max": round(float(np.max(ch)), 3),
                 "zero_pct": round(float(np.mean(ch <= 0.001) * 100.0), 1),
-                "sat_pct": round(float(np.mean(ch >= 1.79) * 100.0), 1),
+                "sat_pct": round(float(np.mean(ch >= self.tof_sat_m) * 100.0), 1),
             })
 
         return {

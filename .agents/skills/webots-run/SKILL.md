@@ -10,7 +10,9 @@ description: Run and automate Webots simulations on Windows in the background wi
 ### Automated runs: background, no window
 Webots has no headless mode, and `--minimize` still shows its windows. `tools/webots_background.py` starts it on a separate, never-shown Windows desktop instead. Use it for every run the user did not ask to watch:
 
-- **Ready-made runners** (already in the background): `tools/run_webots_traction_tests.py`, `tools/run_webots_wrong_way_tests.py`, `tools/run_webots_shield_tests.py`, `tools/run_webots_opponent_tests.py` (opponent detector: found, missed and false; `--replay` rescores the last recordings without Webots), `tools/benchmark_track_flow.py`, and the GA (`ga_evaluator.py`).
+- **What to run**: follow `.agents/rules/testing.md`. Most changes need one test or none, not the whole set.
+- **Ready-made runners** (already in the background): `tools/run_webots_traction_tests.py`, `tools/run_webots_wrong_way_tests.py`, `tools/run_webots_shield_tests.py`, `tools/run_webots_opponent_tests.py` (opponent detector: found, missed and false; `--replay` rescores the last recordings without Webots, `--compare` prints one line per set of settings, `--walls` checks the learned walls, `--logs` does the comparison on the real `.flog` runs), `tools/benchmark_track_flow.py`, and the GA (`ga_evaluator.py`).
+- **Track**: all of them drive `track_main.wbt` (bridge, underpass, curves both ways, U-turns) or `track_main_rivals.wbt`; only the W tests use `test_wrong_way.wbt`. Do not add worlds for new tests. To change the track, run `python tools/import_track.py <Track Studio export.wbt>`. A world without its own line in `LAP_LINES` (`tof_path_planner.py`) is measured on the main track.
 - **New script**:
   ```python
   from webots_background import BACKGROUND_FLAGS, WEBOTS_BIN, popen_background

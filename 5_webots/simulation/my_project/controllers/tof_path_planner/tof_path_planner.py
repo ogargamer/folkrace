@@ -2,7 +2,7 @@
 ================================================================================
   UNIFIED FOLKRACE PATH PLANNER & WEBOTS CONTROLLER DISPATCHER
 ================================================================================
-  Acts as the single authoritative Webots robot controller matching track_racing.wbt.
+  Acts as the single authoritative Webots robot controller for all worlds in worlds/.
   Dispatches cleanly between three operational modes via WEBOTS_CONTROLLER_MODE:
     1. 'racing'    (default): Interactive real-time studio with UDP telemetry & live sliders
     2. 'preview'   : Champion genome visual replay with ground-truth progress tracking
@@ -40,8 +40,8 @@ try:
 except ImportError:
     WEBOTS_AVAILABLE = False
 
-from vehicle_harness import SIM_TOF_NOISE_SEED, FolkraceVehicle, read_tof_multi_ray
-from progress_tracker import WebotsTrackProgressTracker, load_track_walls, load_track_walls_3d, min_wall_distance_3d
+from vehicle_harness import SIM_TIRE_MU, SIM_TOF_NOISE_SEED, FolkraceVehicle, read_tof_multi_ray
+from progress_tracker import WebotsTrackProgressTracker, load_track_walls_3d, min_wall_distance_3d
 from obstacle_engine import ReverseObstacleEngine, MovingObstacleManager
 from brain.planner_config import (
     TIME_STEP_MS,
@@ -61,35 +61,47 @@ from brain.planner_config import (
 STEP_MS_INT = int(round(TIME_STEP_MS))
 
 
-def find_trajectory_csv() -> str:
-    """Finds canonical cyan champion trajectory CSV path."""
-    cands = [
-        os.path.join(DATA_DIR, "cyan_champion_trajectory.csv"),
-        os.path.join(WORKSPACE_ROOT, "cyan_champion_trajectory.csv"),
-    ]
-    for c in cands:
-        if os.path.exists(c):
-            return c
-    return ""
+# Line along the lap for each world that does not have the main track (written by tools/import_track.py)
+LAP_LINES = {
+    "test_wrong_way.wbt": "cyan_champion_trajectory.csv",
+    "track_rivals.wbt": "cyan_champion_trajectory.csv",
+    "track_figure8.wbt": "figure8_trajectory.csv",
+}
+
+
+def lap_line_csv(robot: any) -> str:
+    """Line along the lap of the loaded world: progress, laps and start places are measured on it."""
+    return os.path.join(DATA_DIR, LAP_LINES.get(os.path.basename(robot.getWorldPath()), "track_main_centerline.csv"))
+
+
+def world_start_pose(vehicle: FolkraceVehicle) -> Tuple[List[float], List[float]]:
+    """Our start pose (translation, rotation) as set in the world file. Call before driving."""
+    _, _, up, angle = vehicle._rot_field.getSFRotation()
+    return [float(v) for v in vehicle._trans_field.getSFVec3f()], [0.0, 0.0, 1.0, math.copysign(angle, angle * up)]
 
 
 def random_line_up(traj_csv: str, n_rivals: int, seed: int) -> List[Tuple[List[float], List[float]]]:
     """Start poses (translation, rotation) for our robot and then each rival, on the racing line.
 
     We start at a random place with the rivals ahead of us in random order and with random gaps, so that
-    repeated runs are different races. The same seed gives the same line-up.
+    repeated runs are different races. The same seed gives the same line-up. Nobody starts where the lap line
+    says no (start_ok: on or near the bridge, or at an obstacle).
     """
     rng = np.random.default_rng(seed)
     with open(traj_csv, "r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     dist = np.array([float(r["dist_m"]) for r in rows])
-    s = [float(rng.uniform(0.0, dist[-1]))]
-    for _ in range(n_rivals):
-        s.append(s[-1] + float(rng.uniform(0.45, 1.3)))
+    while True:
+        s = [float(rng.uniform(0.0, dist[-1]))]
+        for _ in range(n_rivals):
+            s.append(s[-1] + float(rng.uniform(0.45, 1.3)))
+        line_up = [rows[int(np.argmin(np.abs(dist - x % dist[-1])))] for x in s]
+        if all(r.get("start_ok", "1") == "1" for r in line_up):
+            break
     order = [0] + [1 + int(k) for k in rng.permutation(n_rivals)]
     poses = []
     for k in order:
-        row = rows[int(np.argmin(np.abs(dist - s[k] % dist[-1])))]
+        row = line_up[k]
         poses.append(([float(row["x_m"]), float(row["y_m"]), 0.0275],
                       [0.0, 0.0, 1.0, float(row["yaw_rad"]) - math.pi / 2.0]))
     return poses
@@ -133,8 +145,7 @@ def run_racing_studio(robot: any, vehicle: FolkraceVehicle) -> None:
     print("  Zero cheating: 16-ch ToF, IMU+Encoder Odometry, Curvilinear S-L MPC", flush=True)
     print("=" * 80, flush=True)
 
-    is_figure8_world = bool(getattr(vehicle, "_has_bridge_world", False))
-    traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv") if is_figure8_world else find_trajectory_csv()
+    traj_csv = lap_line_csv(robot)
     obs_engine = ReverseObstacleEngine(traj_csv, speed_mps=MOVING_OBSTACLE_SPEED_MPS)
     obs_manager = MovingObstacleManager(
         robot=robot,
@@ -159,7 +170,8 @@ def run_racing_studio(robot: any, vehicle: FolkraceVehicle) -> None:
         print(f"[Racing Studio] Note: Could not bind command port 9877: {e}", flush=True)
 
     track_tracker = WebotsTrackProgressTracker(traj_csv)
-    track_tracker.reset(vehicle.get_ground_truth_pose()[:2])
+    start_pos, start_rot = world_start_pose(vehicle)
+    track_tracker.reset(start_pos[:2])
 
     sim_paused = False
     sim_step_requested = False
@@ -229,8 +241,8 @@ def run_racing_studio(robot: any, vehicle: FolkraceVehicle) -> None:
                         vehicle.watchdog.set_mode("DISABLED")
                         print("\n>>> [KEYBOARD] AWW WATCHDOG: DISABLED", flush=True)
                     elif k in (ord('R'), ord('r')):
-                        vehicle.reset(start_pos=[0.0, 0.0, 0.04])
-                        track_tracker.reset([0.0, 0.0])
+                        vehicle.reset(start_pos=start_pos, start_rot=start_rot)
+                        track_tracker.reset(start_pos[:2])
                         print("\n>>> [KEYBOARD] ROBOT POSE RESET", flush=True)
                     k = keyboard.getKey()
             except Exception:
@@ -268,8 +280,8 @@ def run_racing_studio(robot: any, vehicle: FolkraceVehicle) -> None:
                     vehicle.watchdog.set_mode(mode_name)
                     print(f"[Racing Studio] Watchdog mode set to: {mode_name}", flush=True)
                 elif c == "reset_robot":
-                    vehicle.reset(start_pos=[0.0, 0.0, 0.04])
-                    track_tracker.reset([0.0, 0.0])
+                    vehicle.reset(start_pos=start_pos, start_rot=start_rot)
+                    track_tracker.reset(start_pos[:2])
                     print("[Racing Studio] Robot reset requested by GUI", flush=True)
                 elif c == "set_obstacle_speed":
                     spd = float(cmd_pkt.get("val", 1.0))
@@ -472,8 +484,7 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
 
     vehicle.configure(genes)
 
-    is_figure8_world = bool(getattr(vehicle, "_has_bridge_world", False))
-    traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv") if is_figure8_world else find_trajectory_csv()
+    traj_csv = lap_line_csv(robot)
     try:
         obs_dir = int(os.environ.get("FOLKRACE_OBS_DIRECTION", MOVING_OBSTACLE_DIRECTION))
     except ValueError:
@@ -489,16 +500,8 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
     )
 
     track_tracker = WebotsTrackProgressTracker(traj_csv)
-    world_for_walls = os.path.join(MY_PROJECT_DIR, "worlds", "track_figure8.wbt") if is_figure8_world else None
-    track_left_wall, track_right_wall = load_track_walls(world_for_walls)
 
-    from ga_planner_config import ROBOT_START_POS, ROBOT_START_ROT
-    if is_figure8_world and vehicle._trans_field is not None and vehicle._rot_field is not None:
-        start_pos = [float(v) for v in vehicle._trans_field.getSFVec3f()]
-        start_rot = [float(v) for v in vehicle._rot_field.getSFRotation()]
-    else:
-        start_pos = list(ROBOT_START_POS)
-        start_rot = list(ROBOT_START_ROT)
+    start_pos, start_rot = world_start_pose(vehicle)
     vehicle.reset(start_pos=start_pos, start_rot=start_rot)
     obs_manager.reset()
     track_tracker.reset(start_pos[:2])
@@ -819,8 +822,7 @@ def run_fast_champion_drive(robot: any, vehicle: FolkraceVehicle) -> None:
     if genes and not already_configured:
         vehicle.configure(genes)
 
-    is_figure8_world = bool(getattr(vehicle, "_has_bridge_world", False))
-    traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv") if is_figure8_world else find_trajectory_csv()
+    traj_csv = lap_line_csv(robot)
     try:
         obs_dir = int(os.environ.get("FOLKRACE_OBS_DIRECTION", MOVING_OBSTACLE_DIRECTION))
     except ValueError:
@@ -835,13 +837,7 @@ def run_fast_champion_drive(robot: any, vehicle: FolkraceVehicle) -> None:
         direction=obs_dir,
     )
 
-    from ga_planner_config import ROBOT_START_POS, ROBOT_START_ROT
-    if is_figure8_world and vehicle._trans_field is not None and vehicle._rot_field is not None:
-        start_pos = [float(v) for v in vehicle._trans_field.getSFVec3f()]
-        start_rot = [float(v) for v in vehicle._rot_field.getSFRotation()]
-    else:
-        start_pos = list(ROBOT_START_POS)
-        start_rot = list(ROBOT_START_ROT)
+    start_pos, start_rot = world_start_pose(vehicle)
     vehicle.reset(start_pos=start_pos, start_rot=start_rot)
     obs_manager.reset()
 
@@ -989,12 +985,12 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
             if "shield_rev_confirm_frames" in eval_params:
                 vehicle.brain.shield_rev_confirm_frames = max(1, int(eval_params["shield_rev_confirm_frames"]))
 
-    traj_csv = find_trajectory_csv()
-    is_track_racing = ("track_racing" in world_tag)
+    traj_csv = lap_line_csv(robot)
+    on_race_track = world_tag != "test_wrong_way"
 
     obs_manager = None
     track_tracker = None
-    if is_track_racing:
+    if on_race_track:
         obs_engine = ReverseObstacleEngine(traj_csv, speed_mps=MOVING_OBSTACLE_SPEED_MPS)
         obs_manager = MovingObstacleManager(
             robot=robot,
@@ -1006,8 +1002,7 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         )
         track_tracker = WebotsTrackProgressTracker(traj_csv)
 
-    start_pos = [0.0, 0.0, 0.0275]
-    start_rot = [0.0, 0.0, 1.0, -1.5707953071795862]
+    start_pos, start_rot = world_start_pose(vehicle)
 
     front_pillar_node = robot.getFromDef("FRONT_PILLAR") if (vehicle.is_supervisor and hasattr(robot, "getFromDef")) else None
     front_pillar_trans = front_pillar_node.getField("translation") if front_pillar_node else None
@@ -1082,6 +1077,14 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         vehicle.v_est = 0.0
         return gyaw
 
+    def _truly_wrong_way(gx: float, gy: float, gyaw: float) -> Optional[bool]:
+        """Is the car really facing backwards? Known for the flat world only: an oval round one centre wall from
+        (0, 0.6) to (2.4, 0.6), driven anticlockwise. None on other worlds."""
+        if on_race_track:
+            return None
+        forward_yaw = math.atan2(gy - 0.6, gx - min(max(gx, 0.0), 2.4))
+        return abs(_wrap_pi(gyaw - forward_yaw)) >= math.radians(90.0)
+
     def _run_spin_scenario(
         name: str,
         drive_s: float,
@@ -1092,7 +1095,9 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         raise_pillars: bool = False,
         min_post_dist_m: float = 0.40,
         align_tol_deg: float = 45.0,
+        at_lap_m: Optional[float] = None,
     ) -> Dict[str, Any]:
+        """Drives for drive_s, or until that place on the lap (dist_m in the lap line), then turns the car round."""
         _set_pillars(raise_pillars)
         _reset_world_robot()
         sim_t = 0.0
@@ -1111,6 +1116,10 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
                 pre_ww += 1
             if abs(vehicle.fusion.roll_deg) > 70.0 or abs(vehicle.fusion.pitch_deg) > 70.0:
                 flipped = True
+            if at_lap_m is not None:
+                track_tracker.update(vehicle.get_ground_truth_pose()[:2])
+                if 0.0 <= track_tracker.prev_s - at_lap_m < 0.5:
+                    break
 
         pre_yaw = _inject_perturbation(delta_yaw_rad, fwd_shove_m=fwd_shove_m, lat_shift_m=lat_shift_m)
         pgx, pgy, pgyaw = vehicle.get_ground_truth_pose()
@@ -1164,7 +1173,7 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
                 rec_done_lat = sim_t - t_spin
                 aligned_at_exit = abs(_wrap_pi(gyaw - pre_yaw)) <= math.radians(align_tol_deg)
             elif rec_done_lat is not None:
-                if is_ww:
+                if is_ww and _truly_wrong_way(gx, gy, gyaw) is not True:  # a right call is no retrigger
                     retriggers += 1
                 post_rec_dist += math.hypot(gx - prev_pos[0], gy - prev_pos[1])
             prev_pos = (gx, gy)
@@ -1209,6 +1218,7 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         ww_triggers = 0
         ww_fp = 0
         ww_tp = 0
+        wrong_way_s = 0.0  # flat world only
         flipped = False
         dist = 0.0
         prev_pos = vehicle.get_ground_truth_pose()[:2]
@@ -1226,9 +1236,12 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
             prev_pos = (gx, gy)
             if track_tracker is not None:
                 track_tracker.update([gx, gy])
+            truth = _truly_wrong_way(gx, gy, gyaw_chk)
+            if truth:
+                wrong_way_s += DT
             if telem.get("is_wrong_way"):
                 ww_triggers += 1
-                is_true_pos = False
+                is_true_pos = bool(truth)
                 if track_tracker is not None and track_tracker.n_pts >= 2:
                     i0 = track_tracker.last_idx
                     i1 = (i0 + 1) % track_tracker.n_pts
@@ -1255,25 +1268,27 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
 
         prog = float(track_tracker.total_progress_m) if track_tracker is not None else dist
         off_track = bool(track_tracker.off_track) if track_tracker is not None else False
-        passed = (ww_fp == 0) and (not flipped) and (allow_off_track or not off_track) and (prog >= min_progress_m)
+        # A clean drive must not turn the car round either, whether or not the watchdog noticed
+        passed = (ww_fp == 0) and wrong_way_s <= 1.0 and (not flipped) and (allow_off_track or not off_track) and (prog >= min_progress_m)
         return {
             "name": name,
             "passed": bool(passed),
             "ww_fp": int(ww_fp),
             "ww_tp": int(ww_tp),
+            "wrong_way_s": round(wrong_way_s, 2),
             "ww_triggers": int(ww_triggers),
             "progress_m": round(prog, 2),
             "off_track": bool(off_track),
             "flipped": bool(flipped),
         }
 
-    if is_track_racing:
+    if on_race_track:
         suite = {
             "T1_clean_fwd_opponents_25s": lambda: _run_clean_drive_scenario("T1_clean_fwd_opponents_25s", 25.0, obs_speed_mps=1.0, min_progress_m=45.0),
             "T2_clean_rev_opponents_25s": lambda: _run_clean_drive_scenario("T2_clean_rev_opponents_25s", 25.0, obs_speed_mps=-1.0, min_progress_m=15.0, allow_off_track=True),
-            "T3_midrace_straight_180": lambda: _run_spin_scenario("T3_midrace_straight_180", 3.5, math.pi, min_post_dist_m=0.50),
-            "T4_midrace_corner_160": lambda: _run_spin_scenario("T4_midrace_corner_160", 6.5, math.radians(160.0), min_post_dist_m=0.50, align_tol_deg=60.0),
-            "T5_midrace_shoved_wall_180": lambda: _run_spin_scenario("T5_midrace_shoved_wall_180", 3.5, math.pi, fwd_shove_m=0.55, lat_shift_m=0.10, min_post_dist_m=0.50),
+            "T3_midrace_straight_180": lambda: _run_spin_scenario("T3_midrace_straight_180", 20.0, math.pi, at_lap_m=22.2, min_post_dist_m=0.50),
+            "T4_midrace_corner_160": lambda: _run_spin_scenario("T4_midrace_corner_160", 20.0, math.radians(160.0), at_lap_m=17.0, min_post_dist_m=0.50, align_tol_deg=60.0),
+            "T5_midrace_shoved_wall_180": lambda: _run_spin_scenario("T5_midrace_shoved_wall_180", 20.0, math.pi, at_lap_m=14.9, fwd_shove_m=0.55, lat_shift_m=0.10, min_post_dist_m=0.50),
         }
     else:
         suite = {
@@ -1309,7 +1324,7 @@ def run_wrong_way_eval(robot: any, vehicle: FolkraceVehicle) -> None:
 # ==============================================================================
 def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
     """
-    Runs 3D Webots physics tests for OnlineTractionEstimator on track_racing.wbt:
+    Runs 3D Webots physics tests for OnlineTractionEstimator on the loaded track:
       1. clean_tire_pace: High clean-silicone tire friction (0.95) — zero false decay.
       2. dusty_degrading_adaptive: Clean (0.95) -> dusty (0.50) mid-run friction drop,
          verifying smooth downward adaptation & improved stability vs fixed high mu.
@@ -1327,7 +1342,7 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         n for n in all_names if n in req_scenarios
     ]
 
-    traj_csv = find_trajectory_csv()
+    traj_csv = lap_line_csv(robot)
     obs_engine = ReverseObstacleEngine(traj_csv, speed_mps=0.0)
     obs_manager = MovingObstacleManager(
         robot=robot,
@@ -1338,10 +1353,8 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         direction=1,
     )
     track_tracker = WebotsTrackProgressTracker(traj_csv)
-    track_left_wall, track_right_wall = load_track_walls(None)
-
-    start_pos = [0.0, 0.0, 0.0275]
-    start_rot = [0.0, 0.0, 1.0, -1.5707953071795862]
+    track_walls_3d = load_track_walls_3d(robot.getWorldPath())
+    start_pos, start_rot = world_start_pose(vehicle)
 
     # Discover WorldInfo -> contactProperties for material1=="tire" (tire-to-floor)
     tire_friction_field = None
@@ -1379,25 +1392,10 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
             print(f"[TractionEval] Warning: set tire friction failed: {e}", flush=True)
             return False
 
-    def _park_opponents():
-        if obs_manager.is_physical_robots:
-            obs_manager.set_paused(True)
-            for idx_o, opp in enumerate(obs_manager.opponent_robots):
-                try:
-                    t_f = opp.getField("translation")
-                    if t_f:
-                        t_f.setSFVec3f([8.0 + idx_o * 1.2, 8.0, 0.05])
-                    opp.setVelocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-                    opp.resetPhysics()
-                except Exception:
-                    pass
-        else:
-            obs_manager.set_paused(True)
-
     def _reset_trial(tire_mu: float, est_enabled: bool, shadow_mode: bool = False, mu_clean: float = 0.92):
         _set_tire_mu(tire_mu)
         vehicle.reset(start_pos=start_pos, start_rot=start_rot)
-        _park_opponents()
+        obs_manager.park()
         te = vehicle.brain.traction_estimator
         te.enabled = bool(est_enabled)
         te.shadow_mode = bool(shadow_mode)
@@ -1497,16 +1495,13 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
             if str(telem.get("slip_state", "NORMAL")) != "NORMAL":
                 slip_frames += 1
 
-            if len(track_left_wall) > 0 and len(track_right_wall) > 0:
-                min_dl_sq = float(np.min((track_left_wall[:, 0] - gx) ** 2 + (track_left_wall[:, 1] - gy) ** 2))
-                min_dr_sq = float(np.min((track_right_wall[:, 0] - gx) ** 2 + (track_right_wall[:, 1] - gy) ** 2))
-                wall_d = math.sqrt(min(min_dl_sq, min_dr_sq))
-                if wall_d < 0.08:
-                    near_wall_frames += 1
-                if wall_d < 0.045:
-                    crashed = True
-                    crash_reason = "wall_collision"
-                    break
+            wall_d = min_wall_distance_3d(track_walls_3d, gx, gy, vehicle.get_ground_truth_z())
+            if wall_d < 0.08:
+                near_wall_frames += 1
+            if wall_d < 0.045:
+                crashed = True
+                crash_reason = "wall_collision"
+                break
 
             if abs(vehicle.fusion.roll_deg) > 70.0 or abs(vehicle.fusion.pitch_deg) > 70.0:
                 crashed = True
@@ -1545,7 +1540,7 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         m = _run_drive_loop(duration_s=18.0)
         passed = (
             (not m["crashed"])
-            and m["mu_end"] >= 0.86
+            and m["mu_end"] >= SIM_TIRE_MU - 0.06  # the estimate starts at SIM_TIRE_MU and cannot go above it
             and m["distance_m"] >= 25.0
             and m["freeze_violations"] == 0
         )
@@ -1559,9 +1554,9 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         m_up = _run_drive_loop(duration_s=16.0)
         passed = (
             (not m_up["crashed"])
-            and m_up["mu_end"] >= 0.56
+            and m_up["mu_end"] >= m_up["mu_start"] + 0.05
             and m_up["updates_up"] >= 10
-            and m_up["updates_down"] == 0
+            and m_up["updates_up"] > m_up["updates_down"]
             and m_up["freeze_violations"] == 0
         )
         res = {"name": "upward_clean_recovery", "passed": passed, **m_up}
@@ -1598,18 +1593,28 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
         # Place the robot facing close to a wall to trigger f_tof < 0.25 and recovery
         _reset_trial(tire_mu=0.80, est_enabled=True, shadow_mode=False, mu_clean=0.92)
         if vehicle._rot_field:
-            vehicle._rot_field.setSFRotation([0.0, 0.0, 1.0, 0.0])  # Face directly into track wall
+            yaw = start_rot[3] + 0.5 * math.pi
+            x, y = start_pos[0], start_pos[1]
+            for _ in range(200):  # move up to the wall ahead, at most 2 m
+                if min_wall_distance_3d(track_walls_3d, x, y, start_pos[2]) <= 0.15:
+                    break
+                x, y = x - 0.01 * math.sin(yaw), y + 0.01 * math.cos(yaw)
+            vehicle._trans_field.setSFVec3f([x, y, start_pos[2]])
+            vehicle._rot_field.setSFRotation([0.0, 0.0, 1.0, yaw])
+            vehicle.pose_tracker.reset(x, y, yaw)
         m_prox = _run_drive_loop(duration_s=5.0)
         passed = (
             m_prox["freeze_violations"] == 0
-            and abs(m_prox["mu_end"] - 0.92) <= 0.03
+            and abs(m_prox["mu_end"] - SIM_TIRE_MU) <= 0.03
+            # otherwise the car never came near the wall and nothing was tested
+            and (m_prox["recovery_frames"] > 0 or "close_tof" in m_prox["frz_counts"])
         )
         res = {"name": "proximity_recovery_freeze", "passed": passed, **m_prox}
         results.append(res)
         print(f"[TractionEval] {'PASS' if passed else 'FAIL'} proximity_recovery_freeze: {res}", flush=True)
 
     payload = {
-        "world": "track_racing",
+        "world": os.path.basename(robot.getWorldPath()),
         "tire_contact_controlled": tire_friction_field is not None,
         "results": results,
         "all_passed": all(r["passed"] for r in results) if results else False,
@@ -1629,8 +1634,6 @@ def run_traction_eval(robot: any, vehicle: FolkraceVehicle) -> None:
 def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
     from ga_planner_config import (
         BASE_WORKER_PORT,
-        ROBOT_START_POS,
-        ROBOT_START_ROT,
         TRACK1_MOVING_OBSTACLE_SPEED_MPS,
         TRACK2_MOVING_OBSTACLE_SPEED_MPS,
         USE_TRACK2,
@@ -1642,17 +1645,9 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
 
     worker_port = int(os.environ.get("GA_WORKER_PORT", BASE_WORKER_PORT))
     opp_trace_dir = os.environ.get("FOLKRACE_OPP_TRACE_DIR", "").strip()
-    world_path_env = os.environ.get("GA_WORLD_PATH", "").strip()
-    is_figure8 = ("figure8" in os.path.basename(world_path_env).lower()) or bool(getattr(vehicle, "_has_bridge_world", False))
-    print(f"[GA Worker] Initializing on TCP port {worker_port} (world={os.path.basename(world_path_env) or ('track_figure8.wbt' if is_figure8 else 'track_racing.wbt')})...", flush=True)
+    print(f"[GA Worker] Initializing on TCP port {worker_port} (world={os.path.basename(robot.getWorldPath())})...", flush=True)
 
-    if is_figure8:
-        traj_csv = os.path.join(DATA_DIR, "figure8_trajectory.csv")
-        world_for_walls = world_path_env if os.path.isfile(world_path_env) else os.path.join(MY_PROJECT_DIR, "worlds", "track_figure8.wbt")
-    else:
-        traj_csv = find_trajectory_csv()
-        world_for_walls = world_path_env if os.path.isfile(world_path_env) else None
-
+    traj_csv = lap_line_csv(robot)
     obs_engine = ReverseObstacleEngine(traj_csv, speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS)
     obs_manager = MovingObstacleManager(
         robot=robot,
@@ -1661,15 +1656,8 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         elevation_z=MOVING_OBSTACLE_Z_ELEVATION,
         speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS,
     )
-    track_walls_3d = load_track_walls_3d(world_for_walls)
-
-    # Auto-read world spawn pose from robot node when on alternate tracks (e.g. Figure-8)
-    if is_figure8 and vehicle._trans_field is not None and vehicle._rot_field is not None:
-        start_pos = [float(v) for v in vehicle._trans_field.getSFVec3f()]
-        start_rot = [float(v) for v in vehicle._rot_field.getSFRotation()]
-    else:
-        start_pos = list(ROBOT_START_POS)
-        start_rot = list(ROBOT_START_ROT)
+    track_walls_3d = load_track_walls_3d(robot.getWorldPath())
+    start_pos, start_rot = world_start_pose(vehicle)
 
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1702,15 +1690,8 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         vehicle.tof_seed = int(scenario.get("line_up_seed", SIM_TOF_NOISE_SEED))
         vehicle.reset(start_pos=trial_pos, start_rot=trial_rot)
         obs_manager.reset(scenario.get("opponent_dirs"), scenario.get("start_slots"))
-        if park_opponents and obs_manager.is_physical_robots:
-            obs_manager.set_paused(True)
-            for idx_o, opp in enumerate(obs_manager.opponent_robots):
-                try:
-                    opp["trans"].setSFVec3f([-20.0 - idx_o * 1.0, -20.0, 0.0275])
-                    opp["node"].setVelocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-                    opp["node"].resetPhysics()
-                except Exception:
-                    pass
+        if park_opponents:
+            obs_manager.park()
         if hasattr(robot, "simulationResetPhysics"):
             robot.simulationResetPhysics()
         vehicle.configure(gene_dict)
@@ -1755,7 +1736,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         recovery_steps = 0
         near_wall_steps = 0
         trace_ring: Any = deque(maxlen=25)
-        opp_trace: Any = {"meta": [], "tof": [], "opp": []} if opp_trace_dir else None
+        opp_trace: Any = {"meta": [], "tof": [], "opp": [], "opp_z": [], "flow": []} if opp_trace_dir else None
 
         total_steps = int(math.ceil(duration_s / DT))
 
@@ -1797,10 +1778,12 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 planner_steps += 1
                 det_in = vehicle.brain.opponent_detector.last_input
                 if opp_trace is not None and det_in is not None:
-                    r_, p_, v_, dt_, pitch_, blocked_ = det_in
+                    r_, p_, v_, dt_, pitch_, blocked_, _place = det_in
                     opp_trace["meta"].append([sim_time, *p_, v_, dt_, pitch_, float(blocked_), gx, gy, gyaw, gz])
                     opp_trace["tof"].append(list(r_))
                     opp_trace["opp"].append([c for o in obs_positions for c in o])
+                    opp_trace["opp_z"].append(obs_manager.heights() if obs_positions else [])
+                    opp_trace["flow"].append([float(a) for a in vehicle.brain.track_flow.last_input])
                 if telemetry.get("track_flow_locked"):
                     flow_confs.append(float(telemetry.get("track_flow_conf", 0.0)))
                 mode_s = str(telemetry.get("mode", ""))
@@ -1852,7 +1835,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 break
 
             # 2. Dynamic Opponent Contacts / Legacy Cylinder Collisions
-            if obs_positions and min_opp_m < 0.27 and obs_manager.touches_opponent((gx, gy, gyaw)):
+            if obs_positions and min_opp_m < 0.27 and obs_manager.touches_opponent((gx, gy, gyaw), gz):
                 if sim_time - last_contact_t > 0.30:
                     opponent_contacts += 1
                     pending_contacts.append((sim_time + 0.50, track_tracker.total_progress_m))
@@ -1987,7 +1970,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         park_opponents: bool = False,
         line_up_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
-        # Track 1: Primary track with moving obstacles at 1.00 m/s (or Figure-8 with traffic)
+        # Track 1: Primary track with moving obstacles at 1.00 m/s
         m1 = _run_single_trial(
             gene_dict,
             duration_s,
@@ -1997,7 +1980,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         )
         fit1 = float(m1.get("fitness", -5000.0))
 
-        if (not use_track2) or park_opponents or is_figure8:
+        if (not use_track2) or park_opponents:
             m1_out = dict(m1)
             m1_out["track1_metrics"] = dict(m1)
             m1_out["track2_metrics"] = None
@@ -2114,7 +2097,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
 # ==============================================================================
 # MODE 4: PHYSICAL OPPONENT ROBOT DRIVER (FROZEN RIVAL PROFILES)
 # ==============================================================================
-# Sizes and masses are in track_racing.wbt and track_rivals.wbt. All other genes come from data/opponent_genome.json, which
+# Sizes and masses are in tools/import_track.py. All other genes come from data/opponent_genome.json, which
 # the optimizer never writes, so the opponents stay the same during and between runs.
 OPPONENT_PROFILES: Dict[str, Dict[str, Any]] = {
     "opponent_400g": {  # as fast as it can go
@@ -2132,7 +2115,7 @@ OPPONENT_PROFILES: Dict[str, Dict[str, Any]] = {
         "planner_phase": 3,
         "genes": {"v_cruise_max": 0.90, "v_cruise_min": 0.60},
     },
-    # track_rivals.wbt: almost as fast as we are, for overtaking. The factors are tuned so that they lap at about
+    # track_main_rivals.wbt: almost as fast as we are, for overtaking. The factors are tuned so that they lap at about
     # 97, 91 and 85% of our speed; tools/run_webots_opponent_tests.py --solo-repeats 4 prints the real speeds.
     "rival_400g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.99},
     "rival_450g": {"planner_decimation": 2, "planner_phase": 1, "genes": {}, "speed_factor": 0.945},

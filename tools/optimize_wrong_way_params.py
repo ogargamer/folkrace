@@ -5,7 +5,7 @@
 ================================================================================
   Uses an elitist (mu + lambda) evolutionary strategy across 4 parallel
   headless Webots workers to optimize AntiWrongWayWatchdog & StuckRecoveryManager
-  parameters across all 12 scenarios in test_wrong_way.wbt and track_racing.wbt.
+  parameters across all 12 scenarios in test_wrong_way.wbt and track_main.wbt.
 ================================================================================
 """
 
@@ -129,7 +129,7 @@ def evaluate_candidate(cand_id: int, params: Dict[str, Any], worker_slot: int) -
     p_json = json.dumps(params)
     port_base = 10400 + worker_slot * 10
     res_ww = run_world_eval("test_wrong_way", "all", False, 180.0, params_json=p_json, port=port_base)
-    res_tr = run_world_eval("track_racing", "all", False, 420.0, params_json=p_json, port=port_base + 1)
+    res_tr = run_world_eval("track_main", "all", False, 420.0, params_json=p_json, port=port_base + 1)
     fit, p_cnt, tot, failed = score_results(res_ww, res_tr)
     return fit, p_cnt, tot, failed, params
 

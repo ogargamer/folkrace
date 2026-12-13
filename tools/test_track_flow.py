@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Unit and stress tests for ImuTrackFlowMapper (brain/track_flow_mapper.py):
-  1. Standard circuit loop closure & multi-lap phase tracking (track_racing)
-  2. Figure-8 loop closure (0 deg net yaw, central X-crossing must NOT false-close!)
+  1. Standard circuit loop closure & multi-lap phase tracking (lap of test_wrong_way.wbt)
+  2. Figure-8 loop closure on the main track (0 deg net yaw, central X-crossing must NOT false-close!)
   3. Overpass Figure-8 with bridge pitch profile
   4. Shorter racing line (-7% arc length on Laps 2-4) + IMU yaw drift (+15 deg)
   5. Mid-lap collision, spinout, recovery pause, and automatic global re-localization
@@ -24,7 +24,7 @@ from brain.track_flow_mapper import ImuTrackFlowMapper, _wrap_pi
 
 DATA_DIR = os.path.join(REPO_ROOT, "5_webots", "optimization", "ga_planner_optimizer", "data")
 RACING_CSV = os.path.join(DATA_DIR, "cyan_champion_trajectory.csv")
-FIG8_CSV = os.path.join(DATA_DIR, "figure8_trajectory.csv")
+FIG8_CSV = os.path.join(DATA_DIR, "track_main_centerline.csv")
 
 
 def _load_closed_polyline(csv_path: str):
@@ -59,7 +59,7 @@ def _circ_dist(a: float, b: float, L: float) -> float:
 
 
 def test_standard_circuit():
-    print("\n[Test 1] Standard circuit (track_racing) loop closure & multi-lap lock...")
+    print("\n[Test 1] Standard circuit loop closure & multi-lap lock...")
     closed, s_nodes, L, yaws = _load_closed_polyline(RACING_CSV)
     mapper = ImuTrackFlowMapper()
     rng = np.random.default_rng(42)

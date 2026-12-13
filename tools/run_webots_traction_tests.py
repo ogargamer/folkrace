@@ -3,7 +3,7 @@
 ================================================================================
   AUTOMATED WEBOTS 3D ONLINE TRACTION (MU) ESTIMATOR TEST RUNNER
 ================================================================================
-  Launches Webots against track_racing.wbt in the background (no window, see
+  Launches Webots against track_main.wbt in the background (no window, see
   tools/webots_background.py) with WEBOTS_CONTROLLER_MODE=traction_eval.
   Pass --render to watch it in a normal window.
 
@@ -32,7 +32,7 @@ WEBOTS_DIR = os.path.join(REPO_ROOT, "5_webots")
 MY_PROJECT_DIR = os.path.join(WEBOTS_DIR, "simulation", "my_project")
 PLANNERS_DIR = os.path.join(MY_PROJECT_DIR, "controllers", "tof_path_planner")
 GA_DIR = os.path.join(WEBOTS_DIR, "optimization", "ga_planner_optimizer")
-WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", "track_racing.wbt")
+WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", "track_main.wbt")
 WEBOTS_BIN = os.environ.get(
     "WEBOTS_BIN",
     r"C:\Program Files\Webots\msys64\mingw64\bin\webots.exe",
@@ -99,7 +99,7 @@ def run_traction_suite(
             proc.kill()
         stdout_txt, _ = proc.communicate()
         return {
-            "world": "track_racing",
+            "world": "track_main",
             "all_passed": False,
             "results": [{"name": "traction_eval_timeout", "passed": False, "error": f"Timed out after {timeout_s}s"}],
             "stdout": stdout_txt[-1500:],
@@ -110,7 +110,7 @@ def run_traction_suite(
                 with open(out_json, "r", encoding="utf-8") as f:
                     data = json.load(f)
             except Exception as e:
-                data = {"world": "track_racing", "all_passed": False, "results": [], "error": str(e)}
+                data = {"world": "track_main", "all_passed": False, "results": [], "error": str(e)}
             if not data.get("all_passed", False) and stdout_txt:
                 data["stdout"] = stdout_txt[-2500:]
             try:
@@ -119,7 +119,7 @@ def run_traction_suite(
                 pass
         else:
             data = {
-                "world": "track_racing",
+                "world": "track_main",
                 "all_passed": False,
                 "results": [{"name": "traction_eval_no_output", "passed": False, "rc": proc.returncode}],
                 "stdout": stdout_txt[-1500:] if stdout_txt else "",

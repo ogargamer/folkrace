@@ -28,18 +28,13 @@ POPULATION_SIZE: int = 40
 # Maximum number of generations to run
 NUM_GENERATIONS: int = 9999
 
-# Evaluation duration per scenario in simulation seconds (25s gives about 5 laps)
+# Evaluation duration per scenario in simulation seconds (25s gives almost 3 laps)
 EVALUATION_DURATION_S: float = 25.0
 
 # Automatic Linear Evaluation Duration Scaling (+2.5s per wall-clock hour = +5.0s per 2 hours continuously)
 AUTO_SCALE_EVAL_DURATION: bool = False
 EVAL_DURATION_HOURLY_GROWTH_S: float = 2.50  # Linear seconds added per wall-clock hour (+5s every 2h)
 EVAL_DURATION_MAX_S: float = 60.0            # Maximum simulation duration ceiling
-
-# Multi-World Figure-8 Validation in GA (disabled by default: track_figure8.wbt is strictly
-# a 3D walled bridge-over-track world for IMU track-flow testing, not GA traffic optimization)
-USE_FIGURE8_TRACK: bool = False
-FIGURE8_EVAL_DURATION_S: float = 45.0
 
 # Number of evaluation runs per candidate to average (1 for deterministic, >1 if noisy)
 RUNS_PER_EVALUATION: int = 1
@@ -82,9 +77,9 @@ MOVING_OBSTACLE_NAMES: List[str] = [
     "MOVING_OBSTACLE_3",
 ]
 
-# Scenarios each candidate drives in track_racing.wbt. Opponents are ordered 400 g, 500 g, 700 g.
+# Scenarios each candidate drives in track_main.wbt. Opponents are ordered 400 g, 500 g, 700 g.
 #   weight:        share of the weighted average (0 = check only, never trained on)
-#   reverse_lap:   we drive the lap the other way round (right turns instead of left)
+#   reverse_lap:   we drive the lap the other way round
 #   opponent_dirs: +1 = along the normal lap direction, -1 = against it
 #   start_slots:   which world-file start pose each opponent takes
 GA_SCENARIOS: Dict[str, Dict[str, Any]] = {
@@ -96,10 +91,6 @@ GA_SCENARIOS: Dict[str, Dict[str, Any]] = {
 GA_TRAINING_SCENARIOS: List[str] = [name for name, sc in GA_SCENARIOS.items() if sc["weight"] > 0.0]
 SCENARIO_MIN_SHARE: float = 0.15  # Share of the score that comes from the worst main scenario
 SCENARIO_MAIN_WEIGHT: float = 0.20  # Lighter scenarios (head-on traffic is rare) never count as the worst one
-
-# Track Origin Start Pose:
-ROBOT_START_POS: List[float] = [0.0, 0.0, 0.0275]
-ROBOT_START_ROT: List[float] = [0.0, 0.0, 1.0, -1.5707953071795862]
 
 
 # ==============================================================================

@@ -2,7 +2,7 @@
 ================================================================================
   LAUNCHER: C++ SL-MPC CHAMPION 3D REPLAY PREVIEW (DYNAMIC OBSTACLES)
 ================================================================================
-  Launches Webots real-time mode with track_racing.wbt AND spawns the live
+  Launches Webots real-time mode with track_main.wbt AND spawns the live
   PyQt5 2D Telemetry GUI alongside it by default.
   Loads the champion CMA-ES genome, enables 3 dynamic moving obstacles, and
   evaluates lap times with full 3D visual preview.
@@ -24,7 +24,7 @@ import subprocess
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEBOTS_DIR = os.path.join(ROOT_DIR, "5_webots")
 MY_PROJECT_DIR = os.path.join(WEBOTS_DIR, "simulation", "my_project")
-WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", "track_racing.wbt")
+WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", "track_main.wbt")
 GA_OPTIMIZER_DIR = os.path.join(WEBOTS_DIR, "optimization", "ga_planner_optimizer")
 PLANNERS_DIR = os.path.join(MY_PROJECT_DIR, "controllers", "tof_path_planner")
 WEBOTS_BIN = r"C:\Program Files\Webots\msys64\mingw64\bin\webots.exe"

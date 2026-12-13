@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
 ================================================================================
-  AUTOMATED WEBOTS 3D MULTI-WORLD SHIELD BENCHMARK & FORENSIC PROFILER
+  AUTOMATED WEBOTS 3D SHIELD BENCHMARK & FORENSIC PROFILER
 ================================================================================
   Evaluates shield configurations across Track 1 (forward traffic), Track 2
   (oncoming reverse traffic), and Track 1 Solo using parallel headless Webots
-  workers. (Figure-8 is a 3D bridge-over-track world reserved for track-flow
-  testing via tools/benchmark_track_flow.py and tools/test_track_flow.py.)
+  workers, all on track_main.wbt.
 
   Reports survival rates, fitness, distance, lap times, opponent contacts,
   near-wall grazes, shield activation breakdown by branch, recovery rates,
@@ -33,7 +32,7 @@ for p in (REPO_ROOT, GA_DIR, MY_PROJECT_DIR):
         sys.path.insert(0, p)
 
 from brain.planner_config import load_best_genome_genes
-from ga_evaluator import HeadlessWebotsWorker, DEFAULT_WORLD_PATH, FIGURE8_WORLD_PATH
+from ga_evaluator import HeadlessWebotsWorker, DEFAULT_WORLD_PATH
 from ga_planner_config import ACTIVE_PLANNER
 
 
@@ -102,7 +101,7 @@ def _aggregate_scenario(name: str, runs: List[Dict[str, Any]]) -> Dict[str, Any]
 
 def _print_summary(label: str, summaries: Dict[str, Dict[str, Any]], show_traces: int = 3) -> None:
     print("\n" + "=" * 110, flush=True)
-    print(f"  SHIELD MULTI-WORLD REPORT: {label}", flush=True)
+    print(f"  SHIELD REPORT: {label}", flush=True)
     print("=" * 110, flush=True)
     hdr = (
         f"  {'Scenario':<16} | {'Surv':>6} | {'FitMean':>8} | {'FitMin':>8} | {'Dist':>6} | {'Spd':>5} | "
@@ -111,7 +110,7 @@ def _print_summary(label: str, summaries: Dict[str, Dict[str, Any]], show_traces
     print(hdr, flush=True)
     print("  " + "-" * 106, flush=True)
 
-    for key in ("track1_traffic", "track2_traffic", "fig8_traffic", "track1_solo", "fig8_solo"):
+    for key in ("track1_traffic", "track2_traffic", "track1_solo"):
         s = summaries.get(key)
         if not s or s.get("n", 0) == 0:
             continue
@@ -128,31 +127,18 @@ def _print_summary(label: str, summaries: Dict[str, Dict[str, Any]], show_traces
             flush=True,
         )
 
-    # Composite multi-world metrics matching best_planner_genome.json protocol
+    # Composite metrics matching best_planner_genome.json protocol
     t1 = summaries.get("track1_traffic", {})
     t2 = summaries.get("track2_traffic", {})
-    f8 = summaries.get("fig8_traffic", {})
     s1 = summaries.get("track1_solo", {})
-    sf8 = summaries.get("fig8_solo", {})
     parts = []
-    if t1.get("n") and t2.get("n") and f8.get("n"):
-        f1, f2, ff8 = t1["fit_mean"], t2["fit_mean"], f8["fit_mean"]
-        avg_all = 0.48 * f1 + 0.22 * f2 + 0.30 * ff8
-        comp_traffic = 0.85 * avg_all + 0.15 * min(f1, f2, ff8)
-        tot_surv = t1["survived"] + t2["survived"] + f8["survived"]
-        tot_n = t1["n"] + t2["n"] + f8["n"]
-        parts.append(f"TrafficCompFit={comp_traffic:.2f} (Surv={tot_surv}/{tot_n}={100.0*tot_surv/tot_n:.1f}%)")
-    elif t1.get("n") and t2.get("n"):
+    if t1.get("n") and t2.get("n"):
         f1, f2 = t1["fit_mean"], t2["fit_mean"]
         comp_traffic = 0.85 * (0.65 * f1 + 0.35 * f2) + 0.15 * min(f1, f2)
         tot_surv = t1["survived"] + t2["survived"]
         tot_n = t1["n"] + t2["n"]
         parts.append(f"RaceCompFit={comp_traffic:.2f} (Surv={tot_surv}/{tot_n}={100.0*tot_surv/tot_n:.1f}%)")
-    if t1.get("n") and t2.get("n") and f8.get("n") and s1.get("n") and sf8.get("n"):
-        race_fit = 0.5 * (t1["fit_mean"] + t2["fit_mean"])
-        overall4 = 0.25 * (race_fit + f8["fit_mean"] + s1["fit_mean"] + sf8["fit_mean"])
-        parts.append(f"Overall4Fit={overall4:.2f}")
-    elif t1.get("n") and t2.get("n") and s1.get("n"):
+    if t1.get("n") and t2.get("n") and s1.get("n"):
         race_fit = 0.5 * (t1["fit_mean"] + t2["fit_mean"])
         parts.append(f"RaceAvgFit={race_fit:.2f} | SoloFit={s1['fit_mean']:.2f}")
     if parts:
@@ -161,7 +147,7 @@ def _print_summary(label: str, summaries: Dict[str, Dict[str, Any]], show_traces
     print("=" * 110, flush=True)
 
     if show_traces > 0:
-        for key in ("track1_traffic", "track2_traffic", "fig8_traffic", "track1_solo", "fig8_solo"):
+        for key in ("track1_traffic", "track2_traffic", "track1_solo"):
             s = summaries.get(key)
             if not s:
                 continue
@@ -181,28 +167,21 @@ def _print_summary(label: str, summaries: Dict[str, Dict[str, Any]], show_traces
                     )
 
 
-def evaluate_config_multiworld(
+def evaluate_config(
     main_workers: List[HeadlessWebotsWorker],
-    fig8_workers: List[HeadlessWebotsWorker],
     genes: Dict[str, Any],
     repeats: int = 6,
     solo_repeats: int = 2,
     duration_s: float = 35.0,
-    fig8_solo_duration_s: float = 40.0,
 ) -> Dict[str, Dict[str, Any]]:
     main_q: queue.Queue = queue.Queue()
     for w in main_workers:
         main_q.put(w)
-    fig8_q: queue.Queue = queue.Queue()
-    for w in fig8_workers:
-        fig8_q.put(w)
 
     results: Dict[str, List[Dict[str, Any]]] = {
         "track1_traffic": [],
         "track2_traffic": [],
-        "fig8_traffic": [],
         "track1_solo": [],
-        "fig8_solo": [],
     }
 
     def run_main_pair(idx: int):
@@ -221,33 +200,12 @@ def evaluate_config_multiworld(
         finally:
             main_q.put(w)
 
-    def run_fig8_traffic(idx: int):
-        w = fig8_q.get()
-        try:
-            _, m = w.evaluate(ACTIVE_PLANNER, genes, duration_s=duration_s, use_track2=False, park_opponents=False)
-            return ("fig8_traffic", idx, m)
-        finally:
-            fig8_q.put(w)
-
-    def run_fig8_solo(idx: int):
-        w = fig8_q.get()
-        try:
-            _, m = w.evaluate(ACTIVE_PLANNER, genes, duration_s=fig8_solo_duration_s, use_track2=False, park_opponents=True)
-            return ("fig8_solo", idx, m)
-        finally:
-            fig8_q.put(w)
-
-    total_threads = len(main_workers) + len(fig8_workers)
-    with ThreadPoolExecutor(max_workers=total_threads) as ex:
+    with ThreadPoolExecutor(max_workers=len(main_workers)) as ex:
         futs = []
         for i in range(repeats):
             futs.append(ex.submit(run_main_pair, i))
-            if fig8_workers:
-                futs.append(ex.submit(run_fig8_traffic, i))
         for i in range(solo_repeats):
             futs.append(ex.submit(run_main_solo, i))
-            if fig8_workers:
-                futs.append(ex.submit(run_fig8_solo, i))
 
         for f in as_completed(futs):
             kind, idx, m = f.result()
@@ -259,18 +217,14 @@ def evaluate_config_multiworld(
                     results["track2_traffic"].append(t2m)
             elif kind == "track1_solo":
                 results["track1_solo"].append(m.get("track1_metrics") or m)
-            elif kind == "fig8_traffic":
-                results["fig8_traffic"].append(m.get("track1_metrics") or m)
-            elif kind == "fig8_solo":
-                results["fig8_solo"].append(m.get("track1_metrics") or m)
 
     return {k: _aggregate_scenario(k, v) for k, v in results.items()}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Webots 3D Multi-World Shield Benchmark & Profiler")
-    parser.add_argument("--repeats", type=int, default=6, help="Traffic repeats per world (default: 6)")
-    parser.add_argument("--solo-repeats", type=int, default=2, help="Solo repeats per world (default: 2)")
+    parser = argparse.ArgumentParser(description="Webots 3D Shield Benchmark & Profiler")
+    parser.add_argument("--repeats", type=int, default=6, help="Traffic repeats (default: 6)")
+    parser.add_argument("--solo-repeats", type=int, default=2, help="Solo repeats (default: 2)")
     parser.add_argument("--duration", type=float, default=35.0, help="Traffic/Solo duration in sim seconds (default: 35)")
     parser.add_argument("--cores", type=int, default=10, help="Total parallel Webots workers (default: 10)")
     parser.add_argument("--base-port", type=int, default=10400, help="Base TCP port for workers")
@@ -302,24 +256,19 @@ def main() -> int:
         g2.update(json.loads(args.compare_json))
         configs.append((args.compare_label, g2))
 
-    # Shield benchmark runs exclusively on track_racing.wbt (Figure-8 is strictly for track-flow testing)
-    n_fig8 = 0
     n_main = max(1, args.cores)
 
-    print(f"[ShieldBench] Launching {n_main} track_racing Webots workers...", flush=True)
+    print(f"[ShieldBench] Launching {n_main} Webots workers...", flush=True)
     t_init = time.perf_counter()
     main_workers: List[HeadlessWebotsWorker] = []
-    fig8_workers: List[HeadlessWebotsWorker] = []
 
     def _spawn(wid: int, wpath: str) -> HeadlessWebotsWorker:
         return HeadlessWebotsWorker(worker_id=wid, base_port=args.base_port, world_path=wpath)
 
     try:
-        with ThreadPoolExecutor(max_workers=n_main + n_fig8) as ex:
+        with ThreadPoolExecutor(max_workers=n_main) as ex:
             mf = [ex.submit(_spawn, i, DEFAULT_WORLD_PATH) for i in range(n_main)]
-            ff = [ex.submit(_spawn, n_main + j, FIGURE8_WORLD_PATH) for j in range(n_fig8)]
             main_workers = [f.result() for f in mf]
-            fig8_workers = [f.result() for f in ff]
 
         print(f"[ShieldBench] Workers ready in {time.perf_counter() - t_init:.1f}s.", flush=True)
 
@@ -327,9 +276,8 @@ def main() -> int:
         for cfg_label, cfg_genes in configs:
             t0 = time.perf_counter()
             print(f"\n[ShieldBench] Evaluating '{cfg_label}' ({args.repeats}x traffic + {args.solo_repeats}x solo)...", flush=True)
-            summaries = evaluate_config_multiworld(
+            summaries = evaluate_config(
                 main_workers=main_workers,
-                fig8_workers=fig8_workers,
                 genes=cfg_genes,
                 repeats=args.repeats,
                 solo_repeats=args.solo_repeats,
@@ -346,7 +294,7 @@ def main() -> int:
                 json.dump(all_reports, f, indent=2)
             print(f"[ShieldBench] Saved report to {args.out}", flush=True)
     finally:
-        for w in main_workers + fig8_workers:
+        for w in main_workers:
             try:
                 w.stop_process()
             except Exception:

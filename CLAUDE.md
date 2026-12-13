@@ -8,6 +8,7 @@ Rules and skills are shared with Gemini/Antigravity and live in `.agents/`. Edit
 @.agents/rules/formatting.md
 @.agents/rules/parameters_in_docs.md
 @.agents/rules/pi_connectivity.md
+@.agents/rules/testing.md
 @.agents/rules/webots_background.md
 
 ## Claude-only rules

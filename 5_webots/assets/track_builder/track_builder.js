@@ -22,9 +22,12 @@ let TILE_SIZE = 1.2;     // 1200mm
 let TRACK_WIDTH = 1.0;   // 1000mm
 let WALL_MARGIN = 0.1;   // 100mm (computed: (TILE_SIZE - TRACK_WIDTH) / 2)
 let WALL_HEIGHT = 0.12;  // 120mm (for 3D Webots World export)
+let BRIDGE_HEIGHT = 0.32; // deck surface above the floor
+const DECK_THICK = 0.02;
+const RAMP_BLEND = 0.15; // rounded foot and crest of a ramp, as in tools/generate_figure8_track.py
 
 // Track Definition
-// Block Types: 'straight', 'turn_left', 'turn_right'
+// Block Types: 'straight', 'turn_left', 'turn_right', 'ramp_up', 'deck', 'ramp_down'
 let trackBlocks = [];
 let obstacles = []; // { type: 'rect'|'circle', ... }
 let startLine = null; // { x, y, heading }
@@ -46,7 +49,8 @@ let robotStartPose = {
 let cursor = {
     x: 0.0,
     y: 0.0,
-    heading: 0 // 0: East (+X), 1: North (+Y), 2: West (-X), 3: South (-Y)
+    heading: 0, // 0: East (+X), 1: North (+Y), 2: West (-X), 3: South (-Y)
+    level: 0    // 0: floor, 1: up on the bridge
 };
 
 // Heading Unit Vectors (East, North, West, South)
@@ -104,11 +108,15 @@ function updateParametersFromInputs() {
     TRACK_WIDTH = Math.max(0.1, Math.min(TILE_SIZE - 0.05, trackWidthInput / 1000.0));
     WALL_MARGIN = (TILE_SIZE - TRACK_WIDTH) / 2.0;
     WALL_HEIGHT = Math.max(0.05, wallHeightInput / 1000.0);
+    const bridgeInput = parseFloat(document.getElementById('input-bridge-height').value) || 320;
+    BRIDGE_HEIGHT = Math.max(0.05, bridgeInput / 1000.0);
 
     // Update UI Badges & Labels
     const marginMm = Math.round(WALL_MARGIN * 1000);
     document.getElementById('val-wall-margin').textContent = `${marginMm} mm (${(marginMm / 10).toFixed(1)}cm)`;
     document.getElementById('badge-tile-size').textContent = `${Math.round(TILE_SIZE * 1000)}mm`;
+    document.getElementById('stat-width').textContent = `${TRACK_WIDTH.toFixed(2)} m`;
+    document.getElementById('stat-margin').textContent = `${(marginMm / 10).toFixed(1)} cm`;
     document.getElementById('label-straight').textContent = `Straight (${TILE_SIZE.toFixed(1)}m)`;
 
     // Rebuild existing blocks geometry to match new parameters
@@ -121,9 +129,12 @@ function rebuildTrackBlocksGeometry() {
     let curX = 0.0;
     let curY = 0.0;
     let curH = 0;
+    let level = 0;
 
-    for (let i = 0; i < trackBlocks.length; i++) {
-        const b = trackBlocks[i];
+    for (const b of trackBlocks) {
+        // A straight laid while up on the bridge is a deck piece
+        if (b.type === 'straight' && level === 1) b.type = 'deck';
+
         b.startX = curX;
         b.startY = curY;
         b.startHeading = curH;
@@ -131,35 +142,24 @@ function rebuildTrackBlocksGeometry() {
         const fwd = DIR_VECTORS[curH];
         const left = LEFT_VECTORS[curH];
 
-        if (b.type === 'straight') {
+        if (b.type === 'turn_left' || b.type === 'turn_right') {
+            const side = b.type === 'turn_left' ? 1 : -1;
+            const rCenter = TILE_SIZE / 2.0;
+            b.center = {
+                x: curX + side * left.x * rCenter,
+                y: curY + side * left.y * rCenter
+            };
+            b.endX = curX + (fwd.x + side * left.x) * rCenter;
+            b.endY = curY + (fwd.y + side * left.y) * rCenter;
+            curH = (curH + (side === 1 ? 1 : 3)) % 4;
+        } else {
             b.endX = curX + fwd.x * TILE_SIZE;
             b.endY = curY + fwd.y * TILE_SIZE;
-            b.endHeading = curH;
-        } else if (b.type === 'turn_left') {
-            const newH = (curH + 1) % 4;
-            const rCenter = TILE_SIZE / 2.0;
-            b.center = {
-                x: curX + left.x * rCenter,
-                y: curY + left.y * rCenter
-            };
-            b.endX = curX + (fwd.x + left.x) * rCenter;
-            b.endY = curY + (fwd.y + left.y) * rCenter;
-            b.endHeading = newH;
-            curH = newH;
-        } else if (b.type === 'turn_right') {
-            const newH = (curH + 3) % 4;
-            const rCenter = TILE_SIZE / 2.0;
-            const right = { x: -left.x, y: -left.y };
-            b.center = {
-                x: curX + right.x * rCenter,
-                y: curY + right.y * rCenter
-            };
-            b.endX = curX + (fwd.x + right.x) * rCenter;
-            b.endY = curY + (fwd.y + right.y) * rCenter;
-            b.endHeading = newH;
-            curH = newH;
+            if (b.type === 'ramp_up') level = 1;
+            if (b.type === 'ramp_down') level = 0;
         }
 
+        b.endHeading = curH;
         curX = b.endX;
         curY = b.endY;
     }
@@ -167,6 +167,38 @@ function rebuildTrackBlocksGeometry() {
     cursor.x = curX;
     cursor.y = curY;
     cursor.heading = curH;
+    cursor.level = level;
+}
+
+// Centre of the square tile a block occupies
+function blockCell(b) {
+    const fwd = DIR_VECTORS[b.startHeading];
+    return { x: b.startX + fwd.x * TILE_SIZE / 2.0, y: b.startY + fwd.y * TILE_SIZE / 2.0 };
+}
+
+// Tiles used twice are only valid as a straight passing sideways under a deck
+function analyzeLayout() {
+    const cells = new Map();
+    for (const b of trackBlocks) {
+        const c = blockCell(b);
+        const key = `${Math.round(c.x / (TILE_SIZE / 2))},${Math.round(c.y / (TILE_SIZE / 2))}`;
+        if (!cells.has(key)) cells.set(key, []);
+        cells.get(key).push(b);
+    }
+
+    const crossings = [];
+    let overlaps = 0;
+    for (const list of cells.values()) {
+        if (list.length < 2) continue;
+        const deck = list.find(b => b.type === 'deck');
+        const under = list.find(b => b.type === 'straight');
+        if (list.length === 2 && deck && under && (deck.startHeading + under.startHeading) % 2 === 1) {
+            crossings.push({ deck, under });
+        } else {
+            overlaps++;
+        }
+    }
+    return { crossings, overlaps };
 }
 
 function recenterView() {
@@ -201,91 +233,38 @@ function recenterView() {
 // BLOCK PLACEMENT (STRAIGHT, TURN LEFT, TURN RIGHT, UNDO)
 // -------------------------------------------------------------
 
-function addStraightBlock() {
-    const fwd = DIR_VECTORS[cursor.heading];
-    const block = {
-        type: 'straight',
-        startX: cursor.x,
-        startY: cursor.y,
-        startHeading: cursor.heading,
-        endX: cursor.x + fwd.x * TILE_SIZE,
-        endY: cursor.y + fwd.y * TILE_SIZE,
-        endHeading: cursor.heading
-    };
-
-    trackBlocks.push(block);
-    cursor.x = block.endX;
-    cursor.y = block.endY;
-    cursor.heading = block.endHeading;
-
+function addBlock(type, message) {
+    trackBlocks.push({ type });
+    rebuildTrackBlocksGeometry();
     updateStats();
     render();
-    showToast(`Added Straight (${TILE_SIZE.toFixed(1)}m)`, 'success');
+    showToast(message, 'success');
+}
+
+function addStraightBlock() {
+    const up = cursor.level === 1;
+    addBlock(up ? 'deck' : 'straight', up ? 'Added Bridge Deck' : `Added Straight (${TILE_SIZE.toFixed(1)}m)`);
+}
+
+function addRampBlock() {
+    const up = cursor.level === 0;
+    addBlock(up ? 'ramp_up' : 'ramp_down', up ? 'Added Ramp Up' : 'Added Ramp Down');
+}
+
+function addTurn(type, message) {
+    if (cursor.level === 1) {
+        showToast('No turns on the bridge: ramp down first (R)', 'error');
+        return;
+    }
+    addBlock(type, message);
 }
 
 function addTurnLeftBlock() {
-    const fwd = DIR_VECTORS[cursor.heading];
-    const left = LEFT_VECTORS[cursor.heading];
-    const newHeading = (cursor.heading + 1) % 4;
-    const rCenter = TILE_SIZE / 2.0;
-
-    const center = {
-        x: cursor.x + left.x * rCenter,
-        y: cursor.y + left.y * rCenter
-    };
-
-    const block = {
-        type: 'turn_left',
-        startX: cursor.x,
-        startY: cursor.y,
-        startHeading: cursor.heading,
-        endX: cursor.x + (fwd.x + left.x) * rCenter,
-        endY: cursor.y + (fwd.y + left.y) * rCenter,
-        endHeading: newHeading,
-        center: center
-    };
-
-    trackBlocks.push(block);
-    cursor.x = block.endX;
-    cursor.y = block.endY;
-    cursor.heading = block.endHeading;
-
-    updateStats();
-    render();
-    showToast('Added Turn Left (90°)', 'success');
+    addTurn('turn_left', 'Added Turn Left (90°)');
 }
 
 function addTurnRightBlock() {
-    const fwd = DIR_VECTORS[cursor.heading];
-    const left = LEFT_VECTORS[cursor.heading];
-    const right = { x: -left.x, y: -left.y };
-    const newHeading = (cursor.heading + 3) % 4;
-    const rCenter = TILE_SIZE / 2.0;
-
-    const center = {
-        x: cursor.x + right.x * rCenter,
-        y: cursor.y + right.y * rCenter
-    };
-
-    const block = {
-        type: 'turn_right',
-        startX: cursor.x,
-        startY: cursor.y,
-        startHeading: cursor.heading,
-        endX: cursor.x + (fwd.x + right.x) * rCenter,
-        endY: cursor.y + (fwd.y + right.y) * rCenter,
-        endHeading: newHeading,
-        center: center
-    };
-
-    trackBlocks.push(block);
-    cursor.x = block.endX;
-    cursor.y = block.endY;
-    cursor.heading = block.endHeading;
-
-    updateStats();
-    render();
-    showToast('Added Turn Right (90°)', 'success');
+    addTurn('turn_right', 'Added Turn Right (90°)');
 }
 
 function undoPreviousBlock() {
@@ -294,11 +273,8 @@ function undoPreviousBlock() {
         return;
     }
 
-    const removed = trackBlocks.pop();
-    cursor.x = removed.startX;
-    cursor.y = removed.startY;
-    cursor.heading = removed.startHeading;
-
+    trackBlocks.pop();
+    rebuildTrackBlocksGeometry();
     updateStats();
     render();
     showToast('Deleted previous block (Undo)', 'success');
@@ -309,9 +285,7 @@ function clearTrack() {
         trackBlocks = [];
         obstacles = [];
         startLine = null;
-        cursor.x = 0;
-        cursor.y = 0;
-        cursor.heading = 0;
+        rebuildTrackBlocksGeometry();
         recenterView();
         updateStats();
         render();
@@ -325,18 +299,32 @@ function updateStats() {
     let totalLen = 0;
     const rCenter = TILE_SIZE / 2.0;
     for (const b of trackBlocks) {
-        if (b.type === 'straight') {
-            totalLen += TILE_SIZE;
-        } else {
+        if (b.type === 'turn_left' || b.type === 'turn_right') {
             totalLen += (Math.PI * rCenter) / 2.0;
+        } else {
+            totalLen += TILE_SIZE;
         }
     }
     document.getElementById('stat-length').textContent = `${totalLen.toFixed(1)} m`;
 
+    const { crossings, overlaps } = analyzeLayout();
+    const bridges = trackBlocks.filter(b => b.type === 'ramp_up').length;
+    const bridgeEl = document.getElementById('stat-bridge');
+    if (overlaps > 0) {
+        bridgeEl.textContent = `⚠ ${overlaps} overlapping tile(s)`;
+        bridgeEl.style.color = 'var(--accent-amber)';
+    } else {
+        bridgeEl.textContent = bridges ? `${bridges} (${crossings.length} underpass)` : 'None';
+        bridgeEl.style.color = bridges ? 'var(--accent-green)' : 'var(--text-muted)';
+    }
+
+    const ramp = document.getElementById('label-ramp');
+    ramp.textContent = cursor.level === 1 ? 'Ramp Down' : 'Ramp Up (Bridge)';
+
     const closureEl = document.getElementById('stat-closure');
     if (trackBlocks.length >= 4) {
         const dist = Math.hypot(cursor.x - 0, cursor.y - 0);
-        if (dist < 0.15 && cursor.heading === 0) {
+        if (dist < 0.15 && cursor.heading === 0 && cursor.level === 0) {
             closureEl.textContent = 'CLOSED LOOP ✓';
             closureEl.style.color = 'var(--accent-green)';
         } else {
@@ -427,17 +415,48 @@ function drawGrid() {
 }
 
 function drawTrack() {
-    for (let i = 0; i < trackBlocks.length; i++) {
-        const b = trackBlocks[i];
-        if (b.type === 'straight') {
-            drawStraightTile(b);
-        } else if (b.type === 'turn_left' || b.type === 'turn_right') {
+    // Floor first, then ramps, then the deck, so a bridge covers what passes under it
+    const layer = b => (b.type === 'deck' ? 2 : (b.type.startsWith('ramp') ? 1 : 0));
+    for (const b of [...trackBlocks].sort((a, c) => layer(a) - layer(c))) {
+        if (b.type === 'turn_left' || b.type === 'turn_right') {
             drawCurveTile(b);
+        } else if (b.type === 'deck') {
+            ctx.save();
+            ctx.globalAlpha = 0.72;
+            drawStraightTile(b, '#3b4a6b', '#ff7aa8');
+            ctx.restore();
+        } else if (b.type === 'straight') {
+            drawStraightTile(b);
+        } else {
+            drawStraightTile(b, '#2a3550');
+            drawRampArrows(b);
         }
     }
 }
 
-function drawStraightTile(b) {
+// Chevrons on a ramp point uphill
+function drawRampArrows(b) {
+    const dir = b.type === 'ramp_up' ? b.startHeading : (b.startHeading + 2) % 4;
+    const c = blockCell(b);
+    const p = worldToScreen(c.x, c.y);
+    const s = TRACK_WIDTH * scale * 0.18;
+
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(-dir * (Math.PI / 2));
+    ctx.strokeStyle = '#ffb800';
+    ctx.lineWidth = 2;
+    for (const k of [-1.3, 0, 1.3]) {
+        ctx.beginPath();
+        ctx.moveTo(k * s - s / 2, -s);
+        ctx.lineTo(k * s + s / 2, 0);
+        ctx.lineTo(k * s - s / 2, s);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
+function drawStraightTile(b, road = '#1a2233', wall = '#ff0055') {
     const left = LEFT_VECTORS[b.startHeading];
 
     const pStart = worldToScreen(b.startX, b.startY);
@@ -448,7 +467,7 @@ function drawStraightTile(b) {
 
     // 1. Drivable Road Surface
     ctx.save();
-    ctx.strokeStyle = '#1a2233';
+    ctx.strokeStyle = road;
     ctx.lineWidth = TRACK_WIDTH * scale;
     ctx.lineCap = 'butt';
     ctx.beginPath();
@@ -469,7 +488,7 @@ function drawStraightTile(b) {
     // 2. Left Wall Barrier
     const leftWStart = worldToScreen(b.startX + left.x * wallOffset, b.startY + left.y * wallOffset);
     const leftWEnd = worldToScreen(b.endX + left.x * wallOffset, b.endY + left.y * wallOffset);
-    ctx.strokeStyle = '#ff0055';
+    ctx.strokeStyle = wall;
     ctx.lineWidth = WALL_MARGIN * scale;
     ctx.beginPath();
     ctx.moveTo(leftWStart.x, leftWStart.y);
@@ -479,7 +498,7 @@ function drawStraightTile(b) {
     // 3. Right Wall Barrier
     const rightWStart = worldToScreen(b.startX - left.x * wallOffset, b.startY - left.y * wallOffset);
     const rightWEnd = worldToScreen(b.endX - left.x * wallOffset, b.endY - left.y * wallOffset);
-    ctx.strokeStyle = '#ff0055';
+    ctx.strokeStyle = wall;
     ctx.lineWidth = WALL_MARGIN * scale;
     ctx.beginPath();
     ctx.moveTo(rightWStart.x, rightWStart.y);
@@ -544,8 +563,8 @@ function updateRobotPoseInputs() {
 }
 
 function snapRobotToStart() {
-    if (trackBlocks.length > 0) {
-        const b = trackBlocks[0];
+    const b = trackBlocks.find(t => t.type === 'straight') || trackBlocks[0];
+    if (b) {
         robotStartPose.x = (b.startX + b.endX) / 2.0;
         robotStartPose.y = (b.startY + b.endY) / 2.0;
         robotStartPose.yaw_deg = b.startHeading * 90.0;
@@ -767,6 +786,7 @@ function setupEventListeners() {
     document.getElementById('input-track-width').addEventListener('input', updateParametersFromInputs);
     const wallHeightEl = document.getElementById('input-wall-height');
     if (wallHeightEl) wallHeightEl.addEventListener('input', updateParametersFromInputs);
+    document.getElementById('input-bridge-height').addEventListener('input', updateParametersFromInputs);
 
     // Robot Initial Pose Inputs
     document.getElementById('input-robot-x').addEventListener('input', (e) => {
@@ -788,6 +808,7 @@ function setupEventListeners() {
     document.getElementById('btn-add-straight').addEventListener('click', addStraightBlock);
     document.getElementById('btn-add-left').addEventListener('click', addTurnLeftBlock);
     document.getElementById('btn-add-right').addEventListener('click', addTurnRightBlock);
+    document.getElementById('btn-add-ramp').addEventListener('click', addRampBlock);
     document.getElementById('btn-undo-block').addEventListener('click', undoPreviousBlock);
     document.getElementById('btn-clear').addEventListener('click', clearTrack);
 
@@ -866,6 +887,8 @@ function setupKeyboardShortcuts() {
             addTurnLeftBlock();
         } else if (e.key === 'd' || e.key === 'D' || e.key === 'ArrowRight') {
             addTurnRightBlock();
+        } else if (e.key === 'r' || e.key === 'R') {
+            addRampBlock();
         } else if (e.key === 's' || e.key === 'S' || e.key === 'ArrowDown' || e.key === 'Backspace' || e.key === 'Delete') {
             undoPreviousBlock();
         }
@@ -1269,7 +1292,7 @@ function generateOccupancyGrid() {
     octx.lineWidth = TRACK_WIDTH / RESOLUTION;
 
     for (const b of trackBlocks) {
-        if (b.type === 'straight') {
+        if (b.type !== 'turn_left' && b.type !== 'turn_right') {
             const p1 = mapWorldToGrid(b.startX, b.startY);
             const p2 = mapWorldToGrid(b.endX, b.endY);
             octx.beginPath();
@@ -1292,9 +1315,11 @@ function generateOccupancyGrid() {
     octx.strokeStyle = '#000000';
     octx.lineWidth = WALL_MARGIN / RESOLUTION;
 
+    const bridged = new Set(analyzeLayout().crossings.map(c => c.deck));
     for (const b of trackBlocks) {
+        if (bridged.has(b)) continue;
         const left = LEFT_VECTORS[b.startHeading];
-        if (b.type === 'straight') {
+        if (b.type !== 'turn_left' && b.type !== 'turn_right') {
             // Left Wall
             const l1 = mapWorldToGrid(b.startX + left.x * wallOffset, b.startY + left.y * wallOffset);
             const l2 = mapWorldToGrid(b.endX + left.x * wallOffset, b.endY + left.y * wallOffset);
@@ -1395,13 +1420,14 @@ initial_pose:
     showToast('Exported ROS map.yaml (with Initial Pose)', 'success');
 }
 
-function exportTrackJSON() {
-    const data = {
+function layoutData() {
+    return {
         parameters: {
             tileSize: TILE_SIZE,
             trackWidth: TRACK_WIDTH,
             wallMargin: WALL_MARGIN,
-            wallHeight: WALL_HEIGHT
+            wallHeight: WALL_HEIGHT,
+            bridgeHeight: BRIDGE_HEIGHT
         },
         initial_pose: {
             x: robotStartPose.x,
@@ -1411,9 +1437,12 @@ function exportTrackJSON() {
         },
         blocks: trackBlocks,
         obstacles: obstacles,
-        startLine: startLine,
-        timestamp: Date.now()
+        startLine: startLine
     };
+}
+
+function exportTrackJSON() {
+    const data = { ...layoutData(), timestamp: Date.now() };
 
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const link = document.createElement('a');
@@ -1467,6 +1496,10 @@ function loadTrackJSONData(data) {
             const inputWallH = document.getElementById('input-wall-height');
             if (inputWallH) inputWallH.value = Math.round(WALL_HEIGHT * 1000);
         }
+        if (data.parameters.bridgeHeight) {
+            BRIDGE_HEIGHT = parseFloat(data.parameters.bridgeHeight) || 0.32;
+            document.getElementById('input-bridge-height').value = Math.round(BRIDGE_HEIGHT * 1000);
+        }
         WALL_MARGIN = (TILE_SIZE - TRACK_WIDTH) / 2.0;
     }
 
@@ -1493,7 +1526,7 @@ function loadTrackJSONData(data) {
 
     // 5. Restore Initial Robot Pose
     if (data.initial_pose) {
-        robotStartPose.x = parseFloat(data.initial_pose.x) || 0.60;
+        robotStartPose.x = parseFloat(data.initial_pose.x ?? 0.60);
         robotStartPose.y = parseFloat(data.initial_pose.y) || 0.00;
         robotStartPose.yaw_deg = parseFloat(data.initial_pose.yaw_deg) || 0.0;
     }
@@ -1510,139 +1543,243 @@ function loadTrackJSONData(data) {
 // WEBOTS 3D WORLD EXPORTER (STANDARD ENU COORDINATE SYSTEM: Z IS UP)
 // -------------------------------------------------------------
 
-function buildTrackWallPoints(stepSize = 0.04) {
-    const leftWall = [];
-    const rightWall = [];
-    const centerline = [];
-    const halfWidth = TRACK_WIDTH / 2.0;
+// Point at fraction t (0..1) along a block, `lat` metres left of its centerline
+function pointOnBlock(b, t, lat) {
+    if (b.type === 'turn_left' || b.type === 'turn_right') {
+        const side = b.type === 'turn_left' ? 1 : -1;
+        const r = TILE_SIZE / 2.0 - side * lat;
+        const angle = Math.atan2(b.startY - b.center.y, b.startX - b.center.x) + side * (Math.PI / 2.0) * t;
+        return { x: b.center.x + r * Math.cos(angle), y: b.center.y + r * Math.sin(angle) };
+    }
+    const fwd = DIR_VECTORS[b.startHeading];
+    const left = LEFT_VECTORS[b.startHeading];
+    return {
+        x: b.startX + fwd.x * TILE_SIZE * t + left.x * lat,
+        y: b.startY + fwd.y * TILE_SIZE * t + left.y * lat
+    };
+}
+
+// Road height: flat incline with a rounded foot and crest, u metres up from the foot
+function rampHeight(u) {
+    const slope = BRIDGE_HEIGHT / (TILE_SIZE - RAMP_BLEND);
+    if (u < RAMP_BLEND) return slope * u * u / (2.0 * RAMP_BLEND);
+    if (u > TILE_SIZE - RAMP_BLEND) return BRIDGE_HEIGHT - slope * (TILE_SIZE - u) ** 2 / (2.0 * RAMP_BLEND);
+    return slope * (u - RAMP_BLEND / 2.0);
+}
+
+function roadHeight(b, t) {
+    if (b.type === 'deck') return BRIDGE_HEIGHT;
+    if (b.type === 'ramp_up') return rampHeight(t * TILE_SIZE);
+    if (b.type === 'ramp_down') return rampHeight((1 - t) * TILE_SIZE);
+    return 0.0;
+}
+
+// A wall strip is a list of {x, y, zb, zt} columns along one side of a block
+function wallStrip(b, lat, t0, t1) {
+    const length = (b.type === 'turn_left' || b.type === 'turn_right') ? Math.PI * TILE_SIZE / 4.0 : TILE_SIZE;
+    const steps = Math.max(2, Math.ceil(length * (t1 - t0) / 0.04));
+    const strip = [];
+    for (let i = 0; i <= steps; i++) {
+        const t = t0 + (t1 - t0) * (i / steps);
+        const z = roadHeight(b, t);
+        // The deck is open underneath; ramps are solid down to the floor
+        strip.push({ ...pointOnBlock(b, t, lat), zb: b.type === 'deck' ? z - DECK_THICK : 0.0, zt: z + WALL_HEIGHT });
+    }
+    return strip;
+}
+
+// Wall strips of the whole track. The stretch of a wall under a deck goes into `under`,
+// which the simulator hides from the ToFs while the robot is up on the bridge.
+function buildWalls(crossings) {
+    const walls = { left: [], right: [], underLeft: [], underRight: [] };
+    const passesUnder = new Set(crossings.map(c => c.under));
+    const half = TRACK_WIDTH / 2.0;
+    const edge = (TILE_SIZE - TRACK_WIDTH) / 2.0 / TILE_SIZE;
 
     for (const b of trackBlocks) {
-        const curH = b.startHeading;
-        const fwd = DIR_VECTORS[curH];
-        const left = LEFT_VECTORS[curH];
-
-        if (b.type === 'straight') {
-            const steps = Math.max(8, Math.ceil(TILE_SIZE / stepSize));
-            for (let i = 1; i <= steps; i++) {
-                const t = i / steps;
-                const px = b.startX + fwd.x * TILE_SIZE * t;
-                const py = b.startY + fwd.y * TILE_SIZE * t;
-                leftWall.push({ x: px + left.x * halfWidth, y: py + left.y * halfWidth });
-                rightWall.push({ x: px - left.x * halfWidth, y: py - left.y * halfWidth });
-                centerline.push({ x: px, y: py });
-            }
-        } else if (b.type === 'turn_left') {
-            const rCenter = TILE_SIZE / 2.0;
-            const c = b.center;
-            const startAngle = Math.atan2(b.startY - c.y, b.startX - c.x);
-            const arcLen = (Math.PI / 2.0) * rCenter;
-            const steps = Math.max(12, Math.ceil(arcLen / stepSize));
-
-            for (let i = 1; i <= steps; i++) {
-                const angle = startAngle + (Math.PI / 2.0) * (i / steps);
-                const cosA = Math.cos(angle);
-                const sinA = Math.sin(angle);
-                leftWall.push({
-                    x: c.x + (rCenter - halfWidth) * cosA,
-                    y: c.y + (rCenter - halfWidth) * sinA
-                });
-                rightWall.push({
-                    x: c.x + (rCenter + halfWidth) * cosA,
-                    y: c.y + (rCenter + halfWidth) * sinA
-                });
-                centerline.push({
-                    x: c.x + rCenter * cosA,
-                    y: c.y + rCenter * sinA
-                });
-            }
-        } else if (b.type === 'turn_right') {
-            const rCenter = TILE_SIZE / 2.0;
-            const c = b.center;
-            const startAngle = Math.atan2(b.startY - c.y, b.startX - c.x);
-            const arcLen = (Math.PI / 2.0) * rCenter;
-            const steps = Math.max(12, Math.ceil(arcLen / stepSize));
-
-            for (let i = 1; i <= steps; i++) {
-                const angle = startAngle - (Math.PI / 2.0) * (i / steps);
-                const cosA = Math.cos(angle);
-                const sinA = Math.sin(angle);
-                leftWall.push({
-                    x: c.x + (rCenter + halfWidth) * cosA,
-                    y: c.y + (rCenter + halfWidth) * sinA
-                });
-                rightWall.push({
-                    x: c.x + (rCenter - halfWidth) * cosA,
-                    y: c.y + (rCenter - halfWidth) * sinA
-                });
-                centerline.push({
-                    x: c.x + rCenter * cosA,
-                    y: c.y + rCenter * sinA
-                });
+        for (const [lat, side, under] of [[half, walls.left, walls.underLeft], [-half, walls.right, walls.underRight]]) {
+            if (passesUnder.has(b)) {
+                side.push(wallStrip(b, lat, 0, edge), wallStrip(b, lat, 1 - edge, 1));
+                under.push(wallStrip(b, lat, edge, 1 - edge));
+            } else {
+                side.push(wallStrip(b, lat, 0, 1));
             }
         }
     }
-
-    return { leftWall, rightWall, centerline };
+    return walls;
 }
 
-function buildIndexedFaceSetWall(pts, name, colorStr, wallHeight) {
-    const N = pts.length;
-    if (N < 2) return '';
+// The simulator expects the crossing at the origin with the deck running along X,
+// so the whole world is moved and turned to put the first underpass there.
+function worldFrame(crossings) {
+    if (crossings.length === 0) return { x: 0, y: 0, h: 0 };
+    return { ...blockCell(crossings[0].deck), h: crossings[0].deck.startHeading };
+}
 
-    // Check if the track forms a closed loop
-    const dist = Math.hypot(pts[0].x - pts[N - 1].x, pts[0].y - pts[N - 1].y);
-    const isClosed = dist < 0.20;
+function toWorld(frame, x, y) {
+    const dx = x - frame.x;
+    const dy = y - frame.y;
+    const [wx, wy] = [[dx, dy], [dy, -dx], [-dx, -dy], [-dy, dx]][frame.h];
+    return { x: wx, y: wy };
+}
 
-    // ENU Coordinate System: (x, y) are horizontal floor coordinates, Z is height (0 to wallHeight)
-    const coordLines = [];
-    // Bottom vertices (z = 0.0000)
-    for (let i = 0; i < N; i++) {
-        coordLines.push(`${pts[i].x.toFixed(4)} ${pts[i].y.toFixed(4)} 0.0000`);
+function faceSet(coords, indices) {
+    return `IndexedFaceSet {
+        coord Coordinate {
+          point [ ${coords.join(', ')} ]
+        }
+        coordIndex [ ${indices.join(', ')} ]
+      }`;
+}
+
+// Two-sided quads for a set of open wall strips
+function wallFaceSet(strips, frame) {
+    const bottom = [];
+    const top = [];
+    for (const p of strips.flat()) {
+        const w = toWorld(frame, p.x, p.y);
+        bottom.push(`${w.x.toFixed(4)} ${w.y.toFixed(4)} ${p.zb.toFixed(4)}`);
+        top.push(`${w.x.toFixed(4)} ${w.y.toFixed(4)} ${p.zt.toFixed(4)}`);
     }
-    // Top vertices (z = wallHeight)
-    for (let i = 0; i < N; i++) {
-        coordLines.push(`${pts[i].x.toFixed(4)} ${pts[i].y.toFixed(4)} ${wallHeight.toFixed(4)}`);
+    const n = bottom.length;
+    const indices = [];
+    let off = 0;
+    for (const strip of strips) {
+        for (let i = off; i < off + strip.length - 1; i++) {
+            indices.push(`${i}, ${i + 1}, ${i + 1 + n}, ${i + n}, -1`);
+            indices.push(`${i}, ${i + n}, ${i + 1 + n}, ${i + 1}, -1`);
+        }
+        off += strip.length;
     }
-    const coordStr = coordLines.join(', ');
+    return faceSet(bottom.concat(top), indices);
+}
 
-    // Generate quad face indices with two-sided normal support
-    const indexLines = [];
-    const maxI = isClosed ? N : N - 1;
-    for (let i = 0; i < maxI; i++) {
-        const next = (i + 1) % N;
-        // Quad face front: (bottom_i, bottom_next, top_next, top_i)
-        indexLines.push(`${i}, ${next}, ${next + N}, ${i + N}, -1`);
-        // Quad face reverse for 2-sided LiDAR collision
-        indexLines.push(`${i}, ${i + N}, ${next + N}, ${next}, -1`);
-    }
-
-    const indexStr = indexLines.join(', ');
-
-    return `Solid {
-  name "${name}"
-  contactMaterial "wall"
-  children [
-    Shape {
+function wallShape(strips, colorStr, frame) {
+    return `    Shape {
       appearance PBRAppearance {
         baseColor ${colorStr}
         roughness 0.5
         metalness 0.1
       }
-      geometry IndexedFaceSet {
-        coord Coordinate {
-          point [ ${coordStr} ]
+      geometry ${wallFaceSet(strips, frame)}
+    }`;
+}
+
+// parts: [[strips, colour], ...]
+function wallSolid(parts, name, frame, def = '') {
+    return `${def ? `DEF ${def} ` : ''}Solid {
+  name "${name}"
+  contactMaterial "wall"
+  children [
+${parts.map(([strips, color]) => wallShape(strips, color, frame)).join('\n')}
+  ]
+  boundingObject ${wallFaceSet(parts.flatMap(([strips]) => strips), frame)}
+}`;
+}
+
+// Collision: a heightfield per ramp and a box per deck tile (a triangle mesh makes the wheels
+// bounce). The visible road is a separate node without collision that the ToFs do not see.
+function bridgeSolids(frame) {
+    const elevated = trackBlocks.filter(b => b.type === 'deck' || b.type.startsWith('ramp'));
+    if (elevated.length === 0) return [];
+
+    const width = TRACK_WIDTH + 0.03;
+    const slices = Math.round(TILE_SIZE / 0.04);
+    const physics = [];
+    const coords = [];
+    const indices = [];
+
+    for (const b of elevated) {
+        const yaw = ((b.startHeading - frame.h + 4) % 4) * (Math.PI / 2.0);
+        if (b.type === 'deck') {
+            const c = blockCell(b);
+            const w = toWorld(frame, c.x, c.y);
+            physics.push(`Pose { translation ${w.x.toFixed(4)} ${w.y.toFixed(4)} ${(BRIDGE_HEIGHT - DECK_THICK / 2.0).toFixed(4)} rotation 0 0 1 ${yaw.toFixed(6)} children [ Box { size ${TILE_SIZE.toFixed(4)} ${width.toFixed(4)} ${DECK_THICK.toFixed(4)} } ] }`);
+        } else {
+            const corner = pointOnBlock(b, 0, -width / 2.0);
+            const w = toWorld(frame, corner.x, corner.y);
+            const row = [];
+            for (let i = 0; i <= slices; i++) row.push(roadHeight(b, i / slices).toFixed(5));
+            physics.push(`Pose { translation ${w.x.toFixed(4)} ${w.y.toFixed(4)} 0 rotation 0 0 1 ${yaw.toFixed(6)} children [ ElevationGrid { xDimension ${slices + 1} xSpacing ${(TILE_SIZE / slices).toFixed(6)} yDimension 2 ySpacing ${width.toFixed(4)} height [ ${row.join(' ')} ${row.join(' ')} ] } ] }`);
         }
-        coordIndex [ ${indexStr} ]
+
+        const first = coords.length;
+        for (let i = 0; i <= slices; i++) {
+            const t = i / slices;
+            const z = roadHeight(b, t);
+            for (const zz of [z, z - DECK_THICK]) {
+                for (const lat of [-width / 2.0, width / 2.0]) {
+                    const p = pointOnBlock(b, t, lat);
+                    const w = toWorld(frame, p.x, p.y);
+                    coords.push(`${w.x.toFixed(4)} ${w.y.toFixed(4)} ${zz.toFixed(4)}`);
+                }
+            }
+        }
+        for (let i = 0; i < slices; i++) {
+            // Per slice: 0 top right, 1 top left, 2 bottom right, 3 bottom left
+            const a = first + 4 * i;
+            const c = a + 4;
+            indices.push(`${a}, ${c}, ${c + 1}, ${a + 1}, -1`);
+            indices.push(`${a + 2}, ${a + 3}, ${c + 3}, ${c + 2}, -1`);
+            indices.push(`${a + 2}, ${c + 2}, ${c}, ${a}, -1`);
+            indices.push(`${a + 1}, ${c + 1}, ${c + 3}, ${a + 3}, -1`);
+        }
+    }
+
+    return [`DEF BRIDGE_DECK_PHYSICS Solid {
+  name "bridge_deck_physics"
+  contactMaterial "default"
+  boundingObject Group {
+    children [
+      ${physics.join('\n      ')}
+    ]
+  }
+}`, `DEF BRIDGE_DECK_VISUAL Solid {
+  name "bridge_deck_visual"
+  children [
+    Shape {
+      appearance PBRAppearance {
+        baseColor 0.14 0.18 0.26
+        roughness 0.75
+        metalness 0.15
       }
+      geometry ${faceSet(coords, indices)}
     }
   ]
-  boundingObject IndexedFaceSet {
-    coord Coordinate {
-      point [ ${coordStr} ]
-    }
-    coordIndex [ ${indexStr} ]
-  }
-}`;
+}`];
+}
+
+// Initial camera: looks down at the middle of the track, from far enough to see all of it,
+// with the longer side of the track across the screen
+function viewpointFor(points) {
+    const xs = points.map(p => p.x);
+    const ys = points.map(p => p.y);
+    const midX = (Math.min(...xs) + Math.max(...xs)) / 2.0;
+    const midY = (Math.min(...ys) + Math.max(...ys)) / 2.0;
+    const spanX = Math.max(...xs) - Math.min(...xs);
+    const spanY = Math.max(...ys) - Math.min(...ys);
+    const yaw = spanY > spanX ? 0.0 : Math.PI / 2.0; // look east or north
+    const across = Math.max(spanX, spanY);
+    const depth = Math.min(spanX, spanY);
+    const pitch = 55.0 * Math.PI / 180.0;
+    // Half angles of the default Webots view: horizontal, and vertical on a wide window
+    const tanH = Math.tan(0.785398 / 2.0);
+    const tanV = tanH / 1.6;
+    const dist = 1.15 * Math.max(across / 2.0 / tanH, depth * Math.sin(pitch) / 2.0 / tanV) + depth * Math.cos(pitch) / 2.0;
+
+    // Axis-angle of "turn by yaw, then tilt down by pitch"
+    const w = Math.cos(yaw / 2) * Math.cos(pitch / 2);
+    const x = -Math.sin(yaw / 2) * Math.sin(pitch / 2);
+    const y = Math.cos(yaw / 2) * Math.sin(pitch / 2);
+    const z = Math.sin(yaw / 2) * Math.cos(pitch / 2);
+    const angle = 2.0 * Math.acos(w);
+    const s = Math.sin(angle / 2.0);
+    const back = dist * Math.cos(pitch);
+
+    return {
+        orientation: [x / s, y / s, z / s, angle].map(v => v.toFixed(4)).join(' '),
+        position: [midX - back * Math.cos(yaw), midY - back * Math.sin(yaw), dist * Math.sin(pitch)].map(v => v.toFixed(2)).join(' ')
+    };
 }
 
 function generateWebotsWBT() {
@@ -1652,39 +1789,45 @@ function generateWebotsWBT() {
     }
 
     const wallHeight = WALL_HEIGHT;
-    const { leftWall, rightWall } = buildTrackWallPoints(0.04);
+    const { crossings, overlaps } = analyzeLayout();
+    if (overlaps > 0) {
+        alert('Some tiles overlap. Only a straight passing sideways under a bridge deck may share a tile.');
+        return null;
+    }
+    if (cursor.level === 1) {
+        alert('The track ends up on the bridge. Add a ramp down (R) first.');
+        return null;
+    }
+
+    const frame = worldFrame(crossings);
+    const walls = buildWalls(crossings);
+    const items = obstacles.map(obs => {
+        if (obs.type === 'circle') {
+            const c = toWorld(frame, obs.cx, obs.cy);
+            return { type: 'circle', cx: c.x, cy: c.y, radius: obs.radius };
+        }
+        const a = toWorld(frame, obs.x1, obs.y1);
+        const b = toWorld(frame, obs.x2, obs.y2);
+        return { type: 'rect', x1: a.x, y1: a.y, x2: b.x, y2: b.y };
+    });
+    const start = toWorld(frame, robotStartPose.x, robotStartPose.y);
 
     // Compute bounding box for floor arena and camera viewpoint
-    let minX = robotStartPose.x - 2.0;
-    let maxX = robotStartPose.x + 2.0;
-    let minY = robotStartPose.y - 2.0;
-    let maxY = robotStartPose.y + 2.0;
-
-    for (const p of leftWall) {
-        minX = Math.min(minX, p.x);
-        maxX = Math.max(maxX, p.x);
-        minY = Math.min(minY, p.y);
-        maxY = Math.max(maxY, p.y);
+    const points = [{ x: start.x - 2.0, y: start.y - 2.0 }, { x: start.x + 2.0, y: start.y + 2.0 }];
+    for (const strip of [...walls.left, ...walls.right]) {
+        for (const p of strip) points.push(toWorld(frame, p.x, p.y));
     }
-    for (const p of rightWall) {
-        minX = Math.min(minX, p.x);
-        maxX = Math.max(maxX, p.x);
-        minY = Math.min(minY, p.y);
-        maxY = Math.max(maxY, p.y);
-    }
-    for (const obs of obstacles) {
+    for (const obs of items) {
         if (obs.type === 'rect') {
-            minX = Math.min(minX, obs.x1, obs.x2);
-            maxX = Math.max(maxX, obs.x1, obs.x2);
-            minY = Math.min(minY, obs.y1, obs.y2);
-            maxY = Math.max(maxY, obs.y1, obs.y2);
-        } else if (obs.type === 'circle') {
-            minX = Math.min(minX, obs.cx - obs.radius);
-            maxX = Math.max(maxX, obs.cx + obs.radius);
-            minY = Math.min(minY, obs.cy - obs.radius);
-            maxY = Math.max(maxY, obs.cy + obs.radius);
+            points.push({ x: obs.x1, y: obs.y1 }, { x: obs.x2, y: obs.y2 });
+        } else {
+            points.push({ x: obs.cx - obs.radius, y: obs.cy - obs.radius }, { x: obs.cx + obs.radius, y: obs.cy + obs.radius });
         }
     }
+    const minX = Math.min(...points.map(p => p.x));
+    const maxX = Math.max(...points.map(p => p.x));
+    const minY = Math.min(...points.map(p => p.y));
+    const maxY = Math.max(...points.map(p => p.y));
 
     const spanX = Math.max(5.0, (maxX - minX));
     const spanY = Math.max(5.0, (maxY - minY));
@@ -1693,9 +1836,10 @@ function generateWebotsWBT() {
 
     const arenaW = Math.max(16, Math.ceil(spanX + 8));
     const arenaH = Math.max(16, Math.ceil(spanY + 8));
-    const viewDist = Math.max(7.0, Math.max(spanX, spanY) * 1.35);
+    const trackPoints = [...walls.left, ...walls.right].flat().map(p => toWorld(frame, p.x, p.y));
+    const view = viewpointFor(trackPoints.concat(points.slice(2)));
 
-    const yawRad = robotStartPose.yaw_deg * (Math.PI / 180.0);
+    const yawRad = (robotStartPose.yaw_deg - frame.h * 90) * (Math.PI / 180.0);
     const robotRotZ = yawRad - (Math.PI / 2.0);
 
     const lines = [
@@ -1712,6 +1856,7 @@ function generateWebotsWBT() {
         '  ]',
         '  title "Folkrace Track World"',
         '  basicTimeStep 8.333333',
+        '  optimalThreadCount 4',
         '  contactProperties [',
         '    ContactProperties {',
         '      material1 "tire"',
@@ -1765,16 +1910,18 @@ function generateWebotsWBT() {
         '  ]',
         '}',
         'Viewpoint {',
-        '  orientation 0.65 0.35 0.67 1.85',
-        `  position ${(midX).toFixed(2)} ${(midY - viewDist * 0.55).toFixed(2)} ${(viewDist * 0.95).toFixed(2)}`,
+        `  orientation ${view.orientation}`,
+        `  position ${view.position}`,
         '}',
         'TexturedBackground {',
         '  texture "dusk"',
         '}',
         'TexturedBackgroundLight {',
         '  luminosity 1.2',
+        '  castShadows FALSE',
         '}',
-        'RectangleArena {',
+        'DEF TRACK_FLOOR RectangleArena {',
+        `  translation ${midX.toFixed(2)} ${midY.toFixed(2)} 0`,
         `  floorSize ${arenaW} ${arenaH}`,
         '  floorTileSize 1 1',
         '  floorAppearance PBRAppearance {',
@@ -1785,13 +1932,19 @@ function generateWebotsWBT() {
         ''
     ];
 
-    // Left & Right Watertight Boundary Walls
-    lines.push(buildIndexedFaceSetWall(leftWall, "track_left_wall", "0.95 0.15 0.35", wallHeight));
-    lines.push(buildIndexedFaceSetWall(rightWall, "track_right_wall", "0.20 0.60 0.95", wallHeight));
+    // Bridge road, then the left & right boundary walls
+    lines.push(...bridgeSolids(frame));
+    const red = "0.95 0.15 0.35";
+    const blue = "0.20 0.60 0.95";
+    lines.push(wallSolid([[walls.left, red]], "track_left_wall", frame));
+    lines.push(wallSolid([[walls.right, blue]], "track_right_wall", frame));
+    if (crossings.length > 0) {
+        lines.push(wallSolid([[walls.underLeft, red], [walls.underRight, blue]], "underpass_crossing_walls", frame, "UNDERPASS_CROSSING_WALLS"));
+    }
 
     // Custom Obstacles (Pillars & Boxes)
-    for (let idx = 0; idx < obstacles.length; idx++) {
-        const obs = obstacles[idx];
+    for (let idx = 0; idx < items.length; idx++) {
+        const obs = items[idx];
         if (obs.type === 'circle') {
             lines.push(`Solid {
   name "slalom_pillar_${idx}"
@@ -1847,10 +2000,11 @@ function generateWebotsWBT() {
         const sX = startLine ? startLine.x : trackBlocks[0].startX;
         const sY = startLine ? startLine.y : trackBlocks[0].startY;
         const sH = startLine ? startLine.heading : trackBlocks[0].startHeading;
-        const sYaw = sH * (Math.PI / 2.0);
+        const sYaw = (sH - frame.h) * (Math.PI / 2.0);
+        const line = toWorld(frame, sX, sY);
 
-        lines.push(`Pose {
-  translation ${sX.toFixed(4)} ${sY.toFixed(4)} 0.002
+        lines.push(`DEF START_FINISH_LINE Pose {
+  translation ${line.x.toFixed(4)} ${line.y.toFixed(4)} 0.002
   rotation 0 0 1 ${sYaw.toFixed(4)}
   children [
     Shape {
@@ -1868,7 +2022,7 @@ function generateWebotsWBT() {
 
     // Autonomous Folkrace Robot (only_front_tofs proto, front is local +Y so yaw=0 -> -pi/2)
     lines.push(`only_front_tofs {
-  translation ${robotStartPose.x.toFixed(4)} ${robotStartPose.y.toFixed(4)} 0.0275
+  translation ${start.x.toFixed(4)} ${start.y.toFixed(4)} 0.0275
   rotation 0 0 1 ${robotRotZ.toFixed(4)}
   name "Folkrace"
   controller "tof_path_planner"
@@ -1915,23 +2069,7 @@ initial_pose:
         png_b64: pngBase64,
         yaml: yamlContent,
         wbt: wbtContent || '',
-        track_json: JSON.stringify({
-            parameters: {
-                tileSize: TILE_SIZE,
-                trackWidth: TRACK_WIDTH,
-                wallMargin: WALL_MARGIN,
-                wallHeight: WALL_HEIGHT
-            },
-            initial_pose: {
-                x: robotStartPose.x,
-                y: robotStartPose.y,
-                yaw_deg: robotStartPose.yaw_deg,
-                yaw_rad: robotStartPose.yaw_deg * Math.PI / 180.0
-            },
-            blocks: trackBlocks,
-            obstacles: obstacles,
-            startLine: startLine
-        }, null, 2)
+        track_json: JSON.stringify(layoutData(), null, 2)
     };
 
     showToast('Saving track bundle to data/maps/...', 'success');

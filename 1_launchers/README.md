@@ -23,7 +23,7 @@ Internal cross-imports (e.g., [`5_local_flight_replay.py`](file:///c:/Users/nurm
 
 | # | Category | Launcher Script | Description | Primary Target |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | Simulation | [`1_champion_preview.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/1_champion_preview.py) | Launches Webots 3D champion preview (`track_racing.wbt`) with dynamic obstacle avoidance AND live 2D telemetry radar simultaneously. | Webots / Python |
+| **1** | Simulation | [`1_champion_preview.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/1_champion_preview.py) | Launches Webots 3D champion preview (`track_main.wbt`) with dynamic obstacle avoidance AND live 2D telemetry radar simultaneously. | Webots / Python |
 | **2** | Simulation | [`2_fast_champion_drive.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/2_fast_champion_drive.py) | Ultra-lean champion 3D drive launcher for maximum real-time rendering & physics performance (zero GUI, zero UDP/HUD overhead). | Webots |
 | **3** | GA Training | [`3_ga_dashboard.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/3_ga_dashboard.py) | Standalone real-time Genetic Algorithm / CMA-ES convergence, fitness progress, and generational metric dashboard. | Workstation |
 | **4** | **Pi 4** | [`4_pi4_debug_studio.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/4_pi4_debug_studio.py) | Raspberry Pi 4 Dual-Core Debug Studio: Web Tactical Mission Control & SQLite Black Box with frame-by-frame time-travel scrubbing. | Pi 4 / Browser |
@@ -32,7 +32,7 @@ Internal cross-imports (e.g., [`5_local_flight_replay.py`](file:///c:/Users/nurm
 | **7** | **ESP32** | [`7_esp32_imu_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/7_esp32_imu_gui.py) | Physical ESP32 BNO086 9-DOF IMU 3D mission dashboard, artificial horizon, compass, G-force, and real-time waveform GUI. | ESP32-S3 (Main) |
 | **8** | **ESP32** | [`8_esp32_servo_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/8_esp32_servo_gui.py) | Physical ESP32 high-rate digital steering servo test bench, center trimming, and dynamic frequency sweep GUI. | ESP32-S3 (Main) |
 | **9** | **STM32** | [`9_stm32_encoder_motor_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/9_stm32_encoder_motor_gui.py) | STM32G474 MT6816 SPI magnetic angle encoder & motor closed-loop bench calibration GUI (Dual-motor FOC tuning). | STM32G474 (Axle MCUs) |
-| **10** | Tool | [`10_track_studio.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/10_track_studio.py) | Modular 1200mm Race Track Designer Studio (Local Web UI on port 8088) for designing standard Folkrace courses, exporting ToF Webots `.wbt` worlds, and saving local `data/maps/` bundles. | Browser / http.server |
+| **10** | Tool | [`10_track_studio.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/10_track_studio.py) | Modular 1200mm Race Track Designer Studio (Local Web UI on port 8088) for designing standard Folkrace courses, exporting ToF Webots `.wbt` worlds, and saving local `data/maps/` bundles. `python tools/import_track.py <export.wbt>` makes an export the main test track. | Browser / http.server |
 
 ---
 
@@ -42,7 +42,7 @@ Internal cross-imports (e.g., [`5_local_flight_replay.py`](file:///c:/Users/nurm
 ```bash
 python 1_launchers/1_champion_preview.py
 ```
-* Launches Webots with the dynamic obstacle world (`track_racing.wbt`) and companion 2D telemetry radar GUI.
+* Launches Webots with the dynamic obstacle world (`track_main.wbt`) and companion 2D telemetry radar GUI.
 * Use `python 1_launchers/2_fast_champion_drive.py` for maximum real-time FPS without GUI/UDP overhead.
 * Both open a normal Webots window for watching. GA workers and the automated tests in `tools/` run in the background with no window (`tools/webots_background.py`).
 

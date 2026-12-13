@@ -2,7 +2,7 @@
 ================================================================================
   LAUNCHER: FAST CHAMPION PURE 3D DRIVE (MAX REAL-TIME PERFORMANCE)
 ================================================================================
-  Launches Webots real-time mode with track_racing.wbt for direct 3D visual
+  Launches Webots real-time mode with track_main.wbt for direct 3D visual
   driving evaluation with dynamic moving obstacles.
 
   Stripped of all background GUI processes, high-rate UDP broadcast streaming,
@@ -26,7 +26,7 @@ import subprocess
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEBOTS_DIR = os.path.join(ROOT_DIR, "5_webots")
 MY_PROJECT_DIR = os.path.join(WEBOTS_DIR, "simulation", "my_project")
-WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", "track_racing.wbt")
+WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", "track_main.wbt")
 GA_OPTIMIZER_DIR = os.path.join(WEBOTS_DIR, "optimization", "ga_planner_optimizer")
 BEST_GENOME_PATH = os.path.join(GA_OPTIMIZER_DIR, "best_planner_genome.json")
 WEBOTS_BIN = r"C:\Program Files\Webots\msys64\mingw64\bin\webots.exe"

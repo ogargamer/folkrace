@@ -168,6 +168,8 @@ def convert_json_to_webots_wbt(json_path, output_wbt_path=None, wall_height=0.12
     obstacles = track_data.get("obstacles", [])
     start_line = track_data.get("startLine", None)
     blocks = track_data.get("blocks", [])
+    if any(b.get("type") in ("ramp_up", "deck", "ramp_down") for b in blocks):
+        raise SystemExit("This layout has a bridge: export the .wbt from the web builder (10_track_studio.py).")
 
     left_wall, right_wall, centerline = build_track_wall_polygons(track_data)
 

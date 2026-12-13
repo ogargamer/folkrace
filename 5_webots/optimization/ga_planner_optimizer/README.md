@@ -39,12 +39,12 @@ Every candidate drives each scenario with a weight above 0. The score is the wei
 
 | Scenario | What happens |
 |---|---|
-| `forward` | Normal lap (left turns), all opponents going our way |
-| `reverse_lap` | The same track driven the other way (right turns) |
+| `forward` | Normal lap, all opponents going our way |
+| `reverse_lap` | The same track driven the other way |
 | `one_oncoming` | Normal lap, one robot (`opponent_dirs`) comes towards us |
 | `all_oncoming` | All three come towards us |
 
-### Opponents (`track_racing.wbt`, `OPPONENT_PROFILES` in `tof_path_planner.py`)
+### Opponents (`track_main.wbt`, `OPPONENT_PROFILES` in `tof_path_planner.py`)
 
 | Robot | Speed |
 |---|---|
@@ -52,15 +52,17 @@ Every candidate drives each scenario with a weight above 0. The score is the wei
 | `opponent_500g` | Slightly slower |
 | `opponent_700g` | Very slow |
 
-`track_rivals.wbt` is the same track with three robots that are almost as fast as we are (`rival_*` in `OPPONENT_PROFILES`), all going our way. It is for overtaking and the opponent detector (`tools/run_webots_opponent_tests.py`); the optimizer does not use it.
+`track_main_rivals.wbt` is the same track with three robots that are almost as fast as we are (`rival_*` in `OPPONENT_PROFILES`), all going our way. It is for overtaking and the opponent detector (`tools/run_webots_opponent_tests.py`); the optimizer does not use it.
 
-Sizes and masses are in the world file, speed limits in `OPPONENT_PROFILES`. Their other genes are in `data/opponent_genome.json`. The optimizer never writes that file, so the opponents do not change during a run.
+Sizes, masses and start places are set in `tools/import_track.py`, which writes the world files; speed limits are in `OPPONENT_PROFILES`. Their other genes are in `data/opponent_genome.json`. The optimizer never writes that file, so the opponents do not change during a run.
 
 ### Tyre grip
 The simulator's planner assumes `SIM_TIRE_MU` in `vehicle_harness.py`, the same as the Webots floor (`coulombFriction` in the world file), which never changes. The real car starts from `tire_mu` in `brain/vehicle_config.json` and the grip estimator lowers it as the tyres get dusty. The `mu_friction` gene has no effect in either case.
 
 ### Fitness
 Distance, speed and laps, normalized to `FITNESS_BASE_DURATION_S`. A wall crash costs `FITNESS_COLLISION_PENALTY` and ends the run, a stall costs `FITNESS_STALL_PENALTY`. Each contact that we drive clear of shortly after (`pending_contacts` in `tof_path_planner.py`) gives `FITNESS_CONTACT_WIN_BONUS`, up to `FITNESS_CONTACT_WIN_MAX` per run.
+
+Scores from before 2026-12-14 come from another track and cannot be compared.
 
 ### Noise and the final check
 One run of the same genome varies by about 4%. After the search, the seed, the centre of the search and the three best runs are each driven `--check-repeats` times, and the best mean becomes `best_planner_genome.json`.
@@ -82,7 +84,8 @@ With `--save-dir` the live genome is not touched. On the 5800H laptop 10 workers
 ├── ga_evaluator.py              # Webots worker pool manager (no windows, via tools/webots_background.py)
 ├── test_ga_optimizer_offline.py # Offline verification tests
 └── data/
-    ├── cyan_champion_trajectory.csv # Racing line used to measure progress
+    ├── track_main_centerline.csv    # Lap line of the main track, measures progress (tools/import_track.py)
+    ├── cyan_champion_trajectory.csv # The same for the flat track of test_wrong_way.wbt
     └── opponent_genome.json         # Frozen genes for the opponent robots
 ```
 

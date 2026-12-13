@@ -1,0 +1,15 @@
+# Testing Driving Code
+
+Test as little as proves the change. Test once, when the change is finished, not after each edit.
+
+| What changed | What to run |
+|---|---|
+| Docs, rules, GUI, launchers, comments | Nothing |
+| One part (ToF, phone start, steering calibration, chassis, flight log, traction, opponent detector, lap mapping, GA) | That part's `test_*.py` only |
+| Planner, recovery, wrong-way watchdog or driving config | `python tools/run_tests.py shield` and one Webots scenario for what changed |
+| The user asks, or before uploading a big driving change to the Pi | `python tools/run_tests.py --webots` |
+
+- **Filter by name:** `python tools/run_tests.py <name part>` runs only the matching tests. The test files are `tools/test_*.py` and `test_*.py` next to the planner controller.
+- **One Webots scenario:** `python tools/run_webots_wrong_way_tests.py --world track_main --scenario T1_clean_fwd_opponents_25s` checks that the robot still drives. Traction and opponent detection have their own runners (`tools/run_webots_*_tests.py`).
+- **Compare alone:** results change with which scenarios ran before. To judge a change, run the same scenario alone with and without it, not one full run.
+- **No repeat runs** to confirm a pass. Repeats are for proving a tuning gain.

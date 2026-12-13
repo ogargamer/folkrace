@@ -210,6 +210,7 @@ class ImuTrackFlowMapper:
 
     def reset(self) -> None:
         """Clears all recorded track memory and localization state."""
+        self.last_input: Optional[tuple] = None
         # Lap-1 spatial recording lists
         self._rec_x: List[float] = []
         self._rec_y: List[float] = []
@@ -956,6 +957,8 @@ class ImuTrackFlowMapper:
         """
         Ingests one 60 Hz sensor frame and returns current predictive TrackFlowQuery.
         """
+        self.last_input = (v_est, yaw_rad, gyro_z_rad_s, x_odom, y_odom, dt, sim_time_s, pitch_rad,
+                           is_recovering, is_wrong_way, mu_friction, front_clear_m)  # for recorders
         if not self.enabled:
             self._last_query = TrackFlowQuery()
             return self._last_query

@@ -65,6 +65,7 @@ from brain.planner_config import (
     PLANNER_HZ,
     DT_PLANNER,
     PLANNER_DECIMATION,
+    MOVING_OBSTACLE_NAMES,
     TOF_TIME_STEP_MS,
     TOF_LATENCY_STEPS,
     ACTUATOR_LATENCY_STEPS,
@@ -361,27 +362,27 @@ class FolkraceVehicle:
         # Bridge-over-track ToF visibility masking (makes ramp deck & floor 100% invisible to Lidars
         # while keeping them visible in Webots 3D GUI, and prevents horizontal up-ramp rays from
         # seeing through the invisible ramp to hit the lower underpass crossing walls behind it).
-        self._tof_lidar_nodes: List[Any] = []
+        # The opponents are no supervisors, so ours does it for them as well.
+        self._bridge_robots: List[Dict[str, Any]] = []  # ours first: node, position field, ToF lidars, hidden
         self._underpass_walls_node: Any = None
-        self._underpass_walls_visible: Optional[bool] = None
-        self._has_bridge_world: bool = False
         if self.is_supervisor and hasattr(robot, "getFromDevice") and hasattr(robot, "getFromDef"):
             try:
-                for dev in self.tof_devices:
-                    if dev is not None:
-                        tag = getattr(dev, "_tag", dev)
-                        lnode = robot.getFromDevice(tag)
-                        if lnode is not None:
-                            self._tof_lidar_nodes.append(lnode)
-                bridge_phys = robot.getFromDef("BRIDGE_DECK_PHYSICS")
-                bridge_vis = robot.getFromDef("BRIDGE_DECK_VISUAL")
-                if bridge_phys is not None or bridge_vis is not None:
-                    self._has_bridge_world = True
+                if robot.getFromDef("BRIDGE_DECK_PHYSICS") is not None:
+                    own = [robot.getFromDevice(getattr(dev, "_tag", dev)) for dev in self.tof_devices if dev is not None]
+                    found = [(robot.getSelf(), own)]
+                    for name in MOVING_OBSTACLE_NAMES:
+                        node = robot.getFromDef(name)
+                        if node is not None:
+                            found.append((node, [node.getFromProtoDef(f"TOF_{k}") for k in range(1, 5)]))
+                    for node, lidars in found:
+                        self._bridge_robots.append({"node": node, "trans": node.getField("translation"),
+                                                    "lidars": lidars, "hidden": {}})
                     for def_name in ("BRIDGE_DECK_VISUAL", "TRACK_FLOOR", "START_FINISH_LINE"):
                         node = robot.getFromDef(def_name)
                         if node is not None:
-                            for lnode in self._tof_lidar_nodes:
-                                node.setVisibility(lnode, False)
+                            for rob in self._bridge_robots:
+                                for lnode in rob["lidars"]:
+                                    node.setVisibility(lnode, False)
                     self._underpass_walls_node = robot.getFromDef("UNDERPASS_CROSSING_WALLS")
             except Exception as e:
                 print(f"[VehicleHarness] Warning: Bridge ToF visibility setup failed: {e}", flush=True)
@@ -694,24 +695,24 @@ class FolkraceVehicle:
 
     def _update_bridge_tof_visibility(self) -> None:
         """
-        On bridge-over-track worlds (track_figure8.wbt), hides UNDERPASS_CROSSING_WALLS
-        from the robot's ToF Lidars ONLY while the robot is on the upper Eastbound
-        ramp/bridge corridor so horizontal ToFs cannot see through the ToF-invisible ramp
-        deck and falsely detect the lower tunnel wall behind it.
+        On tracks with a bridge, hides what is below it (UNDERPASS_CROSSING_WALLS and robots
+        driving there) from the ToF Lidars of every robot that is on the ramp/bridge corridor,
+        so horizontal ToFs cannot see through the ToF-invisible ramp deck.
+        The bridge is at the origin, along x (checked by tools/import_track.py).
         """
-        if self._underpass_walls_node is None or not self._tof_lidar_nodes or self._trans_field is None:
+        if self._underpass_walls_node is None:
             return
-        try:
-            pos = self._trans_field.getSFVec3f()
-            gx, gy, gz = float(pos[0]), float(pos[1]), float(pos[2])
-            on_upper_corridor = (gz >= 0.08) or (abs(gy) < 0.55 and abs(gx) > 0.55)
-            want_visible = not on_upper_corridor
-            if want_visible != self._underpass_walls_visible:
-                for lnode in self._tof_lidar_nodes:
-                    self._underpass_walls_node.setVisibility(lnode, want_visible)
-                self._underpass_walls_visible = want_visible
-        except Exception:
-            pass
+        places = [rob["trans"].getSFVec3f() for rob in self._bridge_robots]
+        below = [abs(x) < 0.6 and abs(y) < 0.6 and z < 0.08 for x, y, z in places]
+        for i, (rob, (x, y, z)) in enumerate(zip(self._bridge_robots, places)):
+            up = z >= 0.08 or (abs(y) < 0.55 and abs(x) > 0.55)
+            want = {-1: up, **{k: up and b for k, b in enumerate(below) if k != i}}
+            for k, hide in want.items():
+                if rob["hidden"].get(k, False) != hide:
+                    node = self._underpass_walls_node if k < 0 else self._bridge_robots[k]["node"]
+                    for lnode in rob["lidars"]:
+                        node.setVisibility(lnode, not hide)
+                    rob["hidden"][k] = hide
 
     def get_ground_truth_z(self) -> float:
         """Returns ground-truth world Z elevation (m) if supervisor available, else 0.0275."""

@@ -741,8 +741,11 @@ class AutonomousBrain:
 
         # 2c. Opponent detection at the pose the ToF frame was measured at. Reported only, does not steer yet.
         # Zones that tof_health filled in or held are guesses, so they go in as offline.
+        tof_pose = self.pose_tracker.pose_history[0]
+        since_tof = math.hypot(self.pose_tracker.x - tof_pose[0], self.pose_tracker.y - tof_pose[1])
         self.opponent_detector.update(
-            [r if r == h else 0.0 for r, h in zip(raw16, tof_health.ranges)], self.pose_tracker.pose_history[0], v_est, dt, pitch_rad, blocked=is_reversing
+            [r if r == h else 0.0 for r, h in zip(raw16, tof_health.ranges)], tof_pose, v_est, dt, pitch_rad, blocked=is_reversing,
+            place=(wrap_to_pi(tof_pose[2] - flow_frame), flow_q.s_m - since_tof, flow_q.confidence, flow_q.lap_length_m),
         )
 
         # Phase-aware & traffic-gated gap bias direction:

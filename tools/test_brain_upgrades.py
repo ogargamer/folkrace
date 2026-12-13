@@ -251,7 +251,9 @@ def test_seeded_turn1_breadcrumbs():
     # AutonomousBrain.reset() automatically seeds Turn-1 breadcrumbs
     brain = AutonomousBrain(disable_alt_solver=True)
     brain.reset((1.0, 2.0, 0.0))
-    assert len(brain.watchdog.breadcrumb_watchdog.breadcrumbs) >= 25
+    seeded = brain.watchdog.breadcrumb_watchdog
+    # The seeded trail reaches half the breadcrumb window back, whatever length that is set to
+    assert math.isclose(seeded.breadcrumbs[0].s_dist, -0.5 * seeded.effective_lookback_m, abs_tol=seeded.spacing_m)
     assert math.isclose(brain.watchdog.breadcrumb_watchdog.breadcrumbs[-1].x, 1.0, abs_tol=1e-6)
     assert math.isclose(brain.watchdog.breadcrumb_watchdog.breadcrumbs[-1].y, 2.0, abs_tol=1e-6)
     print("  -> PASSED")

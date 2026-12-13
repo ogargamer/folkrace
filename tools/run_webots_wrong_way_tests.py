@@ -3,7 +3,7 @@
 ================================================================================
   AUTOMATED HEADLESS WEBOTS 3D WRONG-WAY & RECOVERY TEST RUNNER
 ================================================================================
-  Launches headless Webots against test_wrong_way.wbt and track_racing.wbt
+  Launches headless Webots against test_wrong_way.wbt and track_main.wbt
   using WEBOTS_CONTROLLER_MODE=wrong_way_eval, collects structured JSON results,
   and prints a pass/fail summary table. Runs in the background with no window
   (tools/webots_background.py); pass --render to watch it.
@@ -31,7 +31,7 @@ WEBOTS_BIN = r"C:\Program Files\Webots\msys64\mingw64\bin\webots.exe"
 
 WORLDS = {
     "test_wrong_way": os.path.join(MY_PROJECT_DIR, "worlds", "test_wrong_way.wbt"),
-    "track_racing": os.path.join(MY_PROJECT_DIR, "worlds", "track_racing.wbt"),
+    "track_main": os.path.join(MY_PROJECT_DIR, "worlds", "track_main.wbt"),
 }
 
 
@@ -133,7 +133,7 @@ def run_world_eval(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run automated Webots 3D wrong-way & recovery tests.")
-    parser.add_argument("--world", choices=["test_wrong_way", "track_racing", "all"], default="all")
+    parser.add_argument("--world", choices=["test_wrong_way", "track_main", "all"], default="all")
     parser.add_argument("--scenario", default="all", help="Comma-separated scenario names or 'all'")
     parser.add_argument("--render", action="store_true", help="Launch Webots in real-time rendered mode")
     parser.add_argument("--timeout", type=float, default=240.0, help="Per-world wall-clock timeout in seconds")
@@ -141,7 +141,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=None, help="Optional Webots port")
     args = parser.parse_args()
 
-    world_list = ["test_wrong_way", "track_racing"] if args.world == "all" else [args.world]
+    world_list = ["test_wrong_way", "track_main"] if args.world == "all" else [args.world]
 
     print("=" * 80)
     print("  HEADLESS WEBOTS 3D WRONG-WAY & RECOVERY TEST SUITE")

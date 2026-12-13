@@ -432,6 +432,44 @@ OPP_HOLD_MIN_SPEED_MPS: float = 0.70
 OPP_HOLD_RECENT_S: float = 0.12         # it must also have moved that fast over just this last moment
 OPP_HOLD_MAX_FIT_ERR_M: float = 0.05    # "sure" only while its path is this smooth: it bends when the track slides to a wall
 OPP_HOLD_CLEAR_FRAC: float = 0.40       # share of the left places that must be seen through
+# With the walls learned along the lap (wall strip below): what stands free of them needs less proof
+OPP_USE_WALL_STRIP: bool = True
+OPP_ROOM_M: float = 0.10                # this far in front of the known wall it stands free
+OPP_MIN_FREE_FRAC: float = 0.80         # share of its track that must have been that free
+OPP_FREE_MIN_ZONES: int = 1             # zones needed then
+OPP_FREE_MIN_TRACK_S: float = 0.07      # these four replace the values above
+OPP_FREE_MIN_POINTS: int = 5
+OPP_FREE_MIN_MOVED_M: float = 0.12
+OPP_FREE_SURE_FRAMES: int = 1
+OPP_MAX_THIN_FRAC: float = 0.30         # "sure" only when at most this share of its track rests on a single zone,
+OPP_THIN_GAP_RATE_MPS: float = 0.80     # unless the distance to us changes this fast: the tunnel phantom rides along
+
+# Wall strip (brain/wall_strip.py): the usual distance to both walls for every place on the lap
+STRIP_STEP_M: float = 0.05              # spacing of the places along the lap
+STRIP_CELL_M: float = 0.04              # resolution across the track
+STRIP_HALF_WIDTH_M: float = 1.00        # walls further from the guide line are not stored
+STRIP_AHEAD_M: float = 1.70             # how far ahead of the car the strip is used and written
+STRIP_BEHIND_M: float = 0.30
+STRIP_MAX_RANGE_M: float = 1.30         # longer returns are too blurred to place a wall
+STRIP_LAPS: int = 7                     # the median is taken over this many latest laps
+STRIP_MIN_LAPS: int = 2                 # laps needed before a wall counts as known
+STRIP_BLUR: int = 1                     # neighbouring places that share their returns
+STRIP_MIN_RETURNS: int = 4              # returns a lap needs at one place to count there
+STRIP_FIXED_RETURNS: int = 8            # so many returns from one spot in one lap: something stands there
+STRIP_FIXED_LAPS: int = 2               # in this many laps: it is fixed, like a pillar
+STRIP_MIN_CONFIDENCE: float = 0.40      # of the place on the lap
+STRIP_MAX_PLACE_ERR_M: float = 0.80     # own place and the place on the lap may differ this much
+STRIP_MATCH_M: float = 0.15             # returns this close to the known wall correct the own place
+STRIP_GAIN: float = 0.40                # share of the correction taken per frame
+STRIP_DAMPING: float = 0.50             # keeps the correction small when only one wall is seen
+STRIP_MIN_FIT: float = 0.40             # share of the returns that must lie on known walls
+STRIP_MAX_BAD_FRAMES: int = 20          # after this many frames without, the place is searched anew
+STRIP_SEARCH_MAX_ERR_M: float = 0.09    # largest mean misfit of a newly found place
+STRIP_VIEW_FIT_M: float = 0.10          # an object only counts as free when this many of the other returns
+STRIP_VIEW_MIN_SHARE: float = 0.80      # lie this close to the known walls
+STRIP_VIEW_MIN_ZONES: int = 5
+STRIP_NEAR_PLACES: int = 2              # neighbouring places checked when asking for the room at a point
+STRIP_PILLAR_M: float = 0.10            # closer than this to a fixed spot counts as touching it
 
 
 # ==============================================================================

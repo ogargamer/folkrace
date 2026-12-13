@@ -30,7 +30,7 @@ python tools/ai_debug_suite.py pull --digest               # download the Pi 4 r
 ```
 
 ## Folkrace Telemetry & Verification Guardrails
-- **Cross-eyed ToF pods**: `tof_front_left_*` (ch 0..7) points right; `tof_front_right_*` (ch 8..15) points left (`0.0` = invalid/offline, open/saturated = the `tof_act >=` check in `tools/flight_analyzer.py`; the planner's own range limit is `TOF_MAX_RANGE_M` in `brain/planner_config.py`). ASCII radar is coarsely quantized and omits `candidate_lines`/costmap inflation; use `frame --json` for exact coordinates.
+- **Cross-eyed ToF pods**: `tof_front_left_*` (ch 0..7) points right; `tof_front_right_*` (ch 8..15) points left (`0.0` = invalid/offline, open/saturated = the `tof_act >=` check in `tools/flight_analyzer.py`, set from the range limit `TOF_MAX_RANGE_M` the recording was driven with, else the one in `brain/planner_config.py`). ASCII radar is coarsely quantized and omits `candidate_lines`/costmap inflation; use `frame --json` for exact coordinates.
 - **`slip_ratio` is not trustworthy** (pegged at 1.00 on ~70% of frames, so `SEVERE_SLIP` episodes are noise). Use `slip_state`, and for `.flog` v2+ recordings (ESP32 firmware with `SlipDiagPacket`) read the raw inputs it is built from via `frame` (`[raw terms: ...]`) or the `slip_diff_err` / `slip_axle_disc` / `slip_accel_mismatch` columns in `export` (csv/npz): rear-diff-vs-gyro (rad/s), front-vs-rear axle speed (m/s), `(v_wheel_ref - v_est)/dt - accel_fwd` (m/s^2). They are NaN/None for v1 `.flog` or older firmware.
 - **Do not trust `digest` blindly**:
   - Check **wheel tracking MAE (`cmd - act`)**, not just raw RPM lag (track turn direction creates Ackermann speed differences).

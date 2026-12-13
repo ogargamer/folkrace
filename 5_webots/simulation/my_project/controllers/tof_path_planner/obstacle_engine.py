@@ -20,6 +20,7 @@ CONTROLLERS_DIR = os.path.dirname(CURR_DIR)
 MY_PROJECT_DIR = os.path.dirname(CONTROLLERS_DIR)
 
 OWN_HULL_M = (0.15, 0.203)  # our width and length, the defaults in only_front_tofs.proto
+OTHER_LEVEL_M = 0.15        # robots this far apart in height are on and below the bridge, so they cannot touch
 
 
 class ReverseObstacleEngine:
@@ -266,11 +267,23 @@ class MovingObstacleManager:
                 ox, oy = self.engine.get_position_at_s(self.current_s[k])
                 field.setSFVec3f([float(ox), float(oy), self.elevation_z])
 
-    def touches_opponent(self, pose: Tuple[float, float, float]) -> bool:
-        """True when our hull at (x, y, yaw) touches any opponent's hull."""
+    def park(self) -> None:
+        """Stops the opponents and takes them off the track."""
+        self.set_paused(True)
+        for idx, opp in enumerate(self.opponent_robots):
+            opp["trans"].setSFVec3f([-20.0 - idx, -20.0, 0.0275])
+            opp["node"].setVelocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            opp["node"].resetPhysics()
+
+    def heights(self) -> List[float]:
+        """z of each opponent, in the order of update()."""
+        return [float(opp["trans"].getSFVec3f()[2]) for opp in self.opponent_robots]
+
+    def touches_opponent(self, pose: Tuple[float, float, float], z: float) -> bool:
+        """True when our hull at (x, y, yaw) and height z touches any opponent's hull."""
         for opp in self.opponent_robots:
             pos = opp["trans"].getSFVec3f()
-            if math.hypot(pos[0] - pose[0], pos[1] - pose[1]) > 0.27:
+            if math.hypot(pos[0] - pose[0], pos[1] - pose[1]) > 0.27 or abs(pos[2] - z) > OTHER_LEVEL_M:
                 continue
             rot = opp["rot"].getSFRotation()
             yaw = float(rot[3]) * (1.0 if rot[2] >= 0.0 else -1.0)

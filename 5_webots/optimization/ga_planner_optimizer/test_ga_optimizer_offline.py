@@ -43,7 +43,7 @@ def test_genome_codecs():
 
 def test_reverse_obstacle_engine():
     print("Testing Reverse Obstacle Engine...")
-    csv_path = os.path.join(GA_DIR, "data", "cyan_champion_trajectory.csv")
+    csv_path = os.path.join(GA_DIR, "data", "track_main_centerline.csv")
     engine = ReverseObstacleEngine(csv_path, speed_mps=0.50)
     assert engine.total_length > 10.0
     print(f"  -> Track total length: {engine.total_length:.3f} m")

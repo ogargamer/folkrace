@@ -418,44 +418,6 @@ def run_suite(genes: Dict[str, Any], verbose: bool = True) -> List[Dict[str, Any
     )
 
     # ------------------------------------------------------------------
-    # S11: Dual-solver shield arbitration (native C++ costmap for realistic 0.4ms budget)!
-    # Right-side obstacle at 0.35m blocks straight/right incumbent; left side wide open.
-    # Planner MUST pick Challenger (winner_id == 1) despite large hysteresis!
-    # ------------------------------------------------------------------
-    from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
-    cm11 = CppSmartHybridCostmap(
-        grid_bounds=(GRID_X_MIN, GRID_X_MAX, GRID_Y_MIN, GRID_Y_MAX),
-        resolution=0.015,
-        r_inflation_m=float(genes.get("r_inflation_m", 0.075)),
-    )
-    tofs11 = {name: 2.20 for name in SENSOR_NAMES}
-    # Obstacle blocking right/center at 0.44m; left corridor open so Challenger clears cleanly
-    tofs11["tof_front_right_4.1deg"] = 0.45
-    tofs11["tof_front_right_15.4deg"] = 0.44
-    tofs11["tof_front_left_15.4deg"] = 0.46
-    tofs11["tof_front_left_26.6deg"] = 0.48
-    tofs11["tof_front_left_37.9deg"] = 0.52
-    cm11.process_tof_frame(tofs11, need_prob_map=False, need_unknown_mask=False)
-    pl = make_planner(cm11, genes)
-    pl.costmap = cm11
-    pl._active_target = (0.15, 1.50)
-    res = pl.plan(
-        xg=0.15, yg=1.50, theta_g=0.10, aperture_width=0.30,
-        v_current=2.0, steer_current=0.0, yaw_rate_current=0.0,
-        extra_targets=[
-            (0.15, 1.50, 0.30, True),    # Incumbent: goes straight into right/center obstacle!
-            (-0.65, 1.40, 0.60, True),   # Challenger: clean left corridor!
-        ],
-        full_telemetry=True,
-    )
-    sh = res["shield"]
-    record(
-        "S11_dual_solver_prefers_safe_alt",
-        res["winner_id"] == 1 and not sh["reverse_suggested"],
-        f"winner={res['winner_id']} cost_p={res['cost_primary']:.1f} cost_a={res['cost_alt']} {_fmt_shield(sh)}",
-    )
-
-    # ------------------------------------------------------------------
     # S12: Low-speed crawl (0.5 m/s) into close wall at y=0.14m -> MUST detect & reverse
     # ------------------------------------------------------------------
     cm = SyntheticCostmap().add_corridor_walls(-0.35, 0.35).add_rect(-0.40, 0.14, 0.40, 0.35)

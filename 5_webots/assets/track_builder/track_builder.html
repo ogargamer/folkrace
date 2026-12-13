@@ -63,7 +63,11 @@
                     </div>
                     <div style="display: flex; justify-content: space-between; align-items: center;">
                         <label style="font-size: 11px; color: var(--text-muted); font-weight: 600;">Wall Height (mm)</label>
-                        <input type="number" id="input-wall-height" value="120" step="50" min="50" max="2000" style="width: 85px; background: var(--bg-card); border: 1px solid var(--border-color); color: var(--accent-amber); padding: 5px 8px; border-radius: 5px; font-family: 'JetBrains Mono', monospace; font-weight: 700; font-size: 12px; text-align: right;" title="3D Wall Height for Webots Simulation">
+                        <input type="number" id="input-wall-height" value="120" step="10" min="50" max="2000" style="width: 85px; background: var(--bg-card); border: 1px solid var(--border-color); color: var(--accent-amber); padding: 5px 8px; border-radius: 5px; font-family: 'JetBrains Mono', monospace; font-weight: 700; font-size: 12px; text-align: right;" title="3D Wall Height for Webots Simulation">
+                    </div>
+                    <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <label style="font-size: 11px; color: var(--text-muted); font-weight: 600;">Bridge Height (mm)</label>
+                        <input type="number" id="input-bridge-height" value="320" step="10" min="50" max="1000" style="width: 85px; background: var(--bg-card); border: 1px solid var(--border-color); color: var(--accent-amber); padding: 5px 8px; border-radius: 5px; font-family: 'JetBrains Mono', monospace; font-weight: 700; font-size: 12px; text-align: right;" title="Height of the bridge deck above the floor">
                     </div>
                     <div style="display: flex; justify-content: space-between; align-items: center; padding-top: 4px; border-top: 1px dashed rgba(255,255,255,0.08);">
                         <label style="font-size: 11px; color: var(--text-muted); font-weight: 600;">Wall Margin</label>
@@ -95,6 +99,14 @@
                         <span>Turn Right (90°)</span>
                         <span class="hotkey">D / →</span>
                     </button>
+                    <button class="btn-block btn-straight" id="btn-add-ramp" title="Add Ramp: up from the floor, down from the bridge (Hotkey: R)">
+                        <span class="icon">🌉</span>
+                        <span id="label-ramp">Ramp Up (Bridge)</span>
+                        <span class="hotkey">R</span>
+                    </button>
+                </div>
+                <div style="font-size: 10px; color: var(--text-muted); margin: 6px 0; text-align: center;">
+                    Bridge: Ramp Up, Straight (deck), Ramp Down. Lay a straight sideways across a deck tile to pass under it.
                 </div>
 
                 <button class="btn-undo" id="btn-undo-block" title="Undo / Delete Previous Block (Hotkey: Backspace or Down Arrow)">
@@ -183,11 +195,15 @@
                     </div>
                     <div class="stat-item">
                         <span class="stat-label">Track Width</span>
-                        <span class="stat-value">1.0 m</span>
+                        <span class="stat-value" id="stat-width">1.00 m</span>
                     </div>
                     <div class="stat-item">
                         <span class="stat-label">Wall Margin</span>
-                        <span class="stat-value">10 cm</span>
+                        <span class="stat-value" id="stat-margin">10.0 cm</span>
+                    </div>
+                    <div class="stat-item" style="grid-column: span 2;">
+                        <span class="stat-label">Bridges</span>
+                        <span class="stat-value" id="stat-bridge" style="color: var(--text-muted);">None</span>
                     </div>
                     <div class="stat-item" style="grid-column: span 2;">
                         <span class="stat-label">Loop Closure</span>
@@ -220,7 +236,7 @@
                     <span>🌐</span> Export Webots World (.wbt)
                 </button>
                 <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px; text-align: center;">
-                    Watertight Walls & only_front_tofs (tof_path_planner)
+                    To run it, copy the .wbt into 5_webots/simulation/my_project/worlds/
                 </div>
             </div>
 

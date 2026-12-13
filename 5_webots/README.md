@@ -38,7 +38,10 @@ The Webots simulation stack models the distributed physical architecture (Raspbe
 * **`optimization/ga_planner_optimizer/`**:
   * Multi-core headless Genetic Algorithm tuning pipeline optimizing MPC weights, lookahead horizons, and speed profiles.
 * **`worlds/`**:
-  * Active Webots simulation worlds (e.g. `track_racing.wbt` with modular 1200mm track walls and dynamic obstacles).
+  * `track_main.wbt`: the main track for the GA, the tests and the launchers: bridge over the track, straights, curves both ways, U-turns, pillars and boxes, three opponents.
+  * `track_main_rivals.wbt`: the same track with three robots almost as fast as we are.
+  * `test_wrong_way.wbt`: a flat track with pillars that can be raised, for the wrong-way studio and the W tests.
+  * To change the main track, draw it in `1_launchers/10_track_studio.py`, export the `.wbt` and run `python tools/import_track.py <export.wbt>`. It writes both main worlds and the lap line (`track_main_centerline.csv`).
 
 ---
 
@@ -52,7 +55,7 @@ The Webots simulation stack models the distributed physical architecture (Raspbe
 │       │   └── tof_path_planner/     # Main autonomous driving controller suite
 │       │       ├── cpp/              # C++ SL-MPC & OSQP solver source code
 │       │       └── data/             # Track reference curves and champion genomes
-│       ├── worlds/                   # Active simulation worlds (track_racing.wbt)
+│       ├── worlds/                   # Active simulation worlds (track_main.wbt)
 │       └── protos/                   # Robot model and dynamic obstacle protos
 ├── optimization/
 │   └── ga_planner_optimizer/         # Multi-core genetic algorithm parameter optimizer

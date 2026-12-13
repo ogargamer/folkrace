@@ -10,7 +10,7 @@
 import os
 import re
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import List, Tuple
 import numpy as np
 
 # Resolution of directory paths relative to this file
@@ -19,11 +19,8 @@ CONTROLLERS_DIR = os.path.dirname(CURR_DIR)
 MY_PROJECT_DIR = os.path.dirname(CONTROLLERS_DIR)
 
 
-def load_track_walls(world_path: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
-    """Loads exact left and right wall point coordinates from track_racing.wbt."""
-    if world_path is None:
-        world_path = os.path.join(MY_PROJECT_DIR, "worlds", "track_racing.wbt")
-
+def load_track_walls(world_path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Loads exact left and right wall point coordinates from a world file."""
     if not os.path.exists(world_path):
         return np.zeros((0, 2)), np.zeros((0, 2))
 
@@ -51,16 +48,13 @@ def load_track_walls(world_path: Optional[str] = None) -> Tuple[np.ndarray, np.n
     return np.zeros((0, 2)), np.zeros((0, 2))
 
 
-def load_track_walls_3d(world_path: Optional[str] = None) -> np.ndarray:
+def load_track_walls_3d(world_path: str) -> np.ndarray:
     """
     Loads 3D wall columns [x, y, z_bot, z_top] from a Webots world file
     (track_left_wall, track_right_wall, and optional underpass_crossing_walls).
     Supports both flat tracks and 3D bridge-over-track worlds without false
     cross-level wall collisions.
     """
-    if world_path is None:
-        world_path = os.path.join(MY_PROJECT_DIR, "worlds", "track_racing.wbt")
-
     if not os.path.exists(world_path):
         return np.zeros((0, 4), dtype=float)
 
