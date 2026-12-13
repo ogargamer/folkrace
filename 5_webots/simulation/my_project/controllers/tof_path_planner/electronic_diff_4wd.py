@@ -10,6 +10,8 @@
 import math
 import os
 import sys
+
+import numpy as np
 from typing import Optional, Dict, Any
 
 _CURR_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +36,7 @@ from brain.planner_config import (
     SLIP_GATE_SPEED_MPS,
     SLIP_THRESH_SPIN_RAD_S,
 )
+from brain.vehicle_params import SERVO_HORN_SPEED_RAD_S, STEERING_LINKAGE_LEFT, STEERING_LINKAGE_RIGHT
 
 V_SLIP_GATE = SLIP_GATE_SPEED_MPS         # m/s minimum speed to activate dynamic IMU slip detection
 THRESH_SPIN = SLIP_THRESH_SPIN_RAD_S      # rad/s gross yaw rate divergence threshold for oversteer
@@ -115,6 +118,7 @@ class ElectronicDifferential4WD:
         v_max=V_MAX_WHEEL,
         thresh_spin=THRESH_SPIN,
         max_servo_rate=SERVO_MAX_SPEED_RAD_S,
+        max_horn_rate=SERVO_HORN_SPEED_RAD_S,
         v_slip_gate=V_SLIP_GATE,
     ):
         self.L = wheelbase
@@ -131,9 +135,10 @@ class ElectronicDifferential4WD:
         self.max_servo_rate = max_servo_rate
         self.v_slip_gate = v_slip_gate
 
-        # PTK9794 @ 8.4V: 1510 +/- 271 us over a 2000 us / 180 deg span -> +/- 24.39 deg horn throw
-        self.max_horn_angle = (271.0 / 2000.0) * math.pi
-        self._linkage_gain = math.sin(self.max_steer) / math.sin(self.max_horn_angle)
+        # CAD linkage per side: (servo horn rad, fraction of full steering), same normalization as the ESP32
+        self.max_horn_rate = max_horn_rate
+        self._linkage_left = self._linkage_curve(STEERING_LINKAGE_LEFT)
+        self._linkage_right = self._linkage_curve(STEERING_LINKAGE_RIGHT)
 
         self.gyro_assist_enabled = True
         self.rear_tv_enabled = True
@@ -145,6 +150,21 @@ class ElectronicDifferential4WD:
         self.mu_os_cap_manual = False
 
         self.reset()
+
+    @staticmethod
+    def _linkage_curve(rows):
+        """Horn angles (rad) and matching fractions of full steering from (servo, inner, outer) degree rows."""
+        wheel = [0.0] + [0.5 * (inner + outer) for _, inner, outer in rows]
+        horn = [0.0] + [math.radians(servo) for servo, _, _ in rows]
+        return horn, [w / wheel[-1] for w in wheel]
+
+    def _steer_to_horn(self, steer_rad: float) -> float:
+        horn, frac = self._linkage_left if steer_rad >= 0.0 else self._linkage_right
+        return math.copysign(float(np.interp(abs(steer_rad) / self.max_steer, frac, horn)), steer_rad)
+
+    def _horn_to_steer(self, horn_rad: float) -> float:
+        horn, frac = self._linkage_left if horn_rad >= 0.0 else self._linkage_right
+        return math.copysign(float(np.interp(abs(horn_rad), horn, frac)) * self.max_steer, horn_rad)
 
     def reset(self) -> None:
         """Resets steering linkage, speed envelope, yaw references, derivative filter, and slip state."""
@@ -285,19 +305,17 @@ class ElectronicDifferential4WD:
             self._prev_delta_gyro_rad += math.copysign(max_d_gyro, gyro_diff)
         delta_gyro = self._prev_delta_gyro_rad
 
-        # Servo horn slew rate limit (22.0 rad/s) through non-linear tie-rod linkage
+        # The servo horn moves at its own speed; the CAD linkage turns that into wheel angle
         stabilized_target = max(-self.max_steer, min(self.max_steer, self.driver_steer_rad + delta_gyro))
-        sin_horn_target = max(-1.0, min(1.0, math.sin(stabilized_target) / self._linkage_gain))
-        target_horn = math.asin(sin_horn_target)
-        max_d_horn = self.max_servo_rate * safe_dt
+        target_horn = self._steer_to_horn(stabilized_target)
+        max_d_horn = self.max_horn_rate * safe_dt
         horn_diff = target_horn - self.current_horn_rad
         if abs(horn_diff) <= max_d_horn:
             self.current_horn_rad = target_horn
         else:
             self.current_horn_rad += math.copysign(max_d_horn, horn_diff)
 
-        sin_delta = max(-1.0, min(1.0, self._linkage_gain * math.sin(self.current_horn_rad)))
-        self.current_steer_rad = max(-self.max_steer, min(self.max_steer, math.asin(sin_delta)))
+        self.current_steer_rad = self._horn_to_steer(self.current_horn_rad)
         delta = self.current_steer_rad
 
         # ---------------------------------------------------------------------

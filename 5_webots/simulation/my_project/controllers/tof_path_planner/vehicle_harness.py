@@ -127,7 +127,7 @@ def to_py(obj: Any) -> Any:
     return obj
 
 
-def read_tof_multi_ray(dev: Any, noise_pct: float = 0.02) -> float:
+def read_tof_multi_ray(dev: Any) -> float:
     """Reads distance from Webots Lidar or DistanceSensor node."""
     val = TOF_MAX_RANGE_M
     if dev is None:
@@ -196,6 +196,31 @@ class LatencyQueue:
 # which never changes. The real car keeps TIRE_MU = 1.0 and lets the estimator lower it as the tyres
 # collect dust (see TRACTION_EST_MU_CLEAN in brain/planner_config.py).
 SIM_TIRE_MU = 0.8
+
+# Time from the steering signal moving until the wheels push back, on top of what Webots simulates
+# (servo reaction, tyre build-up, IMU age). Sized so command -> turning takes ~80 ms as on the V2 car.
+SIM_STEER_DEAD_TIME_S = float(os.environ.get("SIM_STEER_DEAD_TIME_S", 0.042))
+
+# ToF noise as seen on the car (2026-12-12 logs): a few mm of jitter plus rare one-frame jumps.
+SIM_TOF_NOISE = os.environ.get("SIM_TOF_NOISE", "1") != "0"
+SIM_TOF_NOISE_SEED = 0            # restarted every trial, so candidates are compared on equal terms
+SIM_TOF_SIGMA_M = 0.003           # jitter std = this + SIM_TOF_SIGMA_FRAC * range
+SIM_TOF_SIGMA_FRAC = 0.004
+SIM_TOF_JUMP_PROB = 0.008         # per zone and frame: range off by 15-40 %
+SIM_TOF_OPEN_PROB = 0.001         # per zone and frame: obstacle missed, zone reads open
+
+
+def add_tof_noise(val: float, rng: np.random.Generator) -> float:
+    """Real-car ToF noise on one zone range (m). Open zones stay open."""
+    if val >= TOF_MAX_RANGE_M - 0.01:
+        return val
+    u = rng.random()
+    if u < SIM_TOF_OPEN_PROB:
+        return TOF_MAX_RANGE_M
+    if u < SIM_TOF_OPEN_PROB + SIM_TOF_JUMP_PROB:
+        val *= 1.0 + float(rng.choice((-1.0, 1.0))) * float(rng.uniform(0.15, 0.40))
+    val += float(rng.normal(0.0, SIM_TOF_SIGMA_M + SIM_TOF_SIGMA_FRAC * val))
+    return max(TOF_MIN_RANGE_M, min(TOF_MAX_RANGE_M, val))
 
 
 class FolkraceVehicle:
@@ -459,6 +484,8 @@ class FolkraceVehicle:
         initial_tofs = {name: TOF_MAX_RANGE_M for name in TOF_SENSOR_NAMES}
         tof_queue_steps = max(1, int(round(TOF_LATENCY_STEPS / max(1, self.planner_decimation))))
         self.tof_queue = LatencyQueue(steps=tof_queue_steps, default_val=initial_tofs)
+        self.servo_queue = LatencyQueue(steps=int(round(SIM_STEER_DEAD_TIME_S / DT)), default_val=(0.0, 0.0))
+        self._tof_rng = np.random.default_rng(SIM_TOF_NOISE_SEED)
         start_x = float(self.x_est)
         start_y = float(self.y_est)
         start_yaw = float(self.yaw_est)
@@ -589,6 +616,8 @@ class FolkraceVehicle:
         # Reset latency queues & pose history
         initial_tofs = {name: TOF_MAX_RANGE_M for name in TOF_SENSOR_NAMES}
         self.tof_queue.reset(initial_tofs)
+        self.servo_queue.reset((0.0, 0.0))
+        self._tof_rng = np.random.default_rng(SIM_TOF_NOISE_SEED)
         sx = float(self.x_est)
         sy = float(self.y_est)
         syaw = float(self.yaw_est)
@@ -641,7 +670,6 @@ class FolkraceVehicle:
         """Reads all 16 ToF range zones (from 4-bank Lidars or 16 legacy devices) and returns a dict."""
         self._update_bridge_tof_visibility()
         cached_tofs: Dict[str, float] = {}
-        noise_pct = getattr(self, "tof_noise_pct", float(os.environ.get("TOF_NOISE_PCT", 0.0)))
         if self.tof_banks:
             for dev, zone_names in self.tof_banks:
                 n_zones = len(zone_names)
@@ -656,10 +684,7 @@ class FolkraceVehicle:
                             if 0.0 < v < best:
                                 best = v
                         val = max(TOF_MIN_RANGE_M, min(TOF_MAX_RANGE_M, float(best)))
-                        if noise_pct > 0.0 and val < (TOF_MAX_RANGE_M - 0.01):
-                            noise = float(np.random.uniform(-noise_pct, noise_pct)) * val
-                            val = float(np.clip(val + noise, 0.02, TOF_MAX_RANGE_M))
-                        cached_tofs[name] = val
+                        cached_tofs[name] = add_tof_noise(val, self._tof_rng) if SIM_TOF_NOISE else val
                 else:
                     for name in zone_names:
                         cached_tofs[name] = TOF_MAX_RANGE_M
@@ -668,10 +693,7 @@ class FolkraceVehicle:
                 dev = self.tofs.get(name)
                 if dev is not None:
                     val = read_tof_device(dev)
-                    if noise_pct > 0.0 and val < (TOF_MAX_RANGE_M - 0.01):
-                        noise = float(np.random.uniform(-noise_pct, noise_pct)) * val
-                        val = float(np.clip(val + noise, 0.02, TOF_MAX_RANGE_M))
-                    cached_tofs[name] = val
+                    cached_tofs[name] = add_tof_noise(val, self._tof_rng) if SIM_TOF_NOISE else val
                 else:
                     cached_tofs[name] = TOF_MAX_RANGE_M
         self.raw_tofs = cached_tofs
@@ -1042,10 +1064,11 @@ class FolkraceVehicle:
         self._last_rear_vtrq_avg = 0.5 * (float(diff_res["vtrq_ff_RL"]) + float(diff_res["vtrq_ff_RR"]))
 
         # 7. Apply Actuator Commands
+        steer_left, steer_right = self.servo_queue.update((diff_res["steer_left"], diff_res["steer_right"]))
         if self.servos.get("left"):
-            self.servos["left"].setPosition(diff_res["steer_left"])
+            self.servos["left"].setPosition(steer_left)
         if self.servos.get("right"):
-            self.servos["right"].setPosition(diff_res["steer_right"])
+            self.servos["right"].setPosition(steer_right)
 
         for k, omega_key in (("FL", "omega_FL"), ("FR", "omega_FR"), ("RL", "omega_RL"), ("RR", "omega_RR")):
             m = self.motors.get(k)

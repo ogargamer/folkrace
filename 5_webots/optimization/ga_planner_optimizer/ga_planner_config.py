@@ -88,13 +88,14 @@ MOVING_OBSTACLE_NAMES: List[str] = [
 #   opponent_dirs: +1 = along the normal lap direction, -1 = against it
 #   start_slots:   which world-file start pose each opponent takes
 GA_SCENARIOS: Dict[str, Dict[str, Any]] = {
-    "forward":      {"weight": 0.45, "reverse_lap": False, "opponent_dirs": [1, 1, 1], "start_slots": [0, 1, 2]},
-    "reverse_lap":  {"weight": 0.30, "reverse_lap": True, "opponent_dirs": [-1, -1, -1], "start_slots": [2, 1, 0]},
-    "one_oncoming": {"weight": 0.25, "reverse_lap": False, "opponent_dirs": [1, -1, 1], "start_slots": [0, 1, 2]},
+    "forward":      {"weight": 0.55, "reverse_lap": False, "opponent_dirs": [1, 1, 1], "start_slots": [0, 1, 2]},
+    "reverse_lap":  {"weight": 0.37, "reverse_lap": True, "opponent_dirs": [-1, -1, -1], "start_slots": [2, 1, 0]},
+    "one_oncoming": {"weight": 0.08, "reverse_lap": False, "opponent_dirs": [1, -1, 1], "start_slots": [0, 1, 2]},
     "all_oncoming": {"weight": 0.00, "reverse_lap": False, "opponent_dirs": [-1, -1, -1], "start_slots": [0, 1, 2]},
 }
 GA_TRAINING_SCENARIOS: List[str] = [name for name, sc in GA_SCENARIOS.items() if sc["weight"] > 0.0]
-SCENARIO_MIN_SHARE: float = 0.15  # Share of the score that comes from the worst scenario
+SCENARIO_MIN_SHARE: float = 0.15  # Share of the score that comes from the worst main scenario
+SCENARIO_MAIN_WEIGHT: float = 0.20  # Lighter scenarios (head-on traffic is rare) never count as the worst one
 
 # Track Origin Start Pose:
 ROBOT_START_POS: List[float] = [0.0, 0.0, 0.0275]
@@ -422,13 +423,14 @@ def compute_efficiency_multiplier(gene_dict: Optional[Dict[str, Any]]) -> float:
 
 
 def combine_scenario_fitness(fitness_by_name: Dict[str, float]) -> float:
-    """Weighted average over the scenarios driven, plus a share for the worst one."""
+    """Weighted average over the scenarios driven, plus a share for the worst main one."""
     weights = {n: float(GA_SCENARIOS[n]["weight"]) for n in fitness_by_name}
     total = sum(weights.values())
     if total <= 0.0:  # check-only scenarios
         return float(np.mean(list(fitness_by_name.values())))
     avg = sum(weights[n] * f for n, f in fitness_by_name.items()) / total
-    return (1.0 - SCENARIO_MIN_SHARE) * avg + SCENARIO_MIN_SHARE * min(fitness_by_name.values())
+    main = [f for n, f in fitness_by_name.items() if weights[n] >= SCENARIO_MAIN_WEIGHT]
+    return (1.0 - SCENARIO_MIN_SHARE) * avg + SCENARIO_MIN_SHARE * min(main or fitness_by_name.values())
 
 
 SPEED_PHYSICAL_MAX_MPS: float = 4.00

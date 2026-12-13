@@ -20,7 +20,9 @@ VEHICLE_IZ_KG_M2: float = 0.0045
 ACKERMANN_PERCENT: float = 0.3
 MAX_SERVO_RAD: float = 0.610865
 MAX_STEERING_RAD: float = 0.572468
-SERVO_MAX_SPEED_RAD_S: float = 22.0
+SERVO_MAX_SPEED_RAD_S: float = 22.0  # steering angle at the wheels (planner & ESP32 slew cap)
+# Servo horn, before the linkage (simulator). PTK 9497 MG-D: 0.09 s/60deg @ 6.0 V, 0.08 @ 7.4 V, ~0.074 extrapolated to 8.4 V
+SERVO_HORN_SPEED_RAD_S: float = 14.1
 
 MOTOR_DIR: float = 1.0
 V_MAX_WHEEL: float = 4.0
