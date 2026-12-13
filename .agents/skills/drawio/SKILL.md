@@ -50,11 +50,11 @@ python tools/drawio_tool.py extract-assets [file] --out-dir scratch/extracted_as
   - Layer `4`: `Pins, Junctions & Callouts` (6-8 px pin dots `pin_*`, 8-10 px junctions `jnc_*`, callout badges `box_*`)
 - **Draw.io image URI quirk**: Draw.io style strings omit `;base64` because `;` is the style delimiter — always use `image=data:image/png,<base64>` (handled automatically by `embed-image` and `optimize-images`).
 - **Firmware sources of truth** (never guess pinouts from older READMEs):
-  - STM32G474 Front/Rear: `4_stm32/src/config_pins.h`, `4_stm32/src/main.cpp`, `4_stm32/PINOUT.md`
+  - STM32G474 Front/Rear: `4_stm32/src/config_pins.h`, `4_stm32/src/main.cpp`
   - ESP32_Main (IMU, Servo, STM32 UART1/2, wheel signs): `3_esp32/ESP32_Main/include/config.h`, `3_esp32/ESP32_Main/include/vehicle_params.h`, `3_esp32/ESP32_Main/src/imu_bno08x.cpp`
-  - ESP32_ToF (4x VL53L8CX): `3_esp32/ESP32_ToF/src/main.cpp` (lines 14-38; ignore legacy `include/tof_pinout.h`)
+  - ESP32_ToF (4x VL53L8CX): `3_esp32/ESP32_ToF/src/main.cpp` (`TOF*_PIN` defines; ignore legacy `include/tof_pinout.h`)
   - Raspberry Pi 4 host links: `2_pi4/mcu_uart_bridge.py`, `platformio.ini` (`ARDUINO_USB_CDC_ON_BOOT=0` uses CH343P `COM` port on YD-ESP32-S3, which enumerates as `/dev/ttyACM*`).
 - **Electrical verification checklist**:
   - Keep high-current motor power GND (4x SimpleFOC Mini) star-returned to the battery XT30 GND, not routed through the 5V logic buck `OUT-`.
-  - Verify UART TX->RX crossovers (`ESP TX17/15 -> STM32 PA10 RX`, `ESP RX18/16 <- STM32 PA9 TX`) and common GND reference.
+  - Verify UART TX->RX crossovers (`STM32_1_UART_TX_PIN` / `STM32_2_UART_TX_PIN` -> STM32 `PIN_ESP_UART_RX`, `STM32_1_UART_RX_PIN` / `STM32_2_UART_RX_PIN` <- STM32 `PIN_ESP_UART_TX`) and common GND reference.
   - Verify pin dots against real PCB silkscreen holes via zoomed `--annotate` renders (e.g., BNO086 staggered inner pad row vs outer row, SimpleFOC Mini v1.1 top row `IN1/IN2/IN3/EN/GND/GND` left-to-right).

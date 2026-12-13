@@ -1,37 +1,39 @@
 # 4WD Electronic Differential & Reliability-Focused Slip Detection Specification
-## High-Performance Real-Time Control for ESP32-S3 (200 Hz / 5.0 ms Loop)
+## High-Performance Real-Time Control for ESP32-S3
+
+> Original design of the differential. The firmware has moved on (grip-limited yaw reference, gyro countersteer, rear torque vectoring, confirmation timers). Where they differ, [`src/electronic_diff.cpp`](src/electronic_diff.cpp) is right.
 
 ---
 
 ### 1. Executive Summary & Hardware Context
 
-This specification defines the firmware requirements and exact mathematical formulations for an active **4WD Electronic Differential, True Geometric Ackermann Kinematics, and Reliability-Focused IMU Slip Detection** running on an **ESP32-S3 microcontroller at 200 Hz (5.0 ms loop time)**.
+This specification defines the firmware requirements and exact mathematical formulations for an active **4WD Electronic Differential, True Geometric Ackermann Kinematics, and Reliability-Focused IMU Slip Detection** running on an **ESP32-S3 microcontroller** at `CONTROL_LOOP_FREQ_HZ`.
 
 #### Hardware Architecture:
 - **MCU**: ESP32-S3 dual-core Xtensa LX7 @ 240 MHz.
 - **Actuators**: 4 independent brushless DC hub / drive motors controlled via closed-loop Field Oriented Control (FOC) drivers.
 - **Control Interface**: Velocity setpoints in radians/second (or m/s linear) sent to each FOC motor controller. No phase ammeters/torque feedback are available, so motor speed tracking is stiff and guaranteed by local FOC PID.
-- **Steering**: Front-wheel Ackermann steering driven by independent left/right servos or single servo linkage with physical lock at +/- 30 degrees (0.5236 rad).
+- **Steering**: Front-wheel Ackermann steering driven by independent left/right servos or single servo linkage with a physical lock (`VEHICLE_MAX_STEER_RAD`).
 - **IMU**: BNO08x 9-DOF IMU positioned near Center of Gravity (COG), reporting calibrated Z-axis yaw rate (rad/s) and lateral acceleration (m/s^2).
-- **Host Interface (Raspberry Pi 5)**: Computes high-level path planning, obstacle avoidance, trajectory curvature, and lookahead speed profiling, streaming target forward speed `v` (m/s) and virtual center steering angle `delta` (rad) to the ESP32-S3 over UART/CAN.
+- **Host Interface (Raspberry Pi 4)**: Computes high-level path planning, obstacle avoidance, trajectory curvature, and lookahead speed profiling, streaming target forward speed `v` (m/s) and virtual center steering angle `delta` (rad) to the ESP32-S3 over UART/CAN.
 
 ---
 
 ### 2. Vehicle Geometric Parameters
 
-Values extracted directly from the physical vehicle design:
+The values are in `brain/vehicle_config.json`. `tools/sync_params.py` writes them to [`include/vehicle_params.h`](include/vehicle_params.h) under these names:
 
-| Parameter | Symbol | Value (SI) | Value (Imperial/Design) | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| **Wheelbase** | `L` | `0.1325 m` | `132.5 mm` | Distance between front and rear axle centers |
-| **Rear Track Width** | `W_r` | `0.1000 m` | `100.0 mm` | Distance between rear left and right tire centers |
-| **Front Track Width** | `W_f` | `0.0822 m` | `82.2 mm` | Distance between front left and right tire centers |
-| **Kingpin Pivot Track**| `W_k` | `0.0620 m` | `62.0 mm` | Distance between front steering kingpin pivot axes |
-| **Wheel Rolling Radius**| `R_w` | `0.0275 m` | `27.5 mm` | Effective rolling radius of tires |
-| **Max Steering Angle** | `MAX_STEER`| `0.5236 rad` | `30.0 deg` | Physical steering lock limit |
-| **Max Wheel Speed** | `v_max_wheel`| `4.00 m/s` | `145.5 rad/s` (1389 RPM) | Motor hardware RPM ceiling |
-| **Slip Detection Gate**| `v_slip_gate`| `0.30 m/s` | ~1.1 km/h | Low-speed threshold to bypass IMU noise |
-| **Spinout Threshold** | `thresh_spin`| `0.45 rad/s` | ~25.8 deg/s | Gross yaw rate divergence limit for oversteer |
+| Parameter | Symbol | Defined as | Description |
+| :--- | :--- | :--- | :--- |
+| **Wheelbase** | `L` | `VEHICLE_WHEELBASE_M` | Distance between front and rear axle centers |
+| **Rear Track Width** | `W_r` | `VEHICLE_TRACK_REAR_M` | Distance between rear left and right tire centers |
+| **Front Track Width** | `W_f` | `VEHICLE_TRACK_FRONT_M` | Distance between front left and right tire centers |
+| **Kingpin Pivot Track** | `W_k` | `VEHICLE_TRACK_KINGPIN_M` | Distance between front steering kingpin pivot axes |
+| **Wheel Rolling Radius** | `R_w` | `VEHICLE_WHEEL_RADIUS_M` | Effective rolling radius of tires |
+| **Max Steering Angle** | `MAX_STEER` | `VEHICLE_MAX_STEER_RAD` | Steering lock limit |
+| **Max Wheel Speed** | `v_max_wheel` | `VEHICLE_MAX_WHEEL_SPEED` | Wheel speed ceiling |
+| **Slip Detection Gate** | `v_slip_gate` | `SLIP_GATE_SPEED_MPS` | Low-speed threshold to bypass IMU noise |
+| **Spinout Threshold** | `thresh_spin` | `SLIP_THRESH_SPIN_RAD_S` | Gross yaw rate divergence limit for oversteer |
 
 ---
 
@@ -113,175 +115,25 @@ Each wheel follows a unique kinematic circular arc around the Center of Instanta
 
 ##### E. Reliability-Focused BNO08x Slip Detection Logic
 
-By setting the reference target directly to `r_target = omega_cmd`, we achieve **0.0% artificial baseline error** across all steering angles (avoiding the small-angle tangent discrepancy that fails on small-scale vehicles).
+Setting the reference target directly to `r_target = omega_cmd` removes the artificial baseline error across all steering angles (avoiding the small-angle tangent discrepancy that fails on small-scale vehicles).
 
 1. **Low-Speed Gating:**
    If `fabs(v) < v_slip_gate`:
    - State is `SLIP_NORMAL`. (Sensor noise/vibration at crawl speed must never cause false tripping).
 
 2. **Dynamic Threshold Scaling (Tire Slip Compliance):**
-   `dyn_thresh = fmaxf(thresh_spin, 0.40f * fabsf(omega_cmd))`
+   The threshold is the larger of a base value (`thresh_spin`) and a fraction of the commanded yaw rate (`dyn_thresh` in the firmware).
    - Base threshold covers IMU noise at gentle turns.
-   - At high speeds, tire slip angle naturally causes measured yaw rate to be 15% to 30% lower than pure kinematic roll. Scaling prevents normal cornering lag from falsely tripping oversteer.
+   - At high speeds, tire slip angle naturally causes measured yaw rate to be lower than pure kinematic roll. Scaling prevents normal cornering lag from falsely tripping oversteer.
 
-3. **Classification:**
-   - **True Oversteer (Rotational Runaway in Turn Direction):**
-     `if (omega_cmd > 0.05f && (omega_gyro_z - omega_cmd) > dyn_thresh)` -> `SLIP_OVERSTEER`
-     `else if (omega_cmd < -0.05f && (omega_cmd - omega_gyro_z) > dyn_thresh)` -> `SLIP_OVERSTEER`
-   - **Counter-Steer Slide / Severe Spinout:**
-     `else if (fabsf(omega_gyro_z) > fmaxf(1.20f, thresh_spin * 2.0f) && (omega_gyro_z * omega_cmd <= 0.0f))` -> `SLIP_OVERSTEER`
-   - **Severe Understeer / Wall Plow (Wheels steered hard, vehicle plowing straight):**
-     `else if (fabsf(delta) > 0.12f && fabsf(omega_cmd) > 0.80f && fabsf(omega_gyro_z) < (0.35f * fabsf(omega_cmd)))` -> `SLIP_UNDERSTEER`
-   - **Normal Tracking:**
-     `else` -> `SLIP_NORMAL`
+3. **Classification** (limits and confirmation times are in [`src/electronic_diff.cpp`](src/electronic_diff.cpp)):
+   - **True Oversteer (Rotational Runaway in Turn Direction):** the measured yaw rate exceeds the commanded one by more than `dyn_thresh`, in the turn direction -> `SLIP_OVERSTEER`
+   - **Counter-Steer Slide / Severe Spinout:** high yaw rate against the commanded direction -> `SLIP_OVERSTEER`
+   - **Severe Understeer / Wall Plow:** wheels steered hard, but the yaw rate stays far below what grip allows -> `SLIP_UNDERSTEER`
+   - **Normal Tracking:** anything else -> `SLIP_NORMAL`
 
 ---
 
-### 4. ESP32-S3 Reference C++ Header Implementation
+### 4. Implementation
 
-```cpp
-#pragma once
-#include <Arduino.h>
-#include <math.h>
-
-enum VehicleSlipState {
-    SLIP_NORMAL = 0,
-    SLIP_OVERSTEER = 1,
-    SLIP_UNDERSTEER = 2
-};
-
-struct ElectronicDiffOutputs {
-    float steer_left_rad;
-    float steer_right_rad;
-    float v_FL_m_s;
-    float v_FR_m_s;
-    float v_RL_m_s;
-    float v_RR_m_s;
-    float omega_FL_rad_s;
-    float omega_FR_rad_s;
-    float omega_RL_rad_s;
-    float omega_RR_rad_s;
-    float omega_cmd_rad_s;
-    float scale_factor;
-    VehicleSlipState slip_state;
-    float yaw_error;
-};
-
-class ElectronicDifferential4WD {
-public:
-    // Vehicle Physical Geometry (meters)
-    float L;                // Wheelbase: 0.1325 m
-    float W_r;              // Rear Track: 0.1000 m
-    float W_f;              // Front Track: 0.0822 m
-    float W_k;              // Kingpin Track: 0.0620 m
-    float R_w;              // Wheel Radius: 0.0275 m
-    float max_steer_rad;    // Physical limit: +/- 0.5236 rad (30 deg)
-    float motor_dir;        // Direction scalar (+1.0 or -1.0)
-    float v_max_wheel;      // Motor velocity ceiling: 4.00 m/s (1389 RPM)
-
-    // Slip Detection Thresholds
-    float v_slip_gate;      // Minimum speed: 0.30 m/s
-    float thresh_spin;      // Base yaw rate divergence threshold: 0.45 rad/s
-
-    ElectronicDifferential4WD(float wheelbase = 0.1325f,
-                               float track_rear = 0.1000f,
-                               float track_front = 0.0822f,
-                               float track_kingpin = 0.0620f,
-                               float wheel_radius = 0.0275f,
-                               float max_steer = 0.5236f,
-                               float motor_direction = -1.0f,
-                               float v_max = 4.00f,
-                               float slip_gate = 0.30f,
-                               float spin_thresh = 0.45f)
-        : L(wheelbase), W_r(track_rear), W_f(track_front), W_k(track_kingpin),
-          R_w(wheel_radius), max_steer_rad(max_steer), motor_dir(motor_direction),
-          v_max_wheel(v_max), v_slip_gate(slip_gate), thresh_spin(spin_thresh) {}
-
-    ElectronicDiffOutputs update(float target_v, float target_steer_rad, float gyro_z_rad_s) {
-        ElectronicDiffOutputs out;
-
-        // 1. Clamp Steering Command
-        float delta = fmaxf(-max_steer_rad, fminf(target_steer_rad, max_steer_rad));
-
-        // 2. Exact Dual-Servo Geometric Ackermann
-        float sin_d = sinf(delta);
-        float cos_d = cosf(delta);
-        float L_sin = L * sin_d;
-        float L_cos = L * cos_d;
-        float half_Wk_sin = (W_k * 0.5f) * sin_d;
-
-        out.steer_left_rad = atan2f(L_sin, L_cos - half_Wk_sin);
-        out.steer_right_rad = atan2f(L_sin, L_cos + half_Wk_sin);
-
-        // 3. Command Yaw Rate
-        out.omega_cmd_rad_s = (target_v * tanf(delta)) / L;
-
-        // 4. Standstill Guard
-        if (fabsf(target_v) < 0.001f) {
-            out.v_FL_m_s = out.v_FR_m_s = out.v_RL_m_s = out.v_RR_m_s = 0.0f;
-            out.omega_FL_rad_s = out.omega_FR_rad_s = out.omega_RL_rad_s = out.omega_RR_rad_s = 0.0f;
-            out.omega_cmd_rad_s = 0.0f;
-            out.scale_factor = 1.0f;
-            out.slip_state = SLIP_NORMAL;
-            out.yaw_error = 0.0f;
-            return out;
-        }
-
-        // 5. 4-Wheel Speed Allocation
-        float sign_v = (target_v >= 0.0f) ? 1.0f : -1.0f;
-        float half_Wr_omega = out.omega_cmd_rad_s * (W_r * 0.5f);
-        float half_Wf_omega = out.omega_cmd_rad_s * (W_f * 0.5f);
-
-        out.v_RL_m_s = target_v - half_Wr_omega;
-        out.v_RR_m_s = target_v + half_Wr_omega;
-
-        float fl_x = target_v - half_Wf_omega;
-        float fr_x = target_v + half_Wf_omega;
-        float front_y = L * out.omega_cmd_rad_s;
-
-        out.v_FL_m_s = sign_v * hypotf(fl_x, front_y);
-        out.v_FR_m_s = sign_v * hypotf(fr_x, front_y);
-
-        // 6. Proportional Saturation Scaling
-        float v_peak = fmaxf(fmaxf(fabsf(out.v_FL_m_s), fabsf(out.v_FR_m_s)),
-                             fmaxf(fabsf(out.v_RL_m_s), fabsf(out.v_RR_m_s)));
-        out.scale_factor = 1.0f;
-        if (v_peak > v_max_wheel) {
-            out.scale_factor = v_max_wheel / v_peak;
-            out.v_FL_m_s *= out.scale_factor;
-            out.v_FR_m_s *= out.scale_factor;
-            out.v_RL_m_s *= out.scale_factor;
-            out.v_RR_m_s *= out.scale_factor;
-        }
-
-        // 7. Angular Velocities for FOC Controllers
-        out.omega_FL_rad_s = (out.v_FL_m_s / R_w) * motor_dir;
-        out.omega_FR_rad_s = (out.v_FR_m_s / R_w) * motor_dir;
-        out.omega_RL_rad_s = (out.v_RL_m_s / R_w) * motor_dir;
-        out.omega_RR_rad_s = (out.v_RR_m_s / R_w) * motor_dir;
-
-        // 8. Reliability-Focused IMU Slip Detection
-        out.slip_state = SLIP_NORMAL;
-        out.yaw_error = gyro_z_rad_s - out.omega_cmd_rad_s;
-
-        if (fabsf(target_v) >= v_slip_gate) {
-            float dyn_thresh = fmaxf(thresh_spin, 0.40f * fabsf(out.omega_cmd_rad_s));
-
-            if (out.omega_cmd_rad_s > 0.05f && (gyro_z_rad_s - out.omega_cmd_rad_s) > dyn_thresh) {
-                out.slip_state = SLIP_OVERSTEER;
-            } else if (out.omega_cmd_rad_s < -0.05f && (out.omega_cmd_rad_s - gyro_z_rad_s) > dyn_thresh) {
-                out.slip_state = SLIP_OVERSTEER;
-            } else if (fabsf(gyro_z_rad_s) > fmaxf(1.20f, thresh_spin * 2.0f) && (gyro_z_rad_s * out.omega_cmd_rad_s <= 0.0f)) {
-                out.slip_state = SLIP_OVERSTEER;
-            } else {
-                float omega_achievable = fminf(fabsf(out.omega_cmd_rad_s), (0.90f * 9.81f) / fmaxf(fabsf(target_v), 0.50f));
-                if (fabsf(delta) > 0.15f && omega_achievable > 1.20f && fabsf(gyro_z_rad_s) < (0.35f * omega_achievable)) {
-                    out.slip_state = SLIP_UNDERSTEER;
-                }
-            }
-        }
-
-        return out;
-    }
-};
-```
+[`include/electronic_diff.h`](include/electronic_diff.h) and [`src/electronic_diff.cpp`](src/electronic_diff.cpp). The Webots copy is `5_webots/simulation/my_project/controllers/tof_path_planner/electronic_diff_4wd.py`.

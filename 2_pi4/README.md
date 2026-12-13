@@ -16,16 +16,16 @@ flowchart LR
     subgraph PI4_CORES["Raspberry Pi 4 Quad-Core Broadcom BCM2711"]
         direction TB
         subgraph CORE_PLAN["Core 0 / 1: Real-Time Planning Pipeline"]
-            TOF_IN["16-Zone ToF Input Parser<br/>(from ESP32 ToF @ 921.6k Baud)"]
+            TOF_IN["16-Zone ToF Input Parser<br/>(from ESP32 ToF)"]
             COSTMAP["Dynamic Polar/Cartesian Costmap<br/>(Ray Clearing & Obstacle Stamping)"]
-            SL_MPC["Curvilinear SL-MPC Solver<br/>(C++ OSQP Quadratic Program @ 20-50 Hz)"]
-            CMD_OUT["Velocity & Steer Packet Dispatch<br/>(to ESP32 Main @ 921.6k Baud)"]
+            SL_MPC["Curvilinear SL-MPC Solver<br/>(C++ OSQP Quadratic Program)"]
+            CMD_OUT["Velocity & Steer Packet Dispatch<br/>(to ESP32 Main)"]
             
             TOF_IN --> COSTMAP --> SL_MPC --> CMD_OUT
         end
 
         subgraph CORE_DEBUG["Core 2 / 3: Telemetry & Debugging Server"]
-            IMU_IN["IMU Telemetry Parser<br/>(from ESP32 Main @ 100 Hz)"]
+            IMU_IN["IMU Telemetry Parser<br/>(from ESP32 Main)"]
             WEB_SRV["Asynchronous Web / WebSocket Server<br/>(Live Tactical Radar, Thought Matrix, HUD)"]
             LOGGER["High-Rate Telemetry Flight Recorder"]
 
@@ -52,19 +52,19 @@ flowchart LR
 ## 2. Hardware Interfaces & Data Flows
 
 ### A. ESP32 ToF Hub Link (Perception Ingestion)
-* **Protocol**: High-speed binary packet stream over UART @ 921,600 baud.
+* **Protocol**: High-speed binary packet stream over UART (`UART_BAUD` in `mcu_uart_bridge.py`).
 * **Payload**: 16 filtered distance readings (in millimeters) originating from the 4x VL53L8CX multizone sensors.
-* **Update Rate**: 30 to 60 Hz.
+* **Update Rate**: `tof_hz` in `brain/vehicle_config.json`.
 * **Purpose**: Feeds the local costmap, detecting track barriers, corners, dynamic opponents, and opening gaps.
 
 ### B. ESP32 Main Link (Dynamics & IMU Master)
-* **Protocol**: Bidirectional high-speed UART @ 921,600 baud.
+* **Protocol**: Bidirectional high-speed UART (`UART_BAUD` in `mcu_uart_bridge.py`).
 * **Downlink (Pi 4 -> ESP32 Main)**:
   * Commanded vehicle speed `v` (in m/s).
   * Commanded Ackermann virtual steering angle `delta` (in radians).
   * System operational flags (run, pause, emergency brake, recovery mode).
 * **Uplink (ESP32 Main -> Pi 4)**:
-  * 100 Hz binary IMU packet (quaternions `w, x, y, z`, 3-axis accelerometer, 3-axis gyroscope).
+  * Binary chassis packet with attitude, yaw rate and acceleration (`ChassisTelemetryPacket` in `3_esp32/ESP32_Main/include/mcu_telemetry_protocol.h`).
   * Individual wheel shaft RPMs and electronic differential status.
   * Traction status, slip detection flags, and watchdog counters.
 
@@ -81,7 +81,7 @@ The path planning engine is based on Curvilinear Successive Linearization Model 
   * `v`: Longitudinal vehicle velocity.
 * **Constraints**:
   * Track boundary limits derived from the 16-zone ToF distance measurements.
-  * Maximum front wheel steering angle limit (plus or minus 30 degrees / 0.5236 rad).
+  * Maximum front wheel steering angle (`max_steering_rad` in `brain/vehicle_config.json`).
   * Steering rate limits for smooth servo actuation.
   * Maximum wheel RPM limits and lateral acceleration friction circle bounds (`a_y <= mu * g`).
 * **Obstacle Avoidance**:
@@ -133,7 +133,7 @@ To run the dual-core path planning and debug server on the Pi 4:
   python 1_launchers/4_pi4_debug_studio.py
   ```
 
-* **Offline 60 Hz Flight Log Replay**:
+* **Offline Flight Log Replay**:
   ```bash
   python 1_launchers/5_local_flight_replay.py
   ```

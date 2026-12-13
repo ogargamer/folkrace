@@ -11,8 +11,8 @@ This directory contains consolidated, human-facing one-click launchers for 3D ph
 
 Launchers use leading numeric prefixes (`1_`–`9_`) to preserve workflow order in file explorers and terminals:
 * **`1–3` — Simulation & Training**: Webots 3D previews and GA / CMA-ES optimization dashboard.
-* **`4–5` — Pi 4 Operations & Replay**: Live Tactical Mission Control and offline 60 Hz flight log replay.
-* **`6–8` — ESP32 Benches**: Quad VL53L8CX ToF Hub, BNO086 9-DOF IMU dashboard, and 333 Hz digital steering servo.
+* **`4–5` — Pi 4 Operations & Replay**: Live Tactical Mission Control and offline flight log replay.
+* **`6–8` — ESP32 Benches**: Quad VL53L8CX ToF Hub, BNO086 9-DOF IMU dashboard, and digital steering servo.
 * **`9` — STM32 Bench**: Dual-motor direct-drive FOC & MT6816 magnetic encoders.
 
 Internal cross-imports (e.g., [`5_local_flight_replay.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/5_local_flight_replay.py) and [`tools/ai_debug_suite.py`](file:///c:/Users/nurmi/Documents/Folkrace/tools/ai_debug_suite.py)) discover `*pi4_debug_studio.py` dynamically, so reordering numeric prefixes in the future will not break Python imports.
@@ -27,10 +27,10 @@ Internal cross-imports (e.g., [`5_local_flight_replay.py`](file:///c:/Users/nurm
 | **2** | Simulation | [`2_fast_champion_drive.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/2_fast_champion_drive.py) | Ultra-lean champion 3D drive launcher for maximum real-time rendering & physics performance (zero GUI, zero UDP/HUD overhead). | Webots |
 | **3** | GA Training | [`3_ga_dashboard.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/3_ga_dashboard.py) | Standalone real-time Genetic Algorithm / CMA-ES convergence, fitness progress, and generational metric dashboard. | Workstation |
 | **4** | **Pi 4** | [`4_pi4_debug_studio.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/4_pi4_debug_studio.py) | Raspberry Pi 4 Dual-Core Debug Studio: Web Tactical Mission Control & SQLite Black Box with frame-by-frame time-travel scrubbing. | Pi 4 / Browser |
-| **5** | **Pi 4** | [`5_local_flight_replay.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/5_local_flight_replay.py) | Offline 60 Hz SQLite flight log replay viewer (plus `--digest` and `--export` analysis modes). | Workstation / Browser |
+| **5** | **Pi 4** | [`5_local_flight_replay.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/5_local_flight_replay.py) | Offline SQLite flight log replay viewer (plus `--digest` and `--export` analysis modes). | Workstation / Browser |
 | **6** | **ESP32** | [`6_esp32_tof_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/6_esp32_tof_gui.py) | Physical ESP32 quad VL53L8CX 4-zone multi-target telemetry visualizer, SPAD saturation alerts, and live 2D tactical radar over USB serial. | ESP32-S3 (ToF Hub) |
 | **7** | **ESP32** | [`7_esp32_imu_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/7_esp32_imu_gui.py) | Physical ESP32 BNO086 9-DOF IMU 3D mission dashboard, artificial horizon, compass, G-force, and real-time waveform GUI. | ESP32-S3 (Main) |
-| **8** | **ESP32** | [`8_esp32_servo_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/8_esp32_servo_gui.py) | Physical ESP32 333 Hz high-rate digital steering servo test bench, center trimming, and dynamic frequency sweep GUI. | ESP32-S3 (Main) |
+| **8** | **ESP32** | [`8_esp32_servo_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/8_esp32_servo_gui.py) | Physical ESP32 high-rate digital steering servo test bench, center trimming, and dynamic frequency sweep GUI. | ESP32-S3 (Main) |
 | **9** | **STM32** | [`9_stm32_encoder_motor_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/9_stm32_encoder_motor_gui.py) | STM32G474 MT6816 SPI magnetic angle encoder & motor closed-loop bench calibration GUI (Dual-motor FOC tuning). | STM32G474 (Axle MCUs) |
 | **10** | Tool | [`10_track_studio.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/10_track_studio.py) | Modular 1200mm Race Track Designer Studio (Local Web UI on port 8088) for designing standard Folkrace courses, exporting ToF Webots `.wbt` worlds, and saving local `data/maps/` bundles. | Browser / http.server |
 
@@ -51,23 +51,23 @@ python 1_launchers/1_champion_preview.py
 python 1_launchers/4_pi4_debug_studio.py
 python 1_launchers/5_local_flight_replay.py
 ```
-* Auto-detects the Pi 4 (`robot`), opens Web Tactical Mission Control (`http://<pi>:8080`), and supports flight log downloads and offline 60 Hz scrubbing.
-* Phone start/stop: open `http://<pi-ip>:8080/phone` (the launcher prints the exact address). Start runs a 5 s countdown on the Pi; Stop cancels it or brakes the car. The phone that provides the hotspot works too.
+* Auto-detects the Pi 4 (`robot`), opens Web Tactical Mission Control (`http://<pi>:8080`), and supports flight log downloads and offline scrubbing.
+* Phone start/stop: open `http://<pi-ip>:8080/phone` (the launcher prints the exact address). Start runs a countdown on the Pi (`START_DELAY_S` in `2_pi4/debug_server.py`); Stop cancels it or brakes the car. The phone that provides the hotspot works too.
 
 ### Benchmarking Quad VL53L8CX ToF Array:
 ```bash
 python 1_launchers/6_esp32_tof_gui.py
 ```
-* Connects to the ESP32 ToF Hub over USB serial (921,600 baud) and visualizes all 4 ToF sensors (16 ray projections, multi-target status, and SPAD counts).
+* Connects to the ESP32 ToF Hub over USB serial and visualizes all 4 ToF sensors (16 ray projections, multi-target status, and SPAD counts).
 
 ### High-Rate Digital Steering Servo Calibration:
 ```bash
 python 1_launchers/8_esp32_servo_gui.py
 ```
-* Connects to ESP32 Main over USB serial to tune center trim, deflection limits, and 333 Hz response dynamics.
+* Connects to ESP32 Main over USB serial to tune center trim, deflection limits, and response dynamics (servo settings: `servo` in `brain/vehicle_config.json`).
 
 ### Benchmarking Physical STM32 Direct-Drive Motors:
 ```bash
 python 1_launchers/9_stm32_encoder_motor_gui.py
 ```
-* Connects over native USB CDC or UART, visualizes MT6816 magnetic angle and RPM response, and runs automated 128-point LUT calibration.
+* Connects over native USB CDC or UART, visualizes MT6816 magnetic angle and RPM response, and runs automated LUT calibration.

@@ -12,7 +12,7 @@ description: SSH connection, command execution, and code deployment for Raspberr
 - **Remote Target**: `/home/admin/folkrace/`
 
 ## Connection Guidelines
-- Follow `.agents/rules/pi_connectivity.md`: run `python tools/pi_connect.py` (bounded 90 s boot-wait around Pi4 Debug Studio's `resolve_ssh_host()`), take `PI_TARGET=<target>` from its last line and use it for every command below instead of the hardcoded `robot` alias. Deploy with `python tools/pi_connect.py --sync --restart`; run a command with `--run "<cmd>"`.
+- Follow `.agents/rules/pi_connectivity.md`: run `python tools/pi_connect.py` (bounded boot-wait around Pi4 Debug Studio's `resolve_ssh_host()`), take `PI_TARGET=<target>` from its last line and use it for every command below instead of the hardcoded `robot` alias. Deploy with `python tools/pi_connect.py --sync --restart`; run a command with `--run "<cmd>"`.
 - If it exits 1, **stop immediately**: do NOT rerun it in a loop and do NOT run your own scans. Tell the user the Pi is unreachable (e.g. still booting, brownout, power off, or network loss) and ask how to proceed.
 
 ## Quick Commands

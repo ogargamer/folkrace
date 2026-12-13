@@ -26,11 +26,11 @@ flowchart TD
 
     subgraph ESP_MAIN["ESP32-S3 Main (Dynamics & Chassis Master)"]
         direction TB
-        IMU_DRIVER["BNO08x 9-DOF IMU Driver (SPI @ 200 Hz)"]
-        DIFF_ENGINE["4WD Electronic Differential (400 Hz Loop)<br/>Ackermann Kinematics + Torque Vectoring"]
+        IMU_DRIVER["BNO08x 9-DOF IMU Driver (SPI)"]
+        DIFF_ENGINE["4WD Electronic Differential<br/>Ackermann Kinematics + Torque Vectoring"]
         SLIP_MON["Slip Ratio & Spinout Watchdog"]
-        SERVO_CTRL["333 Hz Digital Steering Servo PWM"]
-        STM_DISPATCH["Dual-Axle STM32 Packet Link (921.6k Baud)"]
+        SERVO_CTRL["Digital Steering Servo PWM"]
+        STM_DISPATCH["Dual-Axle STM32 Packet Link"]
 
         IMU_DRIVER --> SLIP_MON
         DIFF_ENGINE --> SLIP_MON
@@ -60,7 +60,7 @@ flowchart TD
 ## 2. ESP32 Main: Motion, Dynamics & Chassis Master
 
 ### Key Responsibilities
-* **400 Hz Real-Time Dynamics Loop**:
+* **Real-Time Dynamics Loop** (`control_loop_freq_hz` in `brain/vehicle_config.json`):
   * Receives target longitudinal speed `v` and virtual steering angle `delta` from Raspberry Pi 4.
   * Calculates geometric front wheel Ackermann angles for steering servo.
   * **4WD Electronic Differential**:
@@ -70,28 +70,24 @@ flowchart TD
 * **BNO08x 9-DOF IMU Interface**:
   * High-speed SPI communication with interrupt pin (`INT`).
   * Extracts zero-drift quaternions, calibrated yaw rate (`omega_z`), and lateral acceleration.
-  * Streams 42-byte binary telemetry frames to Raspberry Pi 4 at 100 Hz.
+  * Streams binary telemetry frames to Raspberry Pi 4 (`ChassisTelemetryPacket` in `ESP32_Main/include/mcu_telemetry_protocol.h`).
 * **Traction Control & Slip Detection**:
   * Compares commanded kinematic yaw rate with IMU gyro feedback.
   * Detects wheel spinout or severe understeer and clamps motor speed targets.
 * **Dual STM32 Communication**:
-  * High-speed UART link @ 921,600 baud streaming binary target RPM packets to the front and rear axle STM32 controllers.
+  * High-speed UART link (`STM32_1_UART_BAUD`, `STM32_2_UART_BAUD`) streaming binary target RPM packets to the front and rear axle STM32 controllers.
 
-### Hardware Pinout (ESP32-S3 DevKitC-1)
-| Function | GPIO Pin | Connected Device / Role | Notes |
-| :--- | :--- | :--- | :--- |
-| **STM32 UART 1 TX** | GPIO 18 | STM32 Front PA10 RX | Motor target velocity packets (921,600 baud) |
-| **STM32 UART 1 RX** | GPIO 17 | STM32 Front PA9 TX | Motor actual RPM telemetry packets |
-| **STM32 UART 2 TX** | GPIO 16 | STM32 Rear PA10 RX | Motor target velocity packets (921,600 baud) |
-| **STM32 UART 2 RX** | GPIO 15 | STM32 Rear PA9 TX | Motor actual RPM telemetry packets |
-| **Host Link (Pi 4)** | USB Port | Raspberry Pi 4 USB Port | Direct USB Cable (Serial CDC / UART0 @ 921.6k) |
-| **IMU SPI SCK** | GPIO 12 | BNO08x SCK | Dedicated IMU SPI Clock (Header J1 Pin 18) |
-| **IMU SPI MOSI** | GPIO 11 | BNO08x MOSI / DI | IMU SPI Data In (Header J1 Pin 17) |
-| **IMU SPI MISO** | GPIO 13 | BNO08x MISO / DO | IMU SPI Data Out (Header J1 Pin 19) |
-| **IMU SPI CS** | GPIO 10 | BNO08x CSN | Active-Low Chip Select (Header J1 Pin 16) |
-| **IMU INT** | GPIO 9 | BNO08x HINTN | Data-Ready Host Interrupt (Header J1 Pin 15) |
-| **IMU RST** | GPIO 14 | BNO08x NRST | Hardware Reset (Header J1 Pin 20) |
-| **Steering PWM** | GPIO 21 | Front Steering Servo | 333 Hz high-rate digital PWM (Header J3 Pin 18) |
+### Hardware Pinout
+GPIO numbers are defined in [`ESP32_Main/include/config.h`](ESP32_Main/include/config.h), the steering servo in `servo.pwm_pin` of [`brain/vehicle_config.json`](../brain/vehicle_config.json).
+
+| Function | Defined as | Connected Device / Role |
+| :--- | :--- | :--- |
+| **STM32 Front UART** | `STM32_1_UART_TX_PIN`, `STM32_1_UART_RX_PIN` | STM32 Front `PIN_ESP_UART_RX`, `PIN_ESP_UART_TX` |
+| **STM32 Rear UART** | `STM32_2_UART_TX_PIN`, `STM32_2_UART_RX_PIN` | STM32 Rear `PIN_ESP_UART_RX`, `PIN_ESP_UART_TX` |
+| **Host Link (Pi 4)** | `PI_UART_BAUD` | Raspberry Pi 4 USB port, direct USB cable |
+| **IMU SPI** | `IMU_SPI_SCK_PIN`, `IMU_SPI_MOSI_PIN`, `IMU_SPI_MISO_PIN`, `IMU_SPI_CS_PIN` | BNO08x SCK, MOSI / DI, MISO / DO, CSN (active low) |
+| **IMU INT / RST** | `IMU_INT_PIN`, `IMU_RST_PIN` | BNO08x HINTN (data ready), NRST |
+| **Steering PWM** | `SERVO_STEER_PWM_PIN` | Front steering servo |
 
 ---
 
@@ -103,32 +99,21 @@ flowchart TD
   * Uses a **single shared SPI bus** for SCK and MOSI.
   * Employs **dedicated per-sensor MISO lines** to eliminate bus contention caused by unbuffered tri-state pins on standard breakout boards.
 * **Real-Time Data Filtering & Matrix Extraction**:
-  * Gathers 4x4 ranging matrices @ 60 Hz per sensor.
+  * Gathers ranging matrices per sensor (`current_resolution` and `current_frequency_hz` in `ESP32_ToF/src/main.cpp`).
   * Applies outlier filtering, signal-to-noise gating, and multi-target extraction (closest obstacle selection).
   * Formats and packages a consolidated stream of **16 distance readings** for dynamic costmap creation on the Raspberry Pi 4.
 
-### Hardware Pinout (ESP32-S3 DevKitC-1)
-| Function | GPIO Pin | Header Location | Connected Sensor / Role |
-| :--- | :--- | :--- | :--- |
-| **Shared SPI SCK** | GPIO 13 | J1 Pin 19 | Common Clock to all 4 sensors |
-| **Shared SPI MOSI** | GPIO 14 | J1 Pin 20 | Common Data to all 4 sensors |
-| **ToF 1 MISO** | GPIO 4 | J1 Pin 4 | ToF 1 (Front Left) Dedicated Data Out |
-| **ToF 1 LPN** | GPIO 5 | J1 Pin 5 | ToF 1 Power Enable / Reset |
-| **ToF 1 INT** | GPIO 6 | J1 Pin 6 | ToF 1 Data Ready Interrupt |
-| **ToF 1 CS** | GPIO 7 | J1 Pin 7 | ToF 1 Chip Select (Active LOW) |
-| **ToF 2 MISO** | GPIO 9 | J1 Pin 15 | ToF 2 (Front Right) Dedicated Data Out |
-| **ToF 2 LPN** | GPIO 10 | J1 Pin 16 | ToF 2 Power Enable / Reset |
-| **ToF 2 INT** | GPIO 11 | J1 Pin 17 | ToF 2 Data Ready Interrupt |
-| **ToF 2 CS** | GPIO 12 | J1 Pin 18 | ToF 2 Chip Select (Active LOW) |
-| **ToF 3 MISO** | GPIO 1 | J3 Pin 4 | ToF 3 (Side Left) Dedicated Data Out |
-| **ToF 3 LPN** | GPIO 2 | J3 Pin 5 | ToF 3 Power Enable / Reset |
-| **ToF 3 INT** | GPIO 42 | J3 Pin 6 | ToF 3 Data Ready Interrupt |
-| **ToF 3 CS** | GPIO 41 | J3 Pin 7 | ToF 3 Chip Select (Active LOW) |
-| **ToF 4 MISO** | GPIO 40 | J3 Pin 8 | ToF 4 (Side Right) Dedicated Data Out |
-| **ToF 4 LPN** | GPIO 39 | J3 Pin 9 | ToF 4 Power Enable / Reset |
-| **ToF 4 INT** | GPIO 38 | J3 Pin 10 | ToF 4 Data Ready Interrupt |
-| **ToF 4 CS** | GPIO 47 | J3 Pin 17 | ToF 4 Chip Select (Active LOW) |
-| **Host Link (Pi 4)** | USB Port | USB Cable to Pi 4 | Direct USB connection (/dev/ttyUSB1 or /dev/ttyACM1 @ 921.6k) |
+### Hardware Pinout
+GPIO numbers are defined at the top of [`ESP32_ToF/src/main.cpp`](ESP32_ToF/src/main.cpp). `<n>` is the sensor number.
+
+| Function | Defined as | Role |
+| :--- | :--- | :--- |
+| **Shared SPI** | `TOF_SHARED_SCK_PIN`, `TOF_SHARED_MOSI_PIN` | Common clock and data to all sensors |
+| **ToF n MISO** | `TOF<n>_MISO_PIN` | Dedicated data out |
+| **ToF n LPN** | `TOF<n>_LPN_PIN` | Power enable / reset |
+| **ToF n INT** | `TOF<n>_INT_PIN` | Data ready interrupt |
+| **ToF n CS** | `TOF<n>_CS_PIN` | Chip select (active low) |
+| **Host Link (Pi 4)** | `Serial.begin` in `setup()` | Direct USB connection to the Pi 4 |
 
 ---
 

@@ -6,7 +6,7 @@ description: >-
 
 # STM32 DFU Flashing
 
-Firmware jumps to ST System ROM DFU when receiving `DFU\n` over USB CDC (VID `0x0483`, PID `0x5740`, 921600 baud).
+Firmware jumps to ST System ROM DFU when receiving `DFU\n` over USB CDC (VID `0x0483`, PID `0x5740`, baud rate in `scripts/enter_dfu.py`).
 
 ## Commands
 

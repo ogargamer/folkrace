@@ -12,11 +12,11 @@ This package provides an integration between Webots simulation, ROS 2 Humble, an
 ```
 5_webots/robotics/ros2_cartographer/
 ├── config/
-│   └── folkrace_2d.lua                  # Cartographer 2D configuration (20mm resolution, 6x6m arena)
+│   └── folkrace_2d.lua                  # Cartographer 2D configuration
 ├── docs/
 │   └── 5_webots/robotics/ros2_cartographer_webots_guide.md# Complete installation, topic mappings & architecture guide
 ├── maps/
-│   ├── folkrace_track_map.pgm           # 20mm Occupancy grid map generated from Track JSON
+│   ├── folkrace_track_map.pgm           # Occupancy grid map generated from Track JSON
 │   └── folkrace_track_map.yaml          # Nav2 Map Server metadata
 ├── scripts/
 │   ├── install_webots/robotics/ros2_cartographer_wsl.sh # One-click setup script for ROS 2 & Cartographer in WSL2

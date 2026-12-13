@@ -13,7 +13,7 @@ An autonomous, 1:20-scale high-speed racing vehicle powered by a distributed mul
 flowchart TD
     subgraph PI4["Raspberry Pi 4 (High-Level Brain)"]
         direction TB
-        MPC["Core 0/1: Curvilinear SL-MPC Path Planner<br/>(Frenet OSQP Solver @ 20-50 Hz)"]
+        MPC["Core 0/1: Curvilinear SL-MPC Path Planner<br/>(Frenet OSQP Solver)"]
         DBG["Core 2/3: Telemetry & Debug Server<br/>(Live Radar, HUD, WebSocket / HTTP)"]
     end
 
@@ -31,19 +31,19 @@ flowchart TD
 
     subgraph ESP_MAIN["ESP32-S3 Main (Chassis & Dynamics Master)"]
         direction TB
-        DYN["400 Hz Vehicle Dynamics Engine<br/>Ackermann Steering + 4WD Electronic Diff"]
+        DYN["Vehicle Dynamics Engine<br/>Ackermann Steering + 4WD Electronic Diff"]
         SLIP["IMU Slip Detection & Traction Control"]
-        SERVO_DRV["333 Hz Digital Steering Servo PWM"]
+        SERVO_DRV["Digital Steering Servo PWM"]
     end
 
     subgraph SENSORS_ACTUATORS["Chassis I/O"]
-        IMU["BNO08x 9-DOF IMU (SPI, 200 Hz)"]
+        IMU["BNO08x 9-DOF IMU (SPI)"]
         SERVO["Front Steering Servo"]
     end
 
     subgraph STM_FRONT["STM32G474 (Front Axle Controller)"]
         direction TB
-        FOC_F["Dual-Motor FOC (SimpleFOC @ 20 kHz PWM)<br/>4 kHz Closed-Loop Velocity PID"]
+        FOC_F["Dual-Motor FOC (SimpleFOC)<br/>Closed-Loop Velocity PID"]
         M1["M1: Front-Left GM3506 Direct-Drive"]
         M2["M2: Front-Right GM3506 Direct-Drive"]
         E1["ENC1: MT6816 SPI Magnetic Encoder"]
@@ -52,7 +52,7 @@ flowchart TD
 
     subgraph STM_REAR["STM32G474 (Rear Axle Controller)"]
         direction TB
-        FOC_R["Dual-Motor FOC (SimpleFOC @ 20 kHz PWM)<br/>4 kHz Closed-Loop Velocity PID"]
+        FOC_R["Dual-Motor FOC (SimpleFOC)<br/>Closed-Loop Velocity PID"]
         M3["M3: Rear-Left GM3506 Direct-Drive"]
         M4["M4: Rear-Right GM3506 Direct-Drive"]
         E3["ENC3: MT6816 SPI Magnetic Encoder"]
@@ -63,19 +63,19 @@ flowchart TD
     T1 & T2 & T3 & T4 -->|"Shared SPI Bus + Dedicated MISO"| TOF_FILT
 
     %% ToF Hub to Pi 4
-    TOF_FILT -->|"16 Clean Distance Readings (UART @ 921,600)"| MPC
+    TOF_FILT -->|"16 Clean Distance Readings (UART)"| MPC
 
     %% Pi 4 to ESP32 Main
-    MPC -->|"Target Velocity v & Steering Delta (UART @ 921,600)"| DYN
-    DYN -->|"IMU & Telemetry Feedback (100 Hz UART)"| DBG
+    MPC -->|"Target Velocity v & Steering Delta (UART)"| DYN
+    DYN -->|"IMU & Telemetry Feedback (UART)"| DBG
 
     %% ESP32 Main I/O
     IMU -->|"Zero-Drift Quaternions & Rates (SPI)"| SLIP
     SERVO_DRV -->|"High-Rate PWM"| SERVO
 
     %% ESP32 Main to STM32 Axle Controllers
-    DYN -->|"Front Left/Right RPM Targets (UART @ 921,600)"| FOC_F
-    DYN -->|"Rear Left/Right RPM Targets (UART @ 921,600)"| FOC_R
+    DYN -->|"Front Left/Right RPM Targets (UART)"| FOC_F
+    DYN -->|"Rear Left/Right RPM Targets (UART)"| FOC_R
     FOC_F -->|"Shaft RPM Telemetry"| DYN
     FOC_R -->|"Shaft RPM Telemetry"| DYN
 
@@ -93,10 +93,10 @@ flowchart TD
 | Subsystem | Hardware Platform | Primary Responsibilities | Key Communication |
 | :--- | :--- | :--- | :--- |
 | **Brain** | [Raspberry Pi 4](file:///c:/Users/nurmi/Documents/Folkrace/2_pi4/README.md) | High-level path planning via Curvilinear SL-MPC on Core 0/1; live telemetry and debugging server on Core 2/3. No LiDAR. | UART from ESP32 ToF (16 zones), UART with ESP32 Main |
-| **Chassis Dynamics** | [ESP32 Main](file:///c:/Users/nurmi/Documents/Folkrace/3_esp32/README.md) | 400 Hz control loop: BNO08x 9-DOF IMU reading, steering servo control, 4WD electronic differential, slip/spinout watchdog. | High-speed UART to Pi 4; dual UART links to 2x STM32 |
-| **Perception Hub** | [ESP32 ToF Hub](file:///c:/Users/nurmi/Documents/Folkrace/3_esp32/README.md) | Manages 4x VL53L8CX multizone ToFs on one shared SPI bus with dedicated MISO lines; filters data into 16 distance zones. | UART output to Pi 4 (921,600 baud) |
-| **Front Axle Motors** | [STM32 Front](file:///c:/Users/nurmi/Documents/Folkrace/4_stm32/README.md) | Controls 2x direct-drive GM3506 BLDC motors (FL, FR) with 2x MT6816 SPI magnetic encoders via hardware SimpleFOC at 20 kHz. | UART link with ESP32 Main; SPI1/SPI2 for encoders |
-| **Rear Axle Motors** | [STM32 Rear](file:///c:/Users/nurmi/Documents/Folkrace/4_stm32/README.md) | Controls 2x direct-drive GM3506 BLDC motors (RL, RR) with 2x MT6816 SPI magnetic encoders via hardware SimpleFOC at 20 kHz. | UART link with ESP32 Main; SPI1/SPI2 for encoders |
+| **Chassis Dynamics** | [ESP32 Main](file:///c:/Users/nurmi/Documents/Folkrace/3_esp32/README.md) | Real-time control loop: BNO08x 9-DOF IMU reading, steering servo control, 4WD electronic differential, slip/spinout watchdog. | High-speed UART to Pi 4; dual UART links to 2x STM32 |
+| **Perception Hub** | [ESP32 ToF Hub](file:///c:/Users/nurmi/Documents/Folkrace/3_esp32/README.md) | Manages 4x VL53L8CX multizone ToFs on one shared SPI bus with dedicated MISO lines; filters data into 16 distance zones. | UART output to Pi 4 |
+| **Front Axle Motors** | [STM32 Front](file:///c:/Users/nurmi/Documents/Folkrace/4_stm32/README.md) | Controls 2x direct-drive GM3506 BLDC motors (FL, FR) with 2x MT6816 SPI magnetic encoders via hardware SimpleFOC. | UART link with ESP32 Main; SPI1/SPI2 for encoders |
+| **Rear Axle Motors** | [STM32 Rear](file:///c:/Users/nurmi/Documents/Folkrace/4_stm32/README.md) | Controls 2x direct-drive GM3506 BLDC motors (RL, RR) with 2x MT6816 SPI magnetic encoders via hardware SimpleFOC. | UART link with ESP32 Main; SPI1/SPI2 for encoders |
 
 ---
 
@@ -107,40 +107,17 @@ flowchart TD
 * **[3_esp32/](file:///c:/Users/nurmi/Documents/Folkrace/3_esp32/README.md)**:
   * **`ESP32_Main/`**: Real-time vehicle dynamics, electronic differential, BNO08x IMU driver, steering servo actuation, and STM32 UART link.
   * **`ESP32_ToF/`**: Quad VL53L8CX multi-zone Time-of-Flight driver suite, dedicated MISO bus architecture, and 16-zone distance matrix stream.
-* **[4_stm32/](file:///c:/Users/nurmi/Documents/Folkrace/4_stm32/README.md)**: Dual-motor Field Oriented Control (SimpleFOC), MT6816 SPI magnetic encoder drivers, 128-point LUT calibration, and hardware timer configurations.
+* **[4_stm32/](file:///c:/Users/nurmi/Documents/Folkrace/4_stm32/README.md)**: Dual-motor Field Oriented Control (SimpleFOC), MT6816 SPI magnetic encoder drivers, LUT calibration, and hardware timer configurations.
 * **[5_webots/](file:///c:/Users/nurmi/Documents/Folkrace/5_webots/README.md)**: Webots physics simulation, Curvilinear SL-MPC C++ solvers (`curvilinear_sl_mpc.dll`), genetic algorithm tuning benches, and virtual race tracks.
 
 ---
 
-## 4. Hardware Pinout Reference (STM32G474 LQFP48 Dual-Motor FOC)
+## 4. Parameters & Pinouts
 
-Each STM32 board controls two direct-drive brushless motors and two MT6816 magnetic angle encoders using dedicated hardware timers and SPI peripherals:
+Docs do not repeat parameter values. The table of where each kind of parameter is defined is in [`.agents/rules/parameters_in_docs.md`](.agents/rules/parameters_in_docs.md). The main vehicle parameters are in [`brain/vehicle_config.json`](brain/vehicle_config.json).
 
-| Pin | Function / Role | Peripheral | Notes |
-| :--- | :--- | :--- | :--- |
-| **PA1** | Motor Phase B (M1) | TIM2_CH2 | Center-aligned 25 kHz PWM |
-| **PA2** | Motor Phase C (M1) | TIM2_CH3 | Center-aligned 25 kHz PWM |
-| **PA3** | Motor 1 Driver Enable | GPIO Out | Active-High driver enable |
-| **PA4** | Motor Phase B (M2) | TIM3_CH2 | Center-aligned 25 kHz PWM |
-| **PA5** | Motor Phase A (M1) | TIM2_CH1 | Center-aligned 25 kHz PWM |
-| **PA6** | Motor Phase A (M2) | TIM3_CH1 | Center-aligned 25 kHz PWM |
-| **PA7** | Motor 2 Driver Enable | GPIO Out | Active-High driver enable |
-| **PA9** | Telemetry TX | USART1_TX | Communication link |
-| **PA10** | Telemetry RX | USART1_RX | Communication link |
-| **PA11** | USB D- | Native USB | DFU Bootloader / CDC Serial |
-| **PA12** | USB D+ | Native USB | DFU Bootloader / CDC Serial |
-| **PA13** | SWDIO | SWD SYS | Hardware debug data |
-| **PA14** | SWCLK | SWD SYS | Hardware debug clock |
-| **PA15** | Motor 1 Encoder CS | GPIO Out | SPI1 Chip Select for MT6816 #1 |
-| **PB0** | Motor Phase C (M2) | TIM3_CH3 | Center-aligned 25 kHz PWM |
-| **PB3** | Encoder 1 SCK | SPI1_SCK | MT6816 #1 SPI Clock |
-| **PB4** | Encoder 1 MISO | SPI1_MISO | MT6816 #1 SPI Data In |
-| **PB5** | Encoder 1 MOSI | SPI1_MOSI | MT6816 #1 SPI Data Out |
-| **PB11** | Motor 2 Encoder CS | GPIO Out | SPI2 Chip Select for MT6816 #2 |
-| **PB13** | Encoder 2 SCK | SPI2_SCK | MT6816 #2 SPI Clock (AF5) |
-| **PB14** | Encoder 2 MISO | SPI2_MISO | MT6816 #2 SPI Data In (AF5) |
-| **PB15** | Encoder 2 MOSI | SPI2_MOSI | MT6816 #2 SPI Data Out (AF5) |
-| **PC13** | Onboard Status LED | GPIO Out | Active-Low user status LED |
+* STM32 pins: [`4_stm32/src/config_pins.h`](4_stm32/src/config_pins.h), solder guide in [`4_stm32/PINOUT.md`](4_stm32/PINOUT.md).
+* ESP32 pins: [`3_esp32/README.md`](3_esp32/README.md) lists the names and the files that define them.
 
 ---
 

@@ -67,8 +67,8 @@ flowchart LR
 
     subgraph TOP["Top Header (Motors + Enc2 CS + Power)"]
         direction TB
-        M1_PINS["M1 TIM2 @ 25kHz<br/>PA5: M1_A | PA1: M1_B<br/>PA2: M1_C | PA3: M1_EN"]:::m1
-        M2_PINS["M2 TIM3 @ 25kHz<br/>PB0: M2_A | PA4: M2_B<br/>PA6: M2_C | PA7: M2_EN"]:::m2
+        M1_PINS["M1 TIM2<br/>PA5: M1_A | PA1: M1_B<br/>PA2: M1_C | PA3: M1_EN"]:::m1
+        M2_PINS["M2 TIM3<br/>PB0: M2_A | PA4: M2_B<br/>PA6: M2_C | PA7: M2_EN"]:::m2
         E2_CS["PB11: ENC2_CS"]:::e2
         PWR_T["3V3 (Col 1) | GND (Col 2)"]:::pwr
     end
@@ -77,7 +77,7 @@ flowchart LR
         direction TB
         E1_PINS["ENC1 SPI1<br/>PB3: SCK | PB4: MISO<br/>PB5: MOSI | PA15: CS"]:::e1
         E2_PINS["ENC2 SPI2 (AF5)<br/>PB13: SCK | PB14: MISO<br/>PB15: MOSI"]:::e2
-        U_PINS["USART1 @ 921,600<br/>PA9: TX -> ESP RX<br/>PA10: RX <- ESP TX"]:::uart
+        U_PINS["USART1<br/>PA9: TX -> ESP RX<br/>PA10: RX <- ESP TX"]:::uart
         GND_B["GND (Col 2)"]:::gnd
     end
 
@@ -85,7 +85,7 @@ flowchart LR
     DRV2["BLDC Driver 2 (M2)"]:::m2
     ENC1["MT6816 #1 (M1)"]:::e1
     ENC2["MT6816 #2 (M2)"]:::e2
-    ESP["ESP32-S3 Main<br/>Front: 18/17 | Rear: 16/15"]:::uart
+    ESP["ESP32-S3 Main<br/>Front: STM32_1_UART_* | Rear: STM32_2_UART_*"]:::uart
 
     STM --- TOP
     STM --- BOT
@@ -105,7 +105,7 @@ flowchart LR
 
 > **Tip:** Solder **inner-row pins before outer-row pins** if soldering directly into header holes without pin headers, so adjacent wires don't block your iron tip.
 
-### Step 1 — 🟧 Motor 1 Driver (`TIM2` @ 25 kHz, Top Header Cols 7–9)
+### Step 1 — 🟧 Motor 1 Driver (`TIM2`, Top Header Cols 7–9)
 
 | STM32 Pin | Silkscreen | Header Position | Signal Macro | Dual-Color Wire | Connect To |
 | :--- | :---: | :--- | :--- | :--- | :--- |
@@ -115,7 +115,7 @@ flowchart LR
 | **`PA3`** | `A3` | Top Col 8, **Inner** | `M1_EN` (GPIO Out) | 🟧+⬜ Orange / White | Driver 1 `EN` (Active High) |
 | **`GND`** | `GND` | Top Col 2 | Common Ground | ⬛ Black | Driver 1 Logic `GND` |
 
-### Step 2 — 🟦 Motor 2 Driver (`TIM3` @ 25 kHz, Top Header Cols 5–8)
+### Step 2 — 🟦 Motor 2 Driver (`TIM3`, Top Header Cols 5–8)
 
 | STM32 Pin | Silkscreen | Header Position | Signal Macro | Dual-Color Wire | Connect To |
 | :--- | :---: | :--- | :--- | :--- | :--- |
@@ -124,8 +124,6 @@ flowchart LR
 | **`PA6`** | `A6` | Top Col 7, **Outer** | `M2_PWM_C` (`TIM3_CH1`) | 🟦+🟩 Blue / Green | Driver 2 `IN3` / Phase C |
 | **`PA7`** | `A7` | Top Col 6, **Inner** | `M2_EN` (GPIO Out) | 🟦+⬜ Blue / White | Driver 2 `EN` (Active High) |
 | **`GND`** | `GND` | Top Col 2 | Common Ground | ⬛ Black | Driver 2 Logic `GND` |
-
-> **Important vs [`4_stm32/README.md`](README.md):** The older README table swaps `PA6` and `PB0`. In active firmware ([`config_pins.h`](src/config_pins.h#L101-L111) and [`main.cpp`](src/main.cpp#L691-L696)), **`PB0` is `M2_PWM_A` (`CCR3`)** and **`PA6` is `M2_PWM_C` (`CCR1`)**.
 
 ### Step 3 — 🟪 Encoder 1 (`MT6816 #1` on `SPI1`, Bottom Header Cols 8–10)
 
@@ -151,12 +149,14 @@ flowchart LR
 
 > **Note:** `PIN_M2_CS` is **`PB11`** (on the Top Header near `3V3`/`GND`), not `PB12`.
 
-### Step 5 — 🟨 ESP32-S3 Main UART (`USART1` @ 921,600 baud, Bottom Header Col 6)
+### Step 5 — 🟨 ESP32-S3 Main UART (`USART1`, Bottom Header Col 6)
+
+ESP32 GPIO numbers are in [`config.h`](../3_esp32/ESP32_Main/include/config.h). Look them up before soldering: TX and RX were swapped once.
 
 | STM32 Pin | Silkscreen | Header Position | Direction | Dual-Color Wire | Front Axle -> ESP32 | Rear Axle -> ESP32 |
 | :--- | :---: | :--- | :---: | :--- | :--- | :--- |
-| **`PA9`** | `A9` | Bottom Col 6, **Outer** | STM32 TX -> ESP32 RX | 🟨+⬜ Yellow / White | **`GPIO 18`** | **`GPIO 16`** |
-| **`PA10`** | `A10` | Bottom Col 6, **Inner** | STM32 RX <- ESP32 TX | 🟨+⬛ Yellow / Black | **`GPIO 17`** | **`GPIO 15`** |
+| **`PA9`** | `A9` | Bottom Col 6, **Outer** | STM32 TX -> ESP32 RX | 🟨+⬜ Yellow / White | `STM32_1_UART_RX_PIN` | `STM32_2_UART_RX_PIN` |
+| **`PA10`** | `A10` | Bottom Col 6, **Inner** | STM32 RX <- ESP32 TX | 🟨+⬛ Yellow / Black | `STM32_1_UART_TX_PIN` | `STM32_2_UART_TX_PIN` |
 | **`GND`** | `GND` | Bottom Col 2 | Common Reference | ⬛ Black | **`GND`** | **`GND`** |
 
 ---
@@ -180,6 +180,6 @@ flowchart LR
 - [ ] **No `3V3` to `GND` short** (multimeter diode/continuity check between Top Col 1 and Top Col 2).
 - [ ] **No adjacent-pin bridges** on Top Cols 5–9 (`M1`/`M2` PWM & `EN` sit side-by-side across both rows).
 - [ ] **No adjacent-pin bridges** on Bottom Cols 3–4 (`SPI2`), Col 6 (`UART`), and Cols 8–10 (`SPI1`).
-- [ ] **`PA9` -> ESP RX (`18` / `16`)** and **`PA10` <- ESP TX (`17` / `15`)** are crossed over (TX to RX), not straight-through.
+- [ ] **`PA9` -> ESP RX (`STM32_*_UART_RX_PIN`)** and **`PA10` <- ESP TX (`STM32_*_UART_TX_PIN`)** are crossed over (TX to RX), not straight-through.
 - [ ] **`PB11` (`ENC2_CS`)** is wired from **Top Col 3 Outer** (not `PB12` on Bottom Col 3).
 - [ ] **`M1_EN` (`PA3`)** and **`M2_EN` (`PA7`)** are not shorted to `3V3` (firmware pulls both `LOW` at boot before enabling FOC).

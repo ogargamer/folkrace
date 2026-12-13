@@ -68,7 +68,7 @@ sudo apt install -y \
 ## 4. Webots to ROS 2 Cartographer Architecture
 
 The Webots robot has:
-- **LiDAR**: `ms200k_lidar` (360 FOV, 450 points, 10-60 Hz)
+- **LiDAR**: `ms200k_lidar`
 - **IMU**: `bno08x_imu` (Orientation/Quaternion) + `accelerometer` + `gyro`
 - **Frame Tree**: `map` -> `odom` -> `base_link` -> `laser` & `imu_link`
 
@@ -84,145 +84,13 @@ The Webots robot has:
 
 ## 5. Cartographer Configuration (`folkrace_2d.lua`)
 
-Create your Cartographer configuration file inside your ROS 2 workspace:
-
-```lua
-include "map_builder.lua"
-include "trajectory_builder.lua"
-
-options = {
-  map_builder = MAP_BUILDER,
-  trajectory_builder = TRAJECTORY_BUILDER,
-  map_frame = "map",
-  tracking_frame = "imu_link",           -- IMU frame for high-frequency inertial tracking
-  published_frame = "odom",              -- Cartographer publishes map -> odom transform
-  odom_frame = "odom",
-  provide_odom_frame = false,
-  publish_frame_projected_to_2d = true,
-  use_odometry = false,                  -- Can be enabled if wheel encoders are published
-  use_nav_sat = false,
-  use_landmarks = false,
-  num_laser_scans = 1,
-  num_multi_echo_laser_scans = 0,
-  num_subdivisions_per_laser_scan = 1,
-  num_point_clouds = 0,
-  lookup_transform_timeout_sec = 0.2,
-  submap_publish_period_sec = 0.3,
-  pose_publish_period_sec = 5e-3,
-  trajectory_publish_period_sec = 30e-3,
-  rangefinder_sampling_ratio = 1.,
-  odometry_sampling_ratio = 1.,
-  fixed_frame_pose_sampling_ratio = 1.,
-  imu_sampling_ratio = 1.,
-  landmarks_sampling_ratio = 1.,
-}
-
-MAP_BUILDER.use_trajectory_builder_2d = true
-
--- Real-time 2D SLAM parameters tailored for fast RC folkrace car
-TRAJECTORY_BUILDER_2D.min_range = 0.12
-TRAJECTORY_BUILDER_2D.max_range = 5.00
-TRAJECTORY_BUILDER_2D.missing_data_ray_length = 5.0
-TRAJECTORY_BUILDER_2D.use_imu_data = true
-TRAJECTORY_BUILDER_2D.use_online_correlative_scan_matching = true
-TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher.linear_search_window = 0.15
-TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher.angular_search_window = math.rad(20.)
-
-POSE_GRAPH.optimization_problem.huber_scale = 1e2
-POSE_GRAPH.optimize_every_n_nodes = 35
-POSE_GRAPH.constraint_builder.min_score = 0.55
-
-return options
-```
+Use [`config/folkrace_2d.lua`](../config/folkrace_2d.lua). Copy it to the config folder of your ROS 2 workspace and tune it there, not in this guide.
 
 ---
 
-## 6. Webots ROS 2 Publisher Node (`webots_webots/robotics/ros2_cartographer_bridge.py`)
+## 6. Webots ROS 2 Publisher Node
 
-A clean bridge running in ROS 2 / Webots Python controller:
-
-```python
-import rclpy
-from rclpy.node import Node
-from sensor_msgs.msg import LaserScan, Imu
-from geometry_msgs.msg import TransformStamped
-import tf2_ros
-import math
-import time
-
-class WebotsCartographerBridge(Node):
-    def __init__(self):
-        super().__init__('webots_cartographer_bridge')
-        
-        self.scan_pub = self.create_publisher(LaserScan, '/scan', 10)
-        self.imu_pub = self.create_publisher(Imu, '/imu', 50)
-        self.tf_broadcaster = tf2_ros.StaticTransformBroadcaster(self)
-        
-        self.publish_static_transforms()
-        self.get_logger().info("Webots ROS 2 Cartographer Bridge Initialized.")
-
-    def publish_static_transforms(self):
-        # Base Link -> Laser Transform
-        t_laser = TransformStamped()
-        t_laser.header.stamp = self.get_clock().now().to_msg()
-        t_laser.header.frame_id = "base_link"
-        t_laser.child_frame_id = "laser"
-        t_laser.transform.translation.x = 0.0
-        t_laser.transform.translation.y = 0.01
-        t_laser.transform.translation.z = 0.0725
-        t_laser.transform.rotation.w = 1.0
-
-        # Base Link -> IMU Link Transform
-        t_imu = TransformStamped()
-        t_imu.header.stamp = self.get_clock().now().to_msg()
-        t_imu.header.frame_id = "base_link"
-        t_imu.child_frame_id = "imu_link"
-        t_imu.transform.translation.x = 0.0
-        t_imu.transform.translation.y = -0.01
-        t_imu.transform.translation.z = 0.015
-        t_imu.transform.rotation.w = 1.0
-
-        self.tf_broadcaster.sendTransform([t_laser, t_imu])
-
-    def publish_lidar_scan(self, range_image, fov_rad, min_range, max_range, stamp_sec):
-        scan_msg = LaserScan()
-        scan_msg.header.stamp.sec = int(stamp_sec)
-        scan_msg.header.stamp.nanosec = int((stamp_sec - int(stamp_sec)) * 1e9)
-        scan_msg.header.frame_id = "laser"
-        
-        num_readings = len(range_image)
-        scan_msg.angle_min = -fov_rad / 2.0
-        scan_msg.angle_max = fov_rad / 2.0
-        scan_msg.angle_increment = fov_rad / num_readings
-        scan_msg.time_increment = 0.0
-        scan_msg.scan_time = 0.02
-        scan_msg.range_min = float(min_range)
-        scan_msg.range_max = float(max_range)
-        scan_msg.ranges = [float(r) for r in range_image]
-        
-        self.scan_pub.publish(scan_msg)
-
-    def publish_imu(self, accel_xyz, gyro_xyz, quat_xyzw, stamp_sec):
-        imu_msg = Imu()
-        imu_msg.header.stamp.sec = int(stamp_sec)
-        imu_msg.header.stamp.nanosec = int((stamp_sec - int(stamp_sec)) * 1e9)
-        imu_msg.header.frame_id = "imu_link"
-        
-        imu_msg.orientation.x = float(quat_xyzw[0])
-        imu_msg.orientation.y = float(quat_xyzw[1])
-        imu_msg.orientation.z = float(quat_xyzw[2])
-        imu_msg.orientation.w = float(quat_xyzw[3])
-        
-        imu_msg.angular_velocity.x = float(gyro_xyz[0])
-        imu_msg.angular_velocity.y = float(gyro_xyz[1])
-        imu_msg.angular_velocity.z = float(gyro_xyz[2])
-        
-        imu_msg.linear_acceleration.x = float(accel_xyz[0])
-        imu_msg.linear_acceleration.y = float(accel_xyz[1])
-        imu_msg.linear_acceleration.z = float(accel_xyz[2])
-        
-        self.imu_pub.publish(imu_msg)
-```
+The bridge is [`scripts/webots_cartographer_bridge.py`](../scripts/webots_cartographer_bridge.py) (`WebotsCartographerBridgeNode`). It publishes `/scan`, `/imu` and the static transforms from `base_link` to the sensors, including the sensor mounting offsets.
 
 ---
 

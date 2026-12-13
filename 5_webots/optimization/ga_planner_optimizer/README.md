@@ -35,30 +35,30 @@ python plot_ga_results.py
 All GA hyperparameters, worker allocations, evaluation horizons, and path planner gene tables are centralized in [ga_planner_config.py](file:///c:/Users/nurmi/Documents/Folkrace/5_5_webots/optimization/ga_planner_optimizer/ga_planner_config.py).
 
 ### Scenarios (`GA_SCENARIOS`)
-Every candidate drives each scenario with a weight above 0. Score = 85% weighted average + 15% worst scenario.
+Every candidate drives each scenario with a weight above 0. The score is the weighted average plus a share (`SCENARIO_MIN_SHARE`) for the worst scenario, see `combine_scenario_fitness`. Weights are in `GA_SCENARIOS`; a weight of 0 means the scenario is only driven as a check.
 
-| Scenario | Weight | What happens |
-|---|---|---|
-| `forward` | 45% | Normal lap (left turns), all opponents going our way |
-| `reverse_lap` | 30% | The same track driven the other way (right turns) |
-| `one_oncoming` | 25% | Normal lap, the 500 g robot comes towards us |
-| `all_oncoming` | check only | All three come towards us |
+| Scenario | What happens |
+|---|---|
+| `forward` | Normal lap (left turns), all opponents going our way |
+| `reverse_lap` | The same track driven the other way (right turns) |
+| `one_oncoming` | Normal lap, one robot (`opponent_dirs`) comes towards us |
+| `all_oncoming` | All three come towards us |
 
 ### Opponents (`track_racing.wbt`, `OPPONENT_PROFILES` in `tof_path_planner.py`)
 
-| Robot | Size (W x L) | Average speed |
-|---|---|---|
-| 400 g | 120 x 165 mm | about 2.7 m/s, as fast as it can go |
-| 500 g | 135 x 185 mm | about 2.3 m/s |
-| 700 g | 150 x 203 mm | about 0.8 m/s |
+| Robot | Speed |
+|---|---|
+| `opponent_400g` | As fast as it can go |
+| `opponent_500g` | Slightly slower |
+| `opponent_700g` | Very slow |
 
-Their genes are in `data/opponent_genome.json`. The optimizer never writes that file, so the opponents do not change during a run.
+Sizes and masses are in the world file, speed limits in `OPPONENT_PROFILES`. Their other genes are in `data/opponent_genome.json`. The optimizer never writes that file, so the opponents do not change during a run.
 
 ### Tyre grip
-The simulator's planner assumes 0.8 (`SIM_TIRE_MU` in `vehicle_harness.py`), the same as the Webots floor, which never changes. The real car starts from 1.0 and the grip estimator lowers it as the tyres get dusty. The `mu_friction` gene has no effect in either case.
+The simulator's planner assumes `SIM_TIRE_MU` in `vehicle_harness.py`, the same as the Webots floor (`coulombFriction` in the world file), which never changes. The real car starts from `tire_mu` in `brain/vehicle_config.json` and the grip estimator lowers it as the tyres get dusty. The `mu_friction` gene has no effect in either case.
 
 ### Fitness
-Distance, speed and laps, normalized to 25 s. A wall crash costs 450 and ends the run, a stall costs 900. Each contact after which we are at least 0.35 m further half a second later gives 40, up to 8 per run.
+Distance, speed and laps, normalized to `FITNESS_BASE_DURATION_S`. A wall crash costs `FITNESS_COLLISION_PENALTY` and ends the run, a stall costs `FITNESS_STALL_PENALTY`. Each contact that we drive clear of shortly after (`pending_contacts` in `tof_path_planner.py`) gives `FITNESS_CONTACT_WIN_BONUS`, up to `FITNESS_CONTACT_WIN_MAX` per run.
 
 ### Noise and the final check
 One run of the same genome varies by about 4%. After the search, the seed, the centre of the search and the three best runs are each driven `--check-repeats` times, and the best mean becomes `best_planner_genome.json`.

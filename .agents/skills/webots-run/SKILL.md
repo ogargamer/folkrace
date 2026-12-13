@@ -41,7 +41,7 @@ Do not hide these, and start them only when the user asks:
 - **Steering (`cmd_steer_rad`, `steer_deg`) & Yaw (`yaw`, `gyro_z`)**:
   - Positive (`+`) = **Steer Left / CCW**
   - Negative (`-`) = **Steer Right / CW**
-  - Steering limits: ±32.8° (±0.5725 rad) virtual center, from the V2 steering calibration (`max_steering_rad` in `brain/vehicle_config.json`).
-- **Recovery Steering Rules** (full lock, `RECOVERY_STEER_ANGLE_RAD = MAX_STEERING_RAD`):
-  - Opening on **Left (`X < 0`)**: forward (`v > 0.1 m/s`) steer `+32.8°` (Left); reverse (`v <= 0.1 m/s`) steer `-32.8°` (Right).
-  - Opening on **Right (`X > 0`)**: forward (`v > 0.1 m/s`) steer `-32.8°` (Right); reverse (`v <= 0.1 m/s`) steer `+32.8°` (Left).
+  - Steering limit: `max_steering_rad` in `brain/vehicle_config.json` (virtual center angle), used as `MAX_STEERING_RAD`.
+- **Recovery Steering Rules** (`RECOVERY_STEER_ANGLE_RAD` in `brain/planner_config.py`, reduced at speed to stay within grip, see `brain/stuck_recovery_manager.py`):
+  - Opening on **Left (`X < 0`)**: driving forward steer Left (`+`); reversing steer Right (`-`).
+  - Opening on **Right (`X > 0`)**: driving forward steer Right (`-`); reversing steer Left (`+`).
