@@ -10,6 +10,10 @@ Rules and skills are shared with Gemini/Antigravity and live in `.agents/`. Edit
 @.agents/rules/pi_connectivity.md
 @.agents/rules/webots_background.md
 
+## Claude-only rules
+
+- **Git:** Commit straight to `main`. Create a branch only when the user asks for one. Commit and push only when asked.
+
 ## Skills
 
 `.claude/skills` is a directory junction to `.agents/skills`, so they load as normal Claude skills. If the junction is missing (fresh clone), recreate it from the repo root:
