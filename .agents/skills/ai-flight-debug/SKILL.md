@@ -7,7 +7,7 @@ description: Analyze Folkrace Pi 4 flight recordings (binary .flog or SQLite .db
 
 Use `tools/ai_debug_suite.py` instead of writing ad-hoc SQLite/zlib/struct scripts. It reads `.flog` (what the Pi records now) and v1/v2 `.db` files in `Downloads/` and `data/recordings/`.
 
-Every `[db]` argument accepts a `.flog` or `.db` path, filename, `list` index, or `latest`. A `.flog` is replayed through the planner once (~20 s per minute of driving) into `data/recordings/<stem>.db`, and that cache is reused until the `.flog` changes (it is the same cache the Pi 4 Debug Studio replay uses). Progress prints to stderr, so `--json` stays clean. Put `--rebuild` before the subcommand to force a fresh replay, e.g. after planner code changes; labels from `tag` survive rebuilds. `list` shows `flog+` for already-reconstructed recordings. The reconstruction line also reports Pi-vs-replay command divergences: many of them means the planner code or state differed from the recorded run, so check the ones you care about before trusting replayed planner internals (costmaps, candidate lines).
+Every `[db]` argument accepts a `.flog` or `.db` path, filename, `list` index, or `latest`. A `.flog` is replayed through the planner once (~20 s per minute of driving) into `data/recordings/<stem>.db`, and that cache is reused until the `.flog` changes (it is the same cache the Pi 4 Debug Studio replay uses). The replay runs the code the Pi ran, from the git snapshot the upload saved (`tools/deploy_snapshot.py`); the reconstruction line says which code was used and lists any files that differed on the Pi. Progress prints to stderr, so `--json` stays clean. Put `--rebuild` before the subcommand to force a fresh replay, or `--current-code` to replay with today's `brain/` (testing a planner change against a recording); labels from `tag` survive rebuilds. `list` shows `flog+` for already-reconstructed recordings. The reconstruction line also reports Pi-vs-replay command divergences: many of them means the planner code or state differed from the recorded run, so check the ones you care about before trusting replayed planner internals (costmaps, candidate lines).
 
 ## Workflow
 1. Run `digest` first as a triage index (diagnostics, KPIs, top episodes, deduplicated MCU logs).
@@ -16,7 +16,7 @@ Every `[db]` argument accepts a `.flog` or `.db` path, filename, `list` index, o
 
 ## Commands
 ```powershell
-python tools/ai_debug_suite.py [--rebuild] <command> ...   # flag goes before the subcommand
+python tools/ai_debug_suite.py [--rebuild|--current-code] <command> ...   # flags go before the subcommand
 python tools/ai_debug_suite.py list
 python tools/ai_debug_suite.py digest [db]                 # omit [db] for latest
 python tools/ai_debug_suite.py episodes [db] [--category SHIELD|STALL|LINK_DROP]
@@ -31,9 +31,10 @@ python tools/ai_debug_suite.py pull --digest               # download the Pi 4 r
 
 ## Folkrace Telemetry & Verification Guardrails
 - **Cross-eyed ToF pods**: `tof_front_left_*` (ch 0..7) points right; `tof_front_right_*` (ch 8..15) points left (`0.0` = invalid/offline, open/saturated = the `tof_act >=` check in `tools/flight_analyzer.py`; the planner's own range limit is `TOF_MAX_RANGE_M` in `brain/planner_config.py`). ASCII radar is coarsely quantized and omits `candidate_lines`/costmap inflation; use `frame --json` for exact coordinates.
-- **`slip_ratio` is not trustworthy** (pegged at 1.00 on ~70% of frames, so `SEVERE_SLIP` episodes are noise). Use `slip_state`, and for `.flog` v2 recordings (ESP32 firmware with `SlipDiagPacket`) read the raw inputs it is built from via `frame` (`[raw terms: ...]`) or the `slip_diff_err` / `slip_axle_disc` / `slip_accel_mismatch` columns in `export` (csv/npz): rear-diff-vs-gyro (rad/s), front-vs-rear axle speed (m/s), `(v_wheel_ref - v_est)/dt - accel_fwd` (m/s^2). They are NaN/None for v1 `.flog` or older firmware.
+- **`slip_ratio` is not trustworthy** (pegged at 1.00 on ~70% of frames, so `SEVERE_SLIP` episodes are noise). Use `slip_state`, and for `.flog` v2+ recordings (ESP32 firmware with `SlipDiagPacket`) read the raw inputs it is built from via `frame` (`[raw terms: ...]`) or the `slip_diff_err` / `slip_axle_disc` / `slip_accel_mismatch` columns in `export` (csv/npz): rear-diff-vs-gyro (rad/s), front-vs-rear axle speed (m/s), `(v_wheel_ref - v_est)/dt - accel_fwd` (m/s^2). They are NaN/None for v1 `.flog` or older firmware.
 - **Do not trust `digest` blindly**:
   - Check **wheel tracking MAE (`cmd - act`)**, not just raw RPM lag (track turn direction creates Ackermann speed differences).
-  - Check **`override_active`** and **`mcu_logs`** before calling `LINK_DROP`/`EMERGENCY` a crash—manual GUI/bench stops also trigger them.
+  - `override_active` means a manual CLI/GUI drive took over. It needs ESP32 Main firmware that sends `FLAG_MANUAL_OVERRIDE`; `.flog` recordings before v3 always report it as false, meaning unknown.
+  - From `.flog` v3 on: `mcu_logs` holds ESP32 messages, MCU bridge link events and planner failsafe/stop events, `frame` shows an `MCU status` line (STM32 axle status, ToF sensors, e-stop, drive stopped), and both ToF targets per zone are recorded. Each Start begins a new file (a learned track map is carried over in its header), and each frame has the age of the ESP32 data and the Pi's temperature and throttle flags, which `digest` checks along with motor faults, stalls, e-stops and offline ToF sensors. Earlier recordings have none of these, so an empty `mcu_logs` there says nothing about faults.
   - Check `pitch_deg` directly if `is_on_ramp` stays high (an IMU pitch offset above the `mean_abs_pitch` limit in `tools/flight_analyzer.py` bypasses the flat-floor warning; the ramp detector uses `RAMP_ENTER_PITCH_DEG` / `RAMP_EXIT_PITCH_DEG` in `brain/planner_config.py`).
   - Silent tuning issues (slow lap, mild oscillation, poor line choice) may trigger zero anomalies—verify with `window` and `compare`.

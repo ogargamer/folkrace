@@ -32,11 +32,14 @@ extern "C" {
 #define MSG_ID_SLIP_DIAG         0x03
 #define MSG_ID_MOTION_CMD        0x10
 
-#define FLAG_OVERRIDE_ACTIVE     (1 << 0)
+#define FLAG_OVERRIDE_ACTIVE     (1 << 0)  // obeying motion commands (autonomous or manual)
 #define FLAG_BENCH_FAKE_DATA     (1 << 1)
 #define FLAG_IMU_ONLINE          (1 << 2)
 #define FLAG_STM32_FRONT_ONLINE  (1 << 3)
 #define FLAG_STM32_REAR_ONLINE   (1 << 4)
+#define FLAG_MANUAL_OVERRIDE     (1 << 5)  // CLI/GUI drive has taken over from the planner
+#define FLAG_ESTOP_LATCHED       (1 << 6)
+#define FLAG_DRIVE_STOPPED       (1 << 7)
 
 #pragma pack(push, 1)
 

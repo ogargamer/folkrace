@@ -18,6 +18,7 @@ import math
 import json
 import shutil
 import socket
+import tempfile
 import statistics
 from pathlib import Path
 from typing import Any, Dict, List
@@ -34,8 +35,11 @@ for p in (str(ROOT_DIR), str(PI4_DIR), str(TOOLS_DIR), str(BRAIN_DIR)):
 
 from flog_logger import (
     FRAME_SIZE,
+    FRAME_SIZE_V2,
     FRAME_SYNC,
     FlogFlag,
+    FlogStatus,
+    pack_flog_event,
     BinaryFlightLogger,
     FlogReader,
     pack_flog_frame,
@@ -57,7 +61,7 @@ from flight_analyzer import FlightSession
 
 def test_binary_encode_decode_crc():
     print("\n[Test 1] Binary encode/decode & CRC16 integrity...")
-    assert FRAME_SIZE == 167, f"Expected FRAME_SIZE=167 (v2), got {FRAME_SIZE}"
+    assert FRAME_SIZE == 269, f"Expected FRAME_SIZE=269 (v3), got {FRAME_SIZE}"
     tofs = [0.45 + 0.05 * i for i in range(16)]
     t0_st = [5] * 16
     flags = (
@@ -110,8 +114,11 @@ def test_binary_encode_decode_crc():
         slip_diff_err=0.874,
         slip_axle_disc=0.336,
         slip_accel_mismatch=47.25,
+        tof_target0_mm=[500 + i for i in range(16)],
+        tof_target1_mm=[1800 + i for i in range(16)],
+        tof_target1_status=[9] * 16,
     )
-    assert len(raw) == 167
+    assert len(raw) == FRAME_SIZE
     assert raw[:2] == FRAME_SYNC
 
     dec = unpack_flog_frame(raw, session_start_timestamp=1700000000.0)
@@ -133,6 +140,15 @@ def test_binary_encode_decode_crc():
     assert math.isclose(dec["slip_diff_err"], 0.874, abs_tol=1e-3)
     assert math.isclose(dec["slip_axle_disc"], 0.336, abs_tol=1e-3)
     assert math.isclose(dec["slip_accel_mismatch"], 47.25, abs_tol=1e-2)
+    assert dec["tof_target0_mm"] == [500 + i for i in range(16)]
+    assert dec["tof_target1_mm"] == [1800 + i for i in range(16)]
+    assert dec["tof_target1_status"] == [9] * 16
+    assert encode_recovery_state_id("OFFLINE") != encode_recovery_state_id("no such state")
+
+    # Targets not supplied (ToF feed down) read as "no target"
+    bare = unpack_flog_frame(pack_flog_frame(step_counter=1, ts_offset_s=0.0, sim_time=0.0, dt=1 / 60.0,
+                                             tof_ranges_m=[0.0] * 16), 0.0)
+    assert bare["tof_target0_mm"] == [0] * 16 and bare["tof_target1_status"] == [255] * 16
 
     # Single-bit flip must fail CRC16
     bad = bytearray(raw)
@@ -162,7 +178,7 @@ def test_slip_terms_na_and_legacy_v1_flog(tmp_dir: Path):
     def v1_frame(step: int) -> bytes:
         v2 = pack_flog_frame(step_counter=step, ts_offset_s=step / 60.0, sim_time=step / 60.0, dt=1 / 60.0,
                              tof_ranges_m=[1.1] * 16, v_est=1.5, v_cmd=1.5, mode_id=encode_mode_id("SL_MPC"))
-        body = v2[:-2][:-6]
+        body = v2[:FRAME_SIZE_V1 - 2]
         return body + struct.pack("<H", crc16_ccitt(body))
 
     meta = {"session_id": "legacy_v1"}
@@ -176,6 +192,20 @@ def test_slip_terms_na_and_legacy_v1_flog(tmp_dir: Path):
     assert len(frames) == 10 and stats["corrupt_skips"] == 0
     assert frames[-1]["step_counter"] == 10 and frames[0]["slip_diff_err"] is None
     assert get_flog_frame_count(str(v1_path)) == 10
+
+    # v2 (slip terms, no per-target readings) stays readable too
+    body = pack_flog_frame(step_counter=3, ts_offset_s=0.0, sim_time=0.0, dt=1 / 60.0, tof_ranges_m=[1.1] * 16,
+                           slip_axle_disc=0.25)[:FRAME_SIZE_V2 - 2]
+    old = unpack_flog_frame(body + struct.pack("<H", crc16_ccitt(body)), 0.0, version=2)
+    assert old["slip_axle_disc"] == 0.25 and old["tof_target0_mm"] is None and old["tof_target1_status"] is None
+    assert old["stm32_front_status"] is None and old["estop_latched"] is None
+
+    # Older files set the override bit during every autonomous run: never report it from them
+    body = pack_flog_frame(step_counter=4, ts_offset_s=0.0, sim_time=0.0, dt=1 / 60.0, tof_ranges_m=[1.1] * 16,
+                           flags=FlogFlag.OVERRIDE_ACTIVE)
+    v2_body = body[:FRAME_SIZE_V2 - 2]
+    assert unpack_flog_frame(v2_body + struct.pack("<H", crc16_ccitt(v2_body)), 0.0, 2)["flags_dict"]["override_active"] is False
+    assert unpack_flog_frame(body, 0.0)["flags_dict"]["override_active"] is True
 
     # Slip diag packet parses out of a mixed chassis+diag byte stream, and a corrupt one is skipped
     from mcu_telemetry_protocol import (
@@ -273,6 +303,237 @@ def test_slip_terms_end_to_end(tmp_dir: Path):
     print("  -> PASSED")
 
 
+def test_status_and_events(tmp_dir: Path):
+    print("\n[Test 1d] MCU statuses and text events: packet -> bridge -> .flog -> .db -> analyzer...")
+    import struct
+    import mcu_telemetry_protocol as proto
+
+    # Bit 0 (obeying commands) is not an override; bit 5 is
+    def chassis(flags: int) -> Dict[str, Any]:
+        vals = [proto.MCU_SYNC, proto.MSG_ID_CHASSIS_TELEM, proto.CHASSIS_SIZE - 5, 1, 0] + [0] * 8
+        vals += [1510] + [0] * 10 + [0, 0, flags]
+        body = struct.pack(proto.CHASSIS_FORMAT[:-1], *vals)
+        return proto.decode_chassis_packet(body + bytes([proto.calc_checksum(body)]))["flags"]
+
+    assert chassis(0x01)["override_active"] is False
+    f = chassis(0x20 | 0x40 | 0x80)
+    assert f["override_active"] and f["estop_latched"] and f["drive_stopped"]
+
+    # The bridge numbers its log lines and passes the raw STM32 status on
+    bridge = MCU_UART_Bridge(main_port="none", tof_port="none")
+    sent: List[Dict[str, Any]] = []
+
+    class _Sock:
+        def sendto(self, data, addr):
+            if addr[1] == 9875:
+                sent.append(json.loads(data.decode("utf-8")))
+
+    bridge.udp_sock = _Sock()
+    bridge.link_active["ESP32_Main"] = True
+    bridge.last_rx_timestamp["ESP32_Main"] = time.monotonic()
+    bridge._ingest_packet("TEXT", '{"stm32_telem":1,"f_on":1,"f_st":27,"f_pr":0,"r_on":0,"r_st":0,"r_pr":0,"wmap":0}')
+    bridge._ingest_packet("TEXT", "Motor fault on M1")
+    bridge._bridge_event("ESP32_ToF link lost (test)")
+    bridge._dispatch_telemetry(time.monotonic(), force_planner=True)
+    assert sent[-1]["mcu_log_seq"] == 2 and sent[-1]["mcu_log"][-1].startswith("Bridge: ")
+    assert sent[-1]["stm32_telem"]["front"]["status_raw"] == 27
+
+    logger = BinaryFlightLogger(output_dir=str(tmp_dir / "status"), session_name="status", flush_interval_s=0.02)
+    logger.start()
+    for i in range(20):
+        if i in (5, 12):  # the same message twice must stay two events
+            logger.record_frame_bytes(pack_flog_event(step_counter=i, ts_offset_s=i / 60.0, text="Motor fault on M1"))
+        logger.record_frame_bytes(pack_flog_frame(
+            step_counter=i + 1, ts_offset_s=i / 60.0, sim_time=i / 60.0, dt=1 / 60.0, tof_ranges_m=[1.5] * 16,
+            stm32_front_status=99 if i < 10 else 115, stm32_rear_status=None,
+            status_bits=FlogStatus.TOF_SENSOR_1 | FlogStatus.TOF_SENSOR_2 | FlogStatus.ESTOP_LATCHED,
+        ))
+    logger.record_frame_bytes(pack_flog_event(step_counter=20, ts_offset_s=0.4, text="x" * 1000))
+    logger.stop()
+
+    _, frames, stats = read_flog_file(logger.flog_path)
+    assert len(frames) == 20 and stats["corrupt_skips"] == 0
+    assert [e["step_counter"] for e in stats["events"]] == [5, 12, 20]
+    assert len(stats["events"][-1]["text"]) < 1000
+    assert frames[0]["stm32_front_status"] == 99 and frames[0]["stm32_rear_status"] is None
+    assert frames[0]["estop_latched"] and not frames[0]["drive_stopped"]
+    assert frames[0]["tof_sensor_online"] == {"1": True, "2": True, "3": False, "4": False}
+
+    db = tmp_dir / "status.db"
+    reconstruct_flog_to_db(logger.flog_path, str(db))
+    sess = FlightSession(db)
+    assert [m["message"] for m in sess.mcu_logs].count("Motor fault on M1") == 2
+    info = sess.inspect_frame(10, include_radar=False)
+    assert "stm32_rear=offline" in info["mcu_status"] and "tof_offline=3,4" in info["mcu_status"]
+    assert "stm32_front=ok" in info["mcu_status"] and "estop_latched" in info["mcu_status"]
+    assert "stm32_front=m1_fault" in sess.inspect_frame(15, include_radar=False)["mcu_status"]
+    print("  -> PASSED")
+
+
+def test_code_snapshot_and_replay(tmp_dir: Path):
+    print("\n[Test 1e] Upload snapshot: git ref, build info, mismatches, replay with recorded code...")
+    import subprocess
+    import flog_logger as fl
+    from deploy_snapshot import REF_PREFIX, create_snapshot, extract_snapshot, write_build_info
+
+    repo_tmp = tempfile.TemporaryDirectory()  # git objects are read-only: rmtree alone cannot remove them
+    repo, pi = Path(repo_tmp.name), tmp_dir / "pi"
+    for d in (repo / "brain", repo / "2_pi4", pi / "brain"):
+        d.mkdir(parents=True)
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo,
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    identity = {k: "t" for k in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME")}
+    identity.update({k: "t@t" for k in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL")})
+    saved_env = {k: os.environ.get(k) for k in identity}
+    os.environ.update(identity)
+    try:
+        git("init", "-q")
+        (repo / "brain" / "a.py").write_text("A = 1\n")
+        (repo / "2_pi4" / "run.py").write_text("R = 1\n")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        clean = create_snapshot(repo)
+        assert not clean["dirty"] and git("rev-parse", "HEAD").startswith(clean["snapshot"])
+
+        (repo / "brain" / "a.py").write_text("A = 2\n")
+        (repo / "brain" / "new.py").write_text("N = 1\n")
+        status_before = git("status", "--porcelain")
+        uploaded = [("run.py", str(repo / "2_pi4" / "run.py")),
+                    ("brain/a.py", str(repo / "brain" / "a.py")),
+                    ("brain/new.py", str(repo / "brain" / "new.py"))]
+        info = write_build_info(str(pi / "build_info.json"), uploaded, repo)
+        assert info["dirty"] and git("status", "--porcelain") == status_before  # index and tree untouched
+        assert create_snapshot(repo)["snapshot"] == info["snapshot"]  # same code, same snapshot
+        assert info["snapshot"] in git("for-each-ref", "--format=%(refname)", REF_PREFIX)
+
+        out = tmp_dir / "extracted"
+        assert extract_snapshot(info["snapshot"], str(out), repo)
+        assert (out / "brain" / "a.py").read_text().strip() == "A = 2" and (out / "brain" / "new.py").exists()
+        assert not extract_snapshot("0" * 12, str(tmp_dir / "none"), repo)
+    finally:
+        for k, v in saved_env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    for rel, local in uploaded:
+        shutil.copyfile(local, pi / rel)
+    build = fl._collect_build_info(str(pi))
+    assert build["snapshot"] == info["snapshot"] and build["mismatched"] == []
+    (pi / "brain" / "a.py").write_text("A = 3  # edited on the Pi\n")
+    (pi / "run.py").unlink()
+    assert fl._collect_build_info(str(pi))["mismatched"] == ["brain/a.py", "run.py"]
+    assert "mismatched" not in fl._collect_build_info(str(tmp_dir / "no_upload"))
+    repo_tmp.cleanup()
+
+    def record(name: str, snapshot: str) -> str:
+        real = fl._collect_build_info
+        fl._collect_build_info = lambda base_dir=None: {"snapshot": snapshot, "mismatched": ["brain/a.py"]}
+        try:
+            logger = BinaryFlightLogger(output_dir=str(tmp_dir / name), session_name=name, flush_interval_s=0.02)
+        finally:
+            fl._collect_build_info = real
+        logger.start()
+        driving = FlogFlag.PLANNER_RUNNING | FlogFlag.MCU_MAIN_CONNECTED | FlogFlag.MCU_TOF_CONNECTED | FlogFlag.STM32_FRONT
+        for i in range(30):
+            stale = 10 <= i < 15  # front ToF late: braking, brain not stepped
+            logger.record_frame_bytes(pack_flog_frame(
+                step_counter=i + 1, ts_offset_s=i / 60.0, sim_time=i / 60.0, dt=1 / 60.0, tof_ranges_m=[1.5] * 16,
+                flags=driving if stale else driving | FlogFlag.BRAIN_STEPPED,
+            ))
+        logger.stop()
+        return logger.flog_path
+
+    # HEAD stands in for an upload snapshot: replayed in a child process with that brain/
+    recorded = reconstruct_flog_to_db(record("snap", "HEAD"), str(tmp_dir / "snap.db"))
+    assert recorded["code"] == "snapshot HEAD" and recorded["total_frames"] == 30
+    assert recorded["pi_files_mismatched"] == ["brain/a.py"]
+    current = reconstruct_flog_to_db(record("cur", "HEAD"), str(tmp_dir / "cur.db"), current_code=True)
+    assert current["code"] == "current code, not recorded snapshot HEAD"
+    missing = reconstruct_flog_to_db(record("gone", "0" * 12), str(tmp_dir / "gone.db"))
+    assert missing["code"].startswith("current code, not recorded") and missing["total_frames"] == 30
+    print("  -> PASSED")
+
+
+def test_new_file_per_start_and_health(tmp_dir: Path):
+    print("\n[Test 1f] One file per Start, saved track map, data age, Pi health, status findings...")
+    import flog_logger as fl
+    from brain.track_flow_mapper import ImuTrackFlowMapper
+
+    def drive(mappers, seconds: float, state: List[float]):
+        """Rounded-rectangle laps: state is [distance, yaw, x, y, time]."""
+        dt, v, r = 1 / 60.0, 2.0, 0.6
+        sides = [3.0, math.pi * r / 2, 1.5, math.pi * r / 2] * 2
+        queries = []
+        for _ in range(int(seconds / dt)):
+            state[0] += v * dt
+            s_lap, seg = state[0] % sum(sides), 0
+            while s_lap >= sides[seg]:
+                s_lap -= sides[seg]
+                seg += 1
+            rate = v / r if seg % 2 else 0.0
+            state[1] += rate * dt
+            state[2] += v * dt * math.cos(state[1])
+            state[3] += v * dt * math.sin(state[1])
+            state[4] += dt
+            yaw = math.atan2(math.sin(state[1]), math.cos(state[1]))
+            queries.append([m.update(v_est=v, yaw_rad=yaw, gyro_z_rad_s=rate, x_odom=state[2], y_odom=state[3],
+                                     dt=dt, sim_time_s=state[4]) for m in mappers])
+        return queries
+
+    # A learned map written to a header and restored must go on exactly like the original
+    live, state = ImuTrackFlowMapper(), [0.0] * 5
+    drive([live], 30.0, state)
+    assert live.locked, "synthetic track did not lock"
+    live.mark_manual_pause()
+    replayed = ImuTrackFlowMapper()
+    fl.restore_state(replayed, json.loads(json.dumps(fl.encode_state(live, skip_prefix="_rec_"))))
+    assert replayed.locked and replayed.lap_bins == live.lap_bins
+    for q_live, q_replay in drive([live, replayed], 8.0, state):
+        assert vars(q_live) == vars(q_replay) if hasattr(q_live, "__dict__") else q_live == q_replay
+
+    # No file until there is data; each rotation gets its own file and header
+    logger = BinaryFlightLogger(output_dir=str(tmp_dir / "runs"), session_name="runs", flush_interval_s=0.02)
+    logger.start()
+    logger.rotate_session()
+    time.sleep(0.1)
+    assert not list((tmp_dir / "runs").glob("*.flog"))
+    paths = []
+    for run in range(2):
+        logger.rotate_session({"brain_state": {"run": run}} if run else None)
+        paths.append(logger.flog_path)
+        for i in range(30):
+            logger.record_frame_bytes(pack_flog_frame(
+                step_counter=run * 100 + i + 1, ts_offset_s=i / 60.0, sim_time=i / 60.0, dt=1 / 60.0,
+                tof_ranges_m=[1.5] * 16,
+                flags=FlogFlag.PLANNER_RUNNING | FlogFlag.MCU_TOF_CONNECTED,
+                chassis_age_s=0.004, tof_age_s=[0.012, None, 0.5, 100.0],
+                pi_temp_c=81.25, pi_throttled=0x50005 if i < 10 else 0x50000,
+                stm32_front_status=123 if run else 99, status_bits=FlogStatus.TOF_SENSOR_1,  # 123: fault + stall
+            ))
+    logger.stop()
+    assert sorted(str(f) for f in (tmp_dir / "runs").glob("*.flog")) == sorted(paths)
+    meta0, frames0, _ = read_flog_file(paths[0])
+    meta1, frames1, _ = read_flog_file(paths[1])
+    assert len(frames0) == 30 and len(frames1) == 30
+    assert "brain_state" not in meta0["meta"] and meta1["meta"]["brain_state"] == {"run": 1}
+    f = frames1[0]
+    assert f["chassis_age_ms"] == 4 and f["tof_age_ms"] == [12, None, 500, 65534]
+    assert f["pi_temp_c"] == 81.2 and f["pi_throttled"] == 0x50005
+
+    db = tmp_dir / "runs.db"
+    reconstruct_flog_to_db(paths[1], str(db))
+    sess = FlightSession(db)
+    found = {d["code"]: d for d in sess.run_diagnostics()}
+    assert {"MOTOR_FAULT", "MOTOR_STALL_WARNING", "TOF_SENSOR_OFFLINE", "PI_UNDERVOLTAGE",
+            "PI_THROTTLED", "PI_THROTTLE_SINCE_BOOT"} <= set(found), sorted(found)
+    assert "ESTOP_LATCHED" not in found and "sensor 2" in found["TOF_SENSOR_OFFLINE"]["evidence"]
+    line = sess.inspect_frame(1, include_radar=False)["mcu_status"]
+    assert "data_age_ms chassis=4 tof=12/-/500/65534" in line and "pi=81.2C" in line
+    print("  -> PASSED")
+
+
 def test_power_loss_truncation_and_corruption_recovery(tmp_dir: Path):
     print("\n[Test 2] Power-loss mid-frame truncation & mid-stream corruption recovery...")
     log_dir = tmp_dir / "trunc_test"
@@ -308,7 +569,7 @@ def test_power_loss_truncation_and_corruption_recovery(tmp_dir: Path):
     trunc_path.write_bytes(raw_all[:-47])
 
     hdr, frames, stats = read_flog_file(str(trunc_path))
-    assert hdr["format_version"] == 2
+    assert hdr["format_version"] == 3
     assert len(frames) == 24, f"Expected 24 valid frames, got {len(frames)}"
     assert stats["truncated_tail_bytes"] == FRAME_SIZE - 47
     assert frames[-1]["step_counter"] == 24
@@ -487,6 +748,7 @@ def test_full_reconstruction_and_flight_analyzer(tmp_dir: Path):
         assert math.isclose(f13["steer_cmd_deg"], expected_pi_cmds[13]["steer_deg"], abs_tol=0.1)
         assert math.isclose(f13["step_ms"], expected_pi_cmds[13]["step_ms"], abs_tol=0.02)
         assert f13.get("grid_data"), "Reconstructed frame missing grid_data"
+        assert f13.get("tof_target1_status") == [255] * 16, "Reconstructed frame missing per-target ToF fields"
         assert f13.get("hazard_data"), "Reconstructed frame missing hazard_data"
         assert len(f13.get("best_line", [])) > 0, "Reconstructed frame missing best_line"
         assert len(f13.get("candidate_lines", [])) > 0, "Reconstructed frame missing candidate_lines"
@@ -717,6 +979,9 @@ def main():
         test_binary_encode_decode_crc()
         test_slip_terms_na_and_legacy_v1_flog(SCRATCH_DIR)
         test_slip_terms_end_to_end(SCRATCH_DIR)
+        test_status_and_events(SCRATCH_DIR)
+        test_code_snapshot_and_replay(SCRATCH_DIR)
+        test_new_file_per_start_and_health(SCRATCH_DIR)
         test_power_loss_truncation_and_corruption_recovery(SCRATCH_DIR)
         test_full_reconstruction_and_flight_analyzer(SCRATCH_DIR)
         test_uart_bridge_skips_compensator_on_planner_path()

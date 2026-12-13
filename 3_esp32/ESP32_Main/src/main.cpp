@@ -1703,7 +1703,10 @@ static void ioTask(void *pvParameters) {
           (s_fake_data_active ? FLAG_BENCH_FAKE_DATA : 0) |
           (s_imu.isInitialized() ? FLAG_IMU_ONLINE : 0) |
           (s_stm32Link.isFrontConnected() ? FLAG_STM32_FRONT_ONLINE : 0) |
-          (s_stm32Link.isRearConnected() ? FLAG_STM32_REAR_ONLINE : 0);
+          (s_stm32Link.isRearConnected() ? FLAG_STM32_REAR_ONLINE : 0) |
+          (s_cli_override_active ? FLAG_MANUAL_OVERRIDE : 0) |
+          (s_estop_latched ? FLAG_ESTOP_LATCHED : 0) |
+          (s_drive_stopped ? FLAG_DRIVE_STOPPED : 0);
 
       pkt.checksum = mcu_calc_checksum((const uint8_t *)&pkt, sizeof(pkt) - 1);
       if (s_piSerial.availableForWrite() >= (int)sizeof(pkt)) {

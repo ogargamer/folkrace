@@ -32,6 +32,7 @@ import time
 import json
 import socket
 import shutil
+import tempfile
 import urllib.request
 import urllib.error
 import argparse
@@ -426,7 +427,7 @@ def query_api_json(base_url: str, endpoint: str, timeout_s: float = 3.0) -> Opti
 
 
 def sync_pi_stack(host: str = "robot"):
-    """Synchronizes local 2_pi4 and brain files to the Pi."""
+    """Synchronizes local 2_pi4 and brain files to the Pi, plus build_info.json naming the git snapshot."""
     print(f"[Sync] Preparing remote directory: {REMOTE_DIR} on {host}...")
     subprocess.run(["ssh", *SSH_OPTS, host, f"mkdir -p {REMOTE_DIR}/brain {REMOTE_DIR}/data/recordings"], check=True)
 
@@ -446,10 +447,12 @@ def sync_pi_stack(host: str = "robot"):
         os.path.join(PI4_DIR, "mcu_telemetry_protocol.py"),
         os.path.join(PI4_DIR, "mcu_uart_bridge.py"),
     ]
-    scp_cmd = ["scp", *SSH_OPTS] + [f for f in files if os.path.exists(f)] + [scp_remote(host, f"{REMOTE_DIR}/")]
+    files = [f for f in files if os.path.exists(f)]
+    scp_cmd = ["scp", *SSH_OPTS] + files + [scp_remote(host, f"{REMOTE_DIR}/")]
     subprocess.run(scp_cmd, check=True)
 
     brain_dir = os.path.join(ROOT_DIR, "brain")
+    brain_files = []
     if os.path.exists(brain_dir):
         subprocess.run(["ssh", *SSH_OPTS, host, f"mkdir -p {REMOTE_DIR}/brain && rm -f {REMOTE_DIR}/brain/*.dll"], check=True)
         brain_files = [
@@ -460,7 +463,29 @@ def sync_pi_stack(host: str = "robot"):
         if brain_files:
             subprocess.run(["scp", *SSH_OPTS] + brain_files + [scp_remote(host, f"{REMOTE_DIR}/brain/")], check=True)
 
+    # Last, so an upload that stops halfway shows up as mismatched files in the next recording
+    upload_build_info(host, files, brain_files)
     print("[Sync] Files synced successfully.")
+
+
+def upload_build_info(host: str, pi4_files: List[str], brain_files: List[str]):
+    """Snapshots the uploaded code in git and tells the Pi which snapshot it now runs."""
+    tools_dir = os.path.join(ROOT_DIR, "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from deploy_snapshot import write_build_info
+
+    uploaded = [(os.path.basename(f), f) for f in pi4_files]
+    uploaded += [(f"brain/{os.path.basename(f)}", f) for f in brain_files]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "build_info.json")
+        info = write_build_info(path, uploaded)
+        subprocess.run(["scp", *SSH_OPTS, path, scp_remote(host, f"{REMOTE_DIR}/build_info.json")], check=True)
+    if info.get("snapshot"):
+        edited = " with uncommitted changes" if info["dirty"] else ""
+        print(f"[Sync] Code snapshot {info['snapshot']} (HEAD {info['head']}{edited}).")
+    else:
+        print(f"[Sync] WARNING: no git snapshot ({info.get('error')}); recordings cannot name this code.")
 
 
 def restart_remote_service(host: str = "robot"):

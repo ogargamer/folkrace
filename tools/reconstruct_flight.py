@@ -11,6 +11,9 @@
   branches, trail, and sightlines into the exact v2 SQLite .db schema used by
   2_pi4/debug_recorder.py, tools/flight_analyzer.py, and the web replay UI.
 
+  The planner code replayed is the one the Pi ran, taken from the upload's git
+  snapshot (tools/deploy_snapshot.py); --current-code replays today's brain/.
+
   Preserves Pi 4's actual recorded v_cmd, steer_cmd_deg, step_ms, and flags
   intact, and reports any frames where Pi 4 commands diverged from replay.
 ================================================================================
@@ -25,6 +28,8 @@ import zlib
 import base64
 import sqlite3
 import argparse
+import tempfile
+import subprocess
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -34,15 +39,19 @@ import numpy as np
 TOOLS_DIR = Path(__file__).resolve().parent
 ROOT_DIR = TOOLS_DIR.parent
 PI4_DIR = ROOT_DIR / "2_pi4"
-BRAIN_DIR = ROOT_DIR / "brain"
+# Set only in the child process that replays a recorded snapshot
+BRAIN_ROOT = Path(os.environ.get("FOLKRACE_BRAIN_ROOT") or ROOT_DIR)
+BRAIN_DIR = BRAIN_ROOT / "brain"
 
-for p in (str(ROOT_DIR), str(PI4_DIR), str(BRAIN_DIR)):
+for p in (str(ROOT_DIR), str(PI4_DIR), str(BRAIN_ROOT), str(BRAIN_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from flog_logger import FlogReader  # noqa: E402
-from debug_recorder import TelemetryFlightRecorder, _extract_f_tof_min  # noqa: E402
-from brain.autonomous_brain import AutonomousBrain  # noqa: E402
+from brain.autonomous_brain import AutonomousBrain  # noqa: E402  (first, so `brain` comes from BRAIN_ROOT)
+from deploy_snapshot import extract_snapshot  # noqa: E402
+from flog_logger import FlogReader, restore_state  # noqa: E402
+from debug_recorder import TelemetryFlightRecorder, _classify_log_severity, _extract_f_tof_min  # noqa: E402
+from mcu_uart_bridge import _decode_stm32_axle_telem  # noqa: E402
 
 
 def _encode_grid_layer(arr_u8: np.ndarray) -> str:
@@ -203,14 +212,46 @@ def _reset_brain_idle(brain: AutonomousBrain) -> None:
     brain.track_flow.mark_manual_pause()
 
 
+def _replay_recorded_code(
+    flog_path: str,
+    output_db_path: str,
+    snapshot: str,
+    v_div_thresh_mps: float,
+    steer_div_thresh_deg: float,
+) -> Optional[Dict[str, Any]]:
+    """Replays in a child process that imports brain/ from the recorded snapshot. None if that fails."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        if not extract_snapshot(snapshot, tmp):
+            print(f"[flog] Snapshot {snapshot} is not in this git clone.", file=sys.stderr)
+            return None
+        summary_path = os.path.join(tmp, "summary.json")
+        env = dict(os.environ, FOLKRACE_BRAIN_ROOT=tmp, FOLKRACE_CODE_LABEL=f"snapshot {snapshot}",
+                   PYTHONIOENCODING="utf-8")
+        res = subprocess.run(
+            [sys.executable, str(TOOLS_DIR / "reconstruct_flight.py"), flog_path, "--out", output_db_path,
+             "--v-thresh", str(v_div_thresh_mps), "--steer-thresh", str(steer_div_thresh_deg),
+             "--summary-file", summary_path],
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if res.returncode != 0 or not os.path.exists(summary_path):
+            print(f"[flog] Replay with snapshot {snapshot} failed:\n{res.stderr[-2000:]}", file=sys.stderr)
+            return None
+        with open(summary_path, "r", encoding="utf-8") as fp:
+            return json.load(fp)
+
+
 def reconstruct_flog_to_db(
     flog_path: str,
     output_db_path: Optional[str] = None,
     v_div_thresh_mps: float = 0.05,
     steer_div_thresh_deg: float = 0.5,
     batch_size: int = 250,
+    current_code: bool = False,
 ) -> Dict[str, Any]:
-    """Replays a .flog recording through AutonomousBrain and writes a full v2 SQLite .db."""
+    """
+    Replays a .flog recording through AutonomousBrain and writes a full v2 SQLite .db.
+    Uses the recorded code snapshot when there is one, unless current_code is set.
+    """
     t0 = time.perf_counter()
     flog_path = os.path.abspath(flog_path)
     if output_db_path is None:
@@ -225,6 +266,17 @@ def reconstruct_flog_to_db(
     session_id = str(meta.get("session_id") or Path(flog_path).stem)
     created_at = str(meta.get("created_at") or "")
     git_commit = str(meta.get("git_commit") or "")
+    build = meta.get("build") if isinstance(meta.get("build"), dict) else {}
+    snapshot = str(build.get("snapshot") or "")
+    mismatched = list(build.get("mismatched") or [])
+    code_label = os.environ.get("FOLKRACE_CODE_LABEL", "")
+    if not code_label:
+        if snapshot and not current_code:
+            summary = _replay_recorded_code(flog_path, output_db_path, snapshot,
+                                            v_div_thresh_mps, steer_div_thresh_deg)
+            if summary is not None:
+                return summary
+        code_label = "current code" if not snapshot else f"current code, not recorded snapshot {snapshot}"
     start_ts = float(reader.session_start_timestamp)
 
     best_genome = meta.get("best_planner_genome") if isinstance(meta.get("best_planner_genome"), dict) else {}
@@ -245,6 +297,9 @@ def reconstruct_flog_to_db(
         recorded_genes.setdefault("use_path_scout", config_payload["planner_config"].get("USE_PATH_SCOUT", 0))
     brain = AutonomousBrain(genes=recorded_genes if recorded_genes else None)
     brain.reset((0.0, 0.0, 0.0))
+    track_state = (meta.get("brain_state") or {}).get("track_flow")
+    if track_state and getattr(brain, "track_flow", None) is not None:
+        restore_state(brain.track_flow, track_state)  # map learned in earlier runs of the same service
 
     conn = _create_v2_db(output_db_path, session_id, created_at, start_ts, git_commit, config_json)
     cur = conn.cursor()
@@ -254,6 +309,8 @@ def reconstruct_flog_to_db(
     total_driving_seconds = 0.0
     last_sim_time = 0.0
     prev_step_counter: Optional[int] = None
+    prev_planner_running = False
+    loop_dt = 1.0 / float(meta.get("target_hz") or 60.0)
     last_ts = start_ts
 
     diverged_frames: List[Dict[str, Any]] = []
@@ -262,6 +319,19 @@ def reconstruct_flog_to_db(
 
     frame_rows: List[Tuple[Any, ...]] = []
     event_rows: List[Tuple[Any, ...]] = []
+    recent_log: deque = deque(maxlen=10)  # what the live HUD showed as mcu_log
+    events_taken = 0
+
+    def _take_events(frame_id: int, sim_time: float) -> None:
+        """Turns the event records read since the last call into MCU_LOG rows, repeats included."""
+        nonlocal events_taken
+        for ev in reader.events[events_taken:]:
+            recent_log.append(ev["text"])
+            event_rows.append((
+                frame_id, ev["timestamp"], sim_time, "MCU_LOG", _classify_log_severity(ev["text"]),
+                ev["text"][:160], json.dumps({"msg": ev["text"]}),
+            ))
+        events_taken = len(reader.events)
 
     try:
         for f in reader.iter_frames():
@@ -269,28 +339,35 @@ def reconstruct_flog_to_db(
             ts = float(f["timestamp"])
             last_ts = ts
             sim_time = float(f["sim_time"])
-            dt = float(f["dt"]) if f["dt"] > 0.0 else (1.0 / 60.0)
+            # The log stores float32: give the planner the exact values it ran on, or its choices drift
+            dt = float(f["dt"]) if f["dt"] > 0.0 else loop_dt
+            if abs(dt - loop_dt) < 1e-6:
+                dt = loop_dt
             fdict = f["flags_dict"]
 
             if prev_step_counter is not None and f["step_counter"] > prev_step_counter + 1:
                 _reset_brain_idle(brain)
             prev_step_counter = f["step_counter"]
+            if fdict["planner_running"] and not prev_planner_running and hasattr(brain, "reset_traction_estimator"):
+                brain.reset_traction_estimator()  # the live planner does this on START
+            prev_planner_running = fdict["planner_running"]
 
             if fdict["brain_stepped"]:
-                imu_yaw = math.radians(f["yaw_deg"]) if fdict["has_imu_yaw"] else None
+                # Rounded as mcu_telemetry_protocol.decode_chassis_packet does
+                imu_yaw = math.radians(round(f["yaw_deg"], 1)) if fdict["has_imu_yaw"] else None
                 replay_v_cmd, replay_steer_rad, brain_telem = brain.step(
                     tof_readings=f["tof_ranges_raw"],
-                    v_est=f["v_est"],
-                    steer_actual_rad=math.radians(f["steer_actual_deg"]),
-                    gyro_z_rad_s=f["gyro_z"],
+                    v_est=round(f["v_est"], 3),
+                    steer_actual_rad=math.radians(round(f["steer_actual_deg"], 1)),
+                    gyro_z_rad_s=round(f["gyro_z"], 3),
                     dt=dt,
                     sim_time_s=sim_time,
                     full_telemetry=True,
-                    pitch_rad=math.radians(f["pitch_deg"]),
-                    roll_rad=math.radians(f["roll_deg"]),
+                    pitch_rad=math.radians(round(f["pitch_deg"], 1)),
+                    roll_rad=math.radians(round(f["roll_deg"], 1)),
                     imu_yaw_rad=imu_yaw,
-                    accel_fwd=f["accel_fwd"],
-                    accel_lat=f["accel_lat"],
+                    accel_fwd=round(f["accel_fwd"], 2),
+                    accel_lat=round(f["accel_lat"], 2),
                     slip_state=f["slip_state"],
                 )
                 replay_steer_deg = math.degrees(replay_steer_rad)
@@ -322,7 +399,12 @@ def reconstruct_flog_to_db(
                     float(brain.costmap.y_max),
                 ]
             else:
-                _reset_brain_idle(brain)
+                if (fdict["planner_running"] and fdict["mcu_main_connected"] and fdict["mcu_tof_connected"]
+                        and (fdict["stm32_front"] or fdict["stm32_rear"])):
+                    # Front-ToF-late braking: the live planner keeps the brain state and only caps the speed ramp
+                    brain.rate_limited_speed = min(brain.rate_limited_speed, max(0.0, float(f["v_est"])))
+                else:
+                    _reset_brain_idle(brain)
                 telem = {
                     "best_line": [],
                     "candidate_lines": [],
@@ -400,7 +482,7 @@ def reconstruct_flog_to_db(
             telem["slip_state"] = f["slip_state"]
             telem["slip_ratio"] = round(f["slip_ratio"], 3)
             for _k in ("slip_diff_err", "slip_axle_disc", "slip_accel_mismatch"):
-                if f.get(_k) is not None:  # .flog v2 only
+                if f.get(_k) is not None:  # .flog v2+
                     telem[_k] = f[_k]
             telem["servo_pulse_us"] = f["servo_pulse_us"]
             telem["winner_id"] = f["winner_id"]
@@ -417,13 +499,28 @@ def reconstruct_flog_to_db(
             telem["pose"] = f["pose"]
             telem["shield"] = shield_dict
             telem["flags"] = flags_payload
+            _take_events(frame_id, sim_time)
+            if f["estop_latched"] is not None:  # .flog v3+
+                flags_payload["estop_latched"] = f["estop_latched"]
+                flags_payload["drive_stopped"] = f["drive_stopped"]
+                telem["tof_sensor_online"] = f["tof_sensor_online"]
+                telem["tof_front_stale"] = f["tof_front_stale"]
+                telem["stm32_telem"] = {
+                    axle: _decode_stm32_axle_telem(st is not None, st or 0, 0, rear=(axle == "rear"))
+                    for axle, st in (("front", f["stm32_front_status"]), ("rear", f["stm32_rear_status"]))
+                }
+                telem["mcu_log"] = list(recent_log)
+                for _k in ("chassis_age_ms", "tof_age_ms", "pi_temp_c", "pi_throttled"):
+                    telem[_k] = f[_k]
             telem["mcu_main_connected"] = fdict["mcu_main_connected"]
             telem["mcu_tof_connected"] = fdict["mcu_tof_connected"]
             telem["tof_front_ok"] = fdict["tof_front_ok"]
             telem["tof_ranges_raw"] = f["tof_ranges_raw"]
             telem["tof_ranges"] = f["tof_ranges_raw"]
-            telem["tof_target0_mm"] = f["tof_mm"]
             telem["tof_target0_status"] = f["tof_target0_status"]
+            for _k in ("tof_target0_mm", "tof_target1_mm", "tof_target1_status"):
+                if f.get(_k) is not None:  # .flog v3+
+                    telem[_k] = f[_k]
             f_tof_min = _extract_f_tof_min(telem)
             telem["f_tof"] = round(f_tof_min, 3)
 
@@ -443,6 +540,7 @@ def reconstruct_flog_to_db(
 
             raw_bytes = json.dumps(telem, separators=(",", ":")).encode("utf-8")
             compressed_payload = zlib.compress(raw_bytes, level=1)
+            telem.pop("mcu_log", None)  # its rows are already written, once per occurrence
 
             fl_cmd, fr_cmd, rl_cmd, rr_cmd = (f["rpms_cmd"] + [0.0] * 4)[:4]
             fl_act, fr_act, rl_act, rr_act = (f["rpms_act"] + [0.0] * 4)[:4]
@@ -469,11 +567,12 @@ def reconstruct_flog_to_db(
             if len(frame_rows) >= batch_size:
                 _flush_sqlite_batch(cur, conn, frame_rows, event_rows)
 
+        _take_events(total_frames, last_sim_time)  # anything written after the last frame
         if frame_rows or event_rows:
             _flush_sqlite_batch(cur, conn, frame_rows, event_rows)
 
         notes = (
-            f"Reconstructed from {os.path.basename(flog_path)} "
+            f"Reconstructed from {os.path.basename(flog_path)} with {code_label} "
             f"(truncated_tail_bytes={reader.truncated_tail_bytes}, "
             f"diverged_frames={len(diverged_frames)})"
         )
@@ -494,6 +593,8 @@ def reconstruct_flog_to_db(
         "flog_path": flog_path,
         "db_path": output_db_path,
         "session_id": session_id,
+        "code": code_label,
+        "pi_files_mismatched": mismatched,
         "total_frames": total_frames,
         "driving_seconds": round(total_driving_seconds, 2),
         "truncated_tail_bytes": reader.truncated_tail_bytes,
@@ -555,6 +656,8 @@ def main() -> None:
     parser.add_argument("--v-thresh", type=float, default=0.05, help="Velocity divergence threshold (m/s)")
     parser.add_argument("--steer-thresh", type=float, default=0.5, help="Steering divergence threshold (deg)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
+    parser.add_argument("--current-code", action="store_true", help="Replay today's brain/, not the recorded snapshot")
+    parser.add_argument("--summary-file", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     summary = reconstruct_flog_to_db(
@@ -562,7 +665,13 @@ def main() -> None:
         output_db_path=args.out,
         v_div_thresh_mps=args.v_thresh,
         steer_div_thresh_deg=args.steer_thresh,
+        current_code=args.current_code,
     )
+
+    if args.summary_file:
+        with open(args.summary_file, "w", encoding="utf-8") as fp:
+            json.dump(summary, fp)
+        return
 
     if args.json:
         print(json.dumps(summary, indent=2))
@@ -570,6 +679,9 @@ def main() -> None:
 
     print(f"Reconstructed {summary['total_frames']} frames in {summary['elapsed_s']:.2f}s ({summary['replay_fps']:.1f} fps)")
     print(f"  Output DB           : {summary['db_path']}")
+    print(f"  Replayed with       : {summary['code']}")
+    if summary["pi_files_mismatched"]:
+        print(f"  Differed on the Pi  : {', '.join(summary['pi_files_mismatched'])}")
     print(f"  Truncated tail bytes: {summary['truncated_tail_bytes']} (corrupt skips: {summary['corrupt_skips']})")
     print(
         f"  Command divergences : {summary['diverged_frames_count']} "

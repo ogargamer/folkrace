@@ -125,11 +125,14 @@ def decode_chassis_packet(data: bytes) -> Optional[Dict[str, Any]]:
         "slip_state": slip_map.get(slip_state_code, "NORMAL"),
         "slip_ratio": round(slip_ratio_pct / 100.0, 2),
         "flags": {
-            "override_active": bool(flags & 0x01),
+            # Bit 0 only says ESP32 Main is obeying motion commands, the planner's included
+            "override_active": bool(flags & 0x20),  # manual CLI/GUI drive has taken over
             "fake_data": bool(flags & 0x02),
             "imu_online": bool(flags & 0x04),
             "stm32_front": bool(flags & 0x08),
             "stm32_rear": bool(flags & 0x10),
+            "estop_latched": bool(flags & 0x40),
+            "drive_stopped": bool(flags & 0x80),
         },
     }
 

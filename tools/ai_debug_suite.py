@@ -10,7 +10,7 @@
   Add --rebuild (before the subcommand) to force a fresh replay of a .flog.
 
   Usage:
-    python tools/ai_debug_suite.py [--rebuild] <command> ...
+    python tools/ai_debug_suite.py [--rebuild] [--current-code] <command> ...
     python tools/ai_debug_suite.py list
     python tools/ai_debug_suite.py digest [db]
     python tools/ai_debug_suite.py episodes [db] [--category ...] [--severity ...]
@@ -64,11 +64,12 @@ from flight_analyzer import (  # noqa: E402
 
 
 _REBUILD = False
+_CURRENT_CODE = False
 
 
 def resolve_db_path(spec: Optional[str]) -> Path:
     """Resolves a .db/.flog spec to a .db path (a .flog is reconstructed on first use)."""
-    return _resolve_db_path(spec, rebuild=_REBUILD)
+    return _resolve_db_path(spec, rebuild=_REBUILD, current_code=_CURRENT_CODE)
 
 
 def _print_json(obj: Any):
@@ -324,6 +325,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force a fresh planner replay of any .flog (default: reuse cached data/recordings/<stem>.db)",
     )
+    parser.add_argument(
+        "--current-code",
+        action="store_true",
+        help="Replay with today's brain/ instead of the recorded code snapshot (implies --rebuild)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_list = sub.add_parser("list", help="List local .flog/.db flight recordings (flog+ = already reconstructed)")
@@ -409,8 +415,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    global _REBUILD
-    _REBUILD = bool(args.rebuild)
+    global _REBUILD, _CURRENT_CODE
+    _CURRENT_CODE = bool(args.current_code)
+    _REBUILD = bool(args.rebuild) or _CURRENT_CODE
 
     cmd = args.command
     if cmd == "list":

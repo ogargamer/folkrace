@@ -27,11 +27,11 @@ flowchart LR
         subgraph CORE_DEBUG["Core 2 / 3: Telemetry & Debugging Server"]
             IMU_IN["IMU Telemetry Parser<br/>(from ESP32 Main)"]
             WEB_SRV["Asynchronous Web / WebSocket Server<br/>(Live Tactical Radar, Thought Matrix, HUD)"]
-            LOGGER["High-Rate Telemetry Flight Recorder"]
+            LOGGER["Flight Log Writer (.flog, one file per Start)"]
 
             IMU_IN --> WEB_SRV
             SL_MPC -.->|"State & Trajectory"| WEB_SRV
-            WEB_SRV --> LOGGER
+            SL_MPC --> LOGGER
         end
     end
 ```
@@ -115,7 +115,7 @@ To run the dual-core path planning and debug server on the Pi 4:
   python3 2_pi4/run_folkrace_system.py
   ```
   * Pins Path Planner strictly to **CPU Core 1**.
-  * Pins Debug Server & SQLite Black Box strictly to **CPU Core 2**.
+  * Pins Debug Server strictly to **CPU Core 2**.
   * Starts Web Mission Control GUI at `http://robot:8080`.
 
 * **Standalone Path Planner (Core 1 Dedicated)**:
@@ -123,7 +123,7 @@ To run the dual-core path planning and debug server on the Pi 4:
   python3 2_pi4/path_planner_runner.py
   ```
 
-* **Standalone Debug Server & Black Box Recorder (Core 2 Dedicated)**:
+* **Standalone Debug Server (Core 2 Dedicated)**:
   ```bash
   python3 2_pi4/debug_server.py
   ```

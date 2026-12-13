@@ -26,6 +26,7 @@ import csv
 import queue
 import threading
 import gc
+from collections import deque
 from typing import Dict, List, Optional, Any
 import numpy as np
 
@@ -50,6 +51,9 @@ from mcu_telemetry_protocol import encode_motion_command
 from flog_logger import (
     BinaryFlightLogger,
     FlogFlag,
+    FlogStatus,
+    pack_flog_event,
+    encode_state,
     pack_flog_frame,
     encode_mode_id,
     encode_recovery_state_id,
@@ -210,6 +214,40 @@ def run_path_planner():
     except Exception as e:
         print(f"[Planner Core 1] Note on planner command socket: {e}")
 
+    # Text for the flight log. Held here until the next logged frame, so what happened while idle
+    # (boot messages, link changes) is written at the start of the next recording.
+    pending_events: deque = deque(maxlen=64)
+    last_mcu_log_seq = 0
+
+    def note(msg: str):
+        print(f"[Planner Core 1] {msg}")
+        pending_events.append((time.monotonic(), f"Planner: {msg}"))
+
+    def open_new_log():
+        """One .flog per Start. A learned track map carries over between runs, so it goes in the header."""
+        track = getattr(brain, "track_flow", None)
+        state = {}
+        if track is not None and track.locked:
+            try:
+                state = {"brain_state": {"track_flow": encode_state(track, skip_prefix="_rec_")}}
+            except Exception as e:
+                print(f"[Planner Core 1] Track map not saved to the log: {e!r}")
+        flog_logger.rotate_session(state)
+
+    def collect_mcu_log(pkt: Dict[str, Any]):
+        nonlocal last_mcu_log_seq
+        seq = int(pkt.get("mcu_log_seq") or 0)
+        if seq < last_mcu_log_seq:
+            last_mcu_log_seq = 0  # the MCU bridge restarted
+        if seq > last_mcu_log_seq:
+            entries = pkt.get("mcu_log") or []
+            now_t = time.monotonic()
+            pending_events.extend(
+                (now_t, str(t)) for t in entries[-(seq - last_mcu_log_seq):]
+                if "Road Mu Updated" not in str(t)  # reply to our own MU sync, up to 2 Hz
+            )
+            last_mcu_log_seq = seq
+
     def dispatch_stop_hw():
         try:
             cmd_sock.sendto(b"ESTOP\n", mcu_cmd_target)
@@ -252,6 +290,8 @@ def run_path_planner():
     was_driving_links_ok = False
     was_logging_active = False
     was_idle_loop = False
+    was_tof_stale_braking = False
+    flog_error_reported = False
     prev_drive_mode_tag = "NONE"
     brake_until = 0.0
     hud_active_until = 0.0
@@ -299,10 +339,11 @@ def run_path_planner():
                             planner_running = True
                             if hasattr(brain, "reset_traction_estimator"):
                                 brain.reset_traction_estimator()
+                            open_new_log()
                             dispatch_start_hw()
                             maybe_sync_esp_mu(force=True)
-                            print(
-                                f"[Planner Core 1] ▶ STARTED (Line calc active, motor drivers enabled, "
+                            note(
+                                f"▶ STARTED (Line calc active, motor drivers enabled, "
                                 f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode})"
                             )
                     elif p_cmd == "STOP":
@@ -310,35 +351,36 @@ def run_path_planner():
                             planner_running = False
                             if was_driving_links_ok or was_mcu_main_connected:
                                 brake_until = time.perf_counter() + BRAKE_DURATION_S
-                                print(f"[Planner Core 1] 🛑 STOPPING — Braking for {BRAKE_DURATION_S:.1f}s before disabling motor drivers...")
+                                note(f"🛑 STOPPING — Braking for {BRAKE_DURATION_S:.1f}s before disabling motor drivers...")
                             else:
                                 brake_until = 0.0
                                 dispatch_stop_hw()
-                                print("[Planner Core 1] ⏹ STOPPED (Line calc stopped, motors disabled, servo centered)")
+                                note("⏹ STOPPED (Line calc stopped, motors disabled, servo centered)")
                         elif brake_until == 0.0:
                             dispatch_stop_hw()
-                            print("[Planner Core 1] ⏹ STOPPED (Line calc stopped, motors disabled, servo centered)")
+                            note("⏹ STOPPED (Line calc stopped, motors disabled, servo centered)")
                     elif p_cmd == "TOGGLE":
                         if not planner_running:
                             brake_until = 0.0
                             planner_running = True
                             if hasattr(brain, "reset_traction_estimator"):
                                 brain.reset_traction_estimator()
+                            open_new_log()
                             dispatch_start_hw()
                             maybe_sync_esp_mu(force=True)
-                            print(
-                                f"[Planner Core 1] ▶ STARTED (Line calc active, motor drivers enabled, "
+                            note(
+                                f"▶ STARTED (Line calc active, motor drivers enabled, "
                                 f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode})"
                             )
                         else:
                             planner_running = False
                             if was_driving_links_ok or was_mcu_main_connected:
                                 brake_until = time.perf_counter() + BRAKE_DURATION_S
-                                print(f"[Planner Core 1] 🛑 STOPPING — Braking for {BRAKE_DURATION_S:.1f}s before disabling motor drivers...")
+                                note(f"🛑 STOPPING — Braking for {BRAKE_DURATION_S:.1f}s before disabling motor drivers...")
                             else:
                                 brake_until = 0.0
                                 dispatch_stop_hw()
-                                print("[Planner Core 1] ⏹ STOPPED (Line calc stopped, motors disabled, servo centered)")
+                                note("⏹ STOPPED (Line calc stopped, motors disabled, servo centered)")
                     elif p_cmd == "HUD_ON":
                         hud_active_until = time.monotonic() + 3.0
                     elif p_cmd == "HUD_OFF":
@@ -385,6 +427,7 @@ def run_path_planner():
                     latest_mcu_pkt = pkt
                     last_mcu_pkt = pkt
                     last_mcu_time = now_mono
+                    collect_mcu_log(pkt)
                     if raw_tof_bytes == raw_mcu_bytes:
                         raw_tof_bytes = None
                         last_tof_pkt = pkt
@@ -403,6 +446,7 @@ def run_path_planner():
                 try:
                     pkt = json.loads(raw_tof_bytes.decode("utf-8"))
                     last_tof_pkt = pkt
+                    collect_mcu_log(pkt)
                     if not pkt.get("mcu_tof_connected", False) or not pkt.get("tof_front_ok", True):
                         has_live_sensor_feed = False
                         live_tof_list = [0.0] * 16
@@ -443,7 +487,7 @@ def run_path_planner():
                     if last_mcu_seq is not None and int(mcu_seq) < last_mcu_seq - MCU_REBOOT_SEQ_DROP:
                         # ESP32 Main rebooted: the IMU heading restarted, so the learned map no longer lines up
                         brain.track_flow.reset()
-                        print("[Planner Core 1] ⚠ ESP32 Main rebooted — IMU heading restarted, track flow will relearn.")
+                        note("⚠ ESP32 Main rebooted — IMU heading restarted, track flow will relearn.")
                     last_mcu_seq = int(mcu_seq)
                 has_imu_yaw = ("yaw_deg" in active_mcu)
                 yaw_deg = float(active_mcu.get("yaw_deg", 0.0))
@@ -483,9 +527,9 @@ def run_path_planner():
 
                 if drive_mode_tag != prev_drive_mode_tag:
                     if prev_drive_mode_tag == "4WD" and drive_mode_tag in ("2WD_FWD", "2WD_RWD"):
-                        print(f"[Planner Core 1] ⚠ Axle degraded: 4WD -> {drive_mode_tag} (continuing)")
+                        note(f"⚠ Axle degraded: 4WD -> {drive_mode_tag} (continuing)")
                     elif prev_drive_mode_tag in ("2WD_FWD", "2WD_RWD") and drive_mode_tag == "4WD":
-                        print("[Planner Core 1] ✅ Both STM32 axles online: 4WD restored")
+                        note("✅ Both STM32 axles online: 4WD restored")
                     prev_drive_mode_tag = drive_mode_tag
 
             # Permit single-axle 2WD (FWD or RWD) if one STM32 disconnects; stop only if both are offline
@@ -498,14 +542,24 @@ def run_path_planner():
             brain_stepped = False
             if planner_running and driving_links_ok and tof_lost_at is not None:
                 # ToF hub finished restarting: pick the run back up
-                print(f"[Planner Core 1] ✅ ToF hub back after {now_mono - tof_lost_at:.1f}s — resuming.")
+                note(f"✅ ToF hub back after {now_mono - tof_lost_at:.1f}s — resuming.")
                 tof_lost_at = None
                 brake_until = 0.0
                 if motors_disabled:
                     motors_disabled = False
                     dispatch_start_hw()
                     maybe_sync_esp_mu(force=True)
-            if planner_running and driving_links_ok and front_tof_stale:
+            # Age of the data this step runs on (logged: tells late sensors from a slow planner)
+            data_t = time.monotonic()
+            chassis_rx = (active_mcu or {}).get("chassis_rx_mono")
+            chassis_age_s = max(0.0, data_t - chassis_rx) if chassis_rx else None
+            tof_rx = (last_tof_pkt or {}).get("tof_sensor_rx_mono") or {}
+            tof_age_s = [max(0.0, data_t - tof_rx[k]) if tof_rx.get(k) else None for k in ("1", "2", "3", "4")]
+            tof_stale_braking = planner_running and driving_links_ok and front_tof_stale
+            if tof_stale_braking and not was_tof_stale_braking:
+                note("Front ToF frames late — braking")
+            was_tof_stale_braking = tof_stale_braking
+            if tof_stale_braking:
                 # Front ToF frames late (80-250 ms): never drive on old distances. Brake with the
                 # current steering; resumes on the next fresh frame, or escalates to the failsafe below.
                 was_driving_links_ok = True
@@ -540,7 +594,7 @@ def run_path_planner():
                 th_reason = str(th.get("reason", "OK"))
                 if th_reason != last_tof_health_reason:
                     cap = th.get("speed_cap_mps")
-                    print(f"[Planner Core 1] ToF sensors: {th_reason}"
+                    note(f"ToF sensors: {th_reason}"
                           + (f" — speed limited to {cap:.2f} m/s" if cap is not None else " — back to normal"))
                     last_tof_health_reason = th_reason
             else:
@@ -548,7 +602,7 @@ def run_path_planner():
                 if planner_running and was_driving_links_ok:
                     tof_lost_at = now_mono if tof_only_loss else None
                     motors_disabled = False
-                    print(f"[Planner Core 1] ⚠ FAILSAFE: MCU/ToF link lost — braking {BRAKE_DURATION_S:.1f}s before disabling drivers.")
+                    note(f"⚠ FAILSAFE: MCU/ToF link lost — braking {BRAKE_DURATION_S:.1f}s before disabling drivers.")
                     if mcu_main_now:
                         brake_until = time.perf_counter() + BRAKE_DURATION_S
                     else:
@@ -557,7 +611,7 @@ def run_path_planner():
                 elif tof_lost_at is not None and (not planner_running or not (mcu_main_now and axles_ok)):
                     tof_lost_at = None  # Stopped by the user, or no longer a ToF-only outage
                 elif tof_lost_at is not None and (now_mono - tof_lost_at) > TOF_RESUME_MAX_S:
-                    print(f"[Planner Core 1] ⏹ ToF hub not back after {TOF_RESUME_MAX_S:.0f}s — disarmed. Press Start to drive again.")
+                    note(f"⏹ ToF hub not back after {TOF_RESUME_MAX_S:.0f}s — disarmed. Press Start to drive again.")
                     tof_lost_at = None
                     planner_running = False
                 was_driving_links_ok = False
@@ -575,7 +629,7 @@ def run_path_planner():
                         dispatch_stop_hw()
                         motors_disabled = True
                         run_mode_val = 0
-                        print("[Planner Core 1] ⏹ STOPPED (Brake complete, motor drivers disabled, servo centered)")
+                        note("⏹ STOPPED (Brake complete, motor drivers disabled, servo centered)")
                 else:
                     run_mode_val = 0
                 brain.rate_limited_speed = 0.0
@@ -622,89 +676,130 @@ def run_path_planner():
                 or (os.environ.get("FLOG_RECORD_IDLE") == "1")
             )
             if (active_log or was_logging_active) and not is_fake_data:
-                shield_dict = brain_telem.get("shield") if isinstance(brain_telem.get("shield"), dict) else {}
-                flog_flags = 0
-                if flags_dict.get("override_active"):
-                    flog_flags |= FlogFlag.OVERRIDE_ACTIVE
-                if flags_dict.get("fake_data"):
-                    flog_flags |= FlogFlag.FAKE_DATA
-                if flags_dict.get("imu_online"):
-                    flog_flags |= FlogFlag.IMU_ONLINE
-                if stm32_front_now:
-                    flog_flags |= FlogFlag.STM32_FRONT
-                if stm32_rear_now:
-                    flog_flags |= FlogFlag.STM32_REAR
-                if mcu_main_now:
-                    flog_flags |= FlogFlag.MCU_MAIN_CONNECTED
-                if has_live_sensor_feed:
-                    flog_flags |= FlogFlag.MCU_TOF_CONNECTED
-                if last_tof_pkt and last_tof_pkt.get("tof_front_ok", True):
-                    flog_flags |= FlogFlag.TOF_FRONT_OK
-                if has_imu_yaw:
-                    flog_flags |= FlogFlag.HAS_IMU_YAW
-                if planner_running:
-                    flog_flags |= FlogFlag.PLANNER_RUNNING
-                if brain_stepped:
-                    flog_flags |= FlogFlag.BRAIN_STEPPED
-                if brain_telem.get("is_wrong_way"):
-                    flog_flags |= FlogFlag.IS_WRONG_WAY
-                if brain_telem.get("is_on_ramp"):
-                    flog_flags |= FlogFlag.IS_ON_RAMP
-                if shield_dict.get("active"):
-                    flog_flags |= FlogFlag.SHIELD_ACTIVE
-                if shield_dict.get("reverse_suggested"):
-                    flog_flags |= FlogFlag.SHIELD_REVERSE
-                if run_mode_val == 1:
-                    flog_flags |= FlogFlag.RUN_MODE_ENABLED
+                try:
+                    shield_dict = brain_telem.get("shield") if isinstance(brain_telem.get("shield"), dict) else {}
+                    flog_flags = 0
+                    if flags_dict.get("override_active"):
+                        flog_flags |= FlogFlag.OVERRIDE_ACTIVE
+                    if flags_dict.get("fake_data"):
+                        flog_flags |= FlogFlag.FAKE_DATA
+                    if flags_dict.get("imu_online"):
+                        flog_flags |= FlogFlag.IMU_ONLINE
+                    if stm32_front_now:
+                        flog_flags |= FlogFlag.STM32_FRONT
+                    if stm32_rear_now:
+                        flog_flags |= FlogFlag.STM32_REAR
+                    if mcu_main_now:
+                        flog_flags |= FlogFlag.MCU_MAIN_CONNECTED
+                    if has_live_sensor_feed:
+                        flog_flags |= FlogFlag.MCU_TOF_CONNECTED
+                    if last_tof_pkt and last_tof_pkt.get("tof_front_ok", True):
+                        flog_flags |= FlogFlag.TOF_FRONT_OK
+                    if has_imu_yaw:
+                        flog_flags |= FlogFlag.HAS_IMU_YAW
+                    if planner_running:
+                        flog_flags |= FlogFlag.PLANNER_RUNNING
+                    if brain_stepped:
+                        flog_flags |= FlogFlag.BRAIN_STEPPED
+                    if brain_telem.get("is_wrong_way"):
+                        flog_flags |= FlogFlag.IS_WRONG_WAY
+                    if brain_telem.get("is_on_ramp"):
+                        flog_flags |= FlogFlag.IS_ON_RAMP
+                    if shield_dict.get("active"):
+                        flog_flags |= FlogFlag.SHIELD_ACTIVE
+                    if shield_dict.get("reverse_suggested"):
+                        flog_flags |= FlogFlag.SHIELD_REVERSE
+                    if run_mode_val == 1:
+                        flog_flags |= FlogFlag.RUN_MODE_ENABLED
 
-                has_chassis = bool(active_mcu and "rpms_act" in active_mcu)
-                t0_st = last_tof_pkt.get("tof_target0_status") if (has_live_sensor_feed and last_tof_pkt) else None
-                raw_sc = shield_dict.get("chosen_id")
-                shield_chosen_id = int(raw_sc) if raw_sc is not None else -1
+                    has_chassis = bool(active_mcu and "rpms_act" in active_mcu)
+                    tof_pkt = last_tof_pkt if (has_live_sensor_feed and last_tof_pkt) else {}
+                    raw_sc = shield_dict.get("chosen_id")
+                    shield_chosen_id = int(raw_sc) if raw_sc is not None else -1
 
-                flog_bytes = pack_flog_frame(
-                    step_counter=step_counter,
-                    ts_offset_s=time.time() - flog_logger.session_start_timestamp,
-                    sim_time=sim_time,
-                    dt=DT_STEP,
-                    tof_ranges_m=live_tof_list if has_live_sensor_feed else (0.0,) * 16,
-                    tof_target0_status=t0_st,
-                    v_est=v_actual,
-                    steer_actual_deg=steer_actual_deg,
-                    yaw_deg=yaw_deg,
-                    pitch_deg=pitch_deg,
-                    roll_deg=roll_deg,
-                    gyro_z=gyro_z,
-                    accel_fwd=float(active_mcu.get("accel_fwd", 0.0)) if has_chassis else 0.0,
-                    accel_lat=float(active_mcu.get("accel_lat", 0.0)) if has_chassis else 0.0,
-                    rpms_cmd=active_mcu.get("rpms_cmd") if has_chassis else None,
-                    rpms_act=active_mcu.get("rpms_act") if has_chassis else None,
-                    servo_pulse_us=int(active_mcu.get("servo_pulse_us", 1510)) if has_chassis else 1510,
-                    slip_state_id=encode_slip_state_id(active_mcu.get("slip_state", "NORMAL") if has_chassis else "OFFLINE"),
-                    slip_ratio=float(active_mcu.get("slip_ratio", 0.0)) if has_chassis else 0.0,
-                    flags=flog_flags,
-                    v_cmd=v_cmd,
-                    v_tgt=float(brain_telem.get("v_tgt", v_cmd)),
-                    steer_cmd_deg=steer_cmd_deg,
-                    mode_id=encode_mode_id(brain_telem.get("mode")),
-                    recovery_state_id=encode_recovery_state_id(brain_telem.get("recovery_state")),
-                    winner_id=int(brain_telem.get("winner_id", 0)),
-                    shield_chosen_id=shield_chosen_id,
-                    osqp_iters=int(brain_telem.get("osqp_iters", 0)),
-                    osqp_iters_alt=int(brain_telem.get("osqp_iters_alt", 0)),
-                    step_ms=t_ctrl_ms,
-                    plan_ms=float(brain_telem.get("plan_ms", 0.0)),
-                    map_ms=float(brain_telem.get("map_ms", 0.0)),
-                    scout_ms=float(brain_telem.get("scout_ms", 0.0)),
-                    pose_x=brain.pose_tracker.x,
-                    pose_y=brain.pose_tracker.y,
-                    pose_yaw=brain.pose_tracker.yaw,
-                    # Raw slip_ratio inputs; None (-> n/a sentinel) when the ESP32 firmware predates them
-                    slip_diff_err=active_mcu.get("slip_diff_err") if has_chassis else None,
-                    slip_axle_disc=active_mcu.get("slip_axle_disc") if has_chassis else None,
-                    slip_accel_mismatch=active_mcu.get("slip_accel_mismatch") if has_chassis else None,
-                )
-                flog_logger.record_frame_bytes(flog_bytes)
+                    # STM32 status bytes, ToF sensor state and ESP32 Main stop state
+                    stm32 = (active_mcu.get("stm32_telem") if active_mcu else None) or {}
+                    stm32_status = [
+                        axle.get("status_raw") if axle.get("online") else None
+                        for axle in (stm32.get("front") or {}, stm32.get("rear") or {})
+                    ]
+                    status_bits = 0
+                    sensors_online = (last_tof_pkt or {}).get("tof_sensor_online") or {}
+                    for sid in range(1, 5):
+                        if sensors_online.get(str(sid)):
+                            status_bits |= FlogStatus.TOF_SENSOR_1 << (sid - 1)
+                    if front_tof_stale:
+                        status_bits |= FlogStatus.TOF_FRONT_STALE
+                    if flags_dict.get("estop_latched"):
+                        status_bits |= FlogStatus.ESTOP_LATCHED
+                    if flags_dict.get("drive_stopped"):
+                        status_bits |= FlogStatus.DRIVE_STOPPED
+
+                    while pending_events:
+                        event_t, event_text = pending_events.popleft()
+                        flog_logger.record_frame_bytes(pack_flog_event(
+                            step_counter=step_counter,
+                            ts_offset_s=event_t - flog_logger.session_start_monotonic,
+                            text=event_text,
+                        ))
+
+                    flog_bytes = pack_flog_frame(
+                        step_counter=step_counter,
+                        ts_offset_s=time.monotonic() - flog_logger.session_start_monotonic,
+                        sim_time=sim_time,
+                        dt=DT_STEP,
+                        tof_ranges_m=live_tof_list if has_live_sensor_feed else (0.0,) * 16,
+                        tof_target0_status=tof_pkt.get("tof_target0_status"),
+                        tof_target0_mm=tof_pkt.get("tof_target0_mm"),
+                        tof_target1_mm=tof_pkt.get("tof_target1_mm"),
+                        tof_target1_status=tof_pkt.get("tof_target1_status"),
+                        stm32_front_status=stm32_status[0],
+                        stm32_rear_status=stm32_status[1],
+                        status_bits=status_bits,
+                        chassis_age_s=chassis_age_s,
+                        tof_age_s=tof_age_s,
+                        pi_temp_c=flog_logger.pi_temp_c,
+                        pi_throttled=flog_logger.pi_throttled,
+                        v_est=v_actual,
+                        steer_actual_deg=steer_actual_deg,
+                        yaw_deg=yaw_deg,
+                        pitch_deg=pitch_deg,
+                        roll_deg=roll_deg,
+                        gyro_z=gyro_z,
+                        accel_fwd=float(active_mcu.get("accel_fwd", 0.0)) if has_chassis else 0.0,
+                        accel_lat=float(active_mcu.get("accel_lat", 0.0)) if has_chassis else 0.0,
+                        rpms_cmd=active_mcu.get("rpms_cmd") if has_chassis else None,
+                        rpms_act=active_mcu.get("rpms_act") if has_chassis else None,
+                        servo_pulse_us=int(active_mcu.get("servo_pulse_us", 1510)) if has_chassis else 1510,
+                        slip_state_id=encode_slip_state_id(active_mcu.get("slip_state", "NORMAL") if has_chassis else "OFFLINE"),
+                        slip_ratio=float(active_mcu.get("slip_ratio", 0.0)) if has_chassis else 0.0,
+                        flags=flog_flags,
+                        v_cmd=v_cmd,
+                        v_tgt=float(brain_telem.get("v_tgt", v_cmd)),
+                        steer_cmd_deg=steer_cmd_deg,
+                        mode_id=encode_mode_id(brain_telem.get("mode")),
+                        recovery_state_id=encode_recovery_state_id(brain_telem.get("recovery_state")),
+                        winner_id=int(brain_telem.get("winner_id", 0)),
+                        shield_chosen_id=shield_chosen_id,
+                        osqp_iters=int(brain_telem.get("osqp_iters", 0)),
+                        osqp_iters_alt=int(brain_telem.get("osqp_iters_alt", 0)),
+                        step_ms=t_ctrl_ms,
+                        plan_ms=float(brain_telem.get("plan_ms", 0.0)),
+                        map_ms=float(brain_telem.get("map_ms", 0.0)),
+                        scout_ms=float(brain_telem.get("scout_ms", 0.0)),
+                        pose_x=brain.pose_tracker.x,
+                        pose_y=brain.pose_tracker.y,
+                        pose_yaw=brain.pose_tracker.yaw,
+                        # Raw slip_ratio inputs; None (-> n/a sentinel) when the ESP32 firmware predates them
+                        slip_diff_err=active_mcu.get("slip_diff_err") if has_chassis else None,
+                        slip_axle_disc=active_mcu.get("slip_axle_disc") if has_chassis else None,
+                        slip_accel_mismatch=active_mcu.get("slip_accel_mismatch") if has_chassis else None,
+                    )
+                    flog_logger.record_frame_bytes(flog_bytes)
+                except Exception as e:
+                    if not flog_error_reported:
+                        flog_error_reported = True
+                        print(f"[Planner Core 1] Flight logging failed, driving on: {e!r}")
             was_logging_active = active_log
 
             # 4. Compose & Dispatch HUD Telemetry (15 Hz when browser attached, else 2 Hz lean status heartbeat)

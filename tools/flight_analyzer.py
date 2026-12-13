@@ -143,12 +143,13 @@ def _preserve_labels(db_path: Path) -> List[Tuple[Any, ...]]:
         return []
 
 
-def ensure_db_for_recording(path: str | Path, rebuild: bool = False) -> Path:
+def ensure_db_for_recording(path: str | Path, rebuild: bool = False, current_code: bool = False) -> Path:
     """
     Returns a SQLite .db path for any recording. A .db is returned unchanged. A binary
     .flog is replayed through AutonomousBrain (tools/reconstruct_flight.py) into
     data/recordings/<stem>.db; an existing .db at least as new as the .flog is reused
-    unless rebuild=True (rebuilds keep labels). Progress goes to stderr to keep --json clean.
+    unless rebuild=True (rebuilds keep labels). The replay runs the recorded code snapshot;
+    current_code=True replays today's brain/ instead. Progress goes to stderr to keep --json clean.
     """
     p = Path(path)
     if p.suffix.lower() != ".flog":
@@ -169,7 +170,7 @@ def ensure_db_for_recording(path: str | Path, rebuild: bool = False) -> Path:
     labels = _preserve_labels(out_db)
     print(f"[flog] Reconstructing {p.name} -> {out_db} (replays the planner over every frame)...", file=sys.stderr)
     out_db.parent.mkdir(parents=True, exist_ok=True)
-    summary = reconstruct_flog_to_db(str(p), str(out_db))
+    summary = reconstruct_flog_to_db(str(p), str(out_db), current_code=current_code)
     _REBUILT_THIS_RUN.add(key)
     print(
         f"[flog] {summary['total_frames']} frames in {summary['elapsed_s']:.1f}s | "
@@ -177,6 +178,10 @@ def ensure_db_for_recording(path: str | Path, rebuild: bool = False) -> Path:
         f"Pi-vs-replay command divergences={summary['diverged_frames_count']}",
         file=sys.stderr,
     )
+    print(f"[flog] Replayed with {summary['code']}", file=sys.stderr)
+    if summary["pi_files_mismatched"]:
+        print(f"[flog] WARNING: these differed on the Pi from the snapshot: "
+              f"{', '.join(summary['pi_files_mismatched'])}", file=sys.stderr)
     if labels:
         conn = sqlite3.connect(str(out_db))
         try:
@@ -273,7 +278,7 @@ def list_recordings(
     return results
 
 
-def resolve_db_path(spec: Optional[str], rebuild: bool = False) -> Path:
+def resolve_db_path(spec: Optional[str], rebuild: bool = False, current_code: bool = False) -> Path:
     """
     Resolves a recording from explicit path, 'latest', None, or 1-based index into a SQLite .db path.
     A .flog (by path, name, index or 'latest') is reconstructed to a cached .db on first use.
@@ -284,23 +289,23 @@ def resolve_db_path(spec: Optional[str], rebuild: bool = False) -> Path:
             raise FileNotFoundError(
                 f"No .flog/.db recordings found in {DOWNLOADS_DIR} or {RECORDINGS_DIR}."
             )
-        return ensure_db_for_recording(recs[0]["path"], rebuild)
+        return ensure_db_for_recording(recs[0]["path"], rebuild, current_code)
 
     s = str(spec).strip()
     if s.isdigit():
         recs = list_recordings(include_counts=False)
         idx = int(s) - 1
         if 0 <= idx < len(recs):
-            return ensure_db_for_recording(recs[idx]["path"], rebuild)
+            return ensure_db_for_recording(recs[idx]["path"], rebuild, current_code)
         raise FileNotFoundError(f"Recording index {s} out of range (1..{len(recs)}).")
 
     p = Path(s)
     if p.exists():
-        return ensure_db_for_recording(p, rebuild)
+        return ensure_db_for_recording(p, rebuild, current_code)
     for d in (RECORDINGS_DIR, DOWNLOADS_DIR):
         cand = d / s
         if cand.exists():
-            return ensure_db_for_recording(cand, rebuild)
+            return ensure_db_for_recording(cand, rebuild, current_code)
     raise FileNotFoundError(f"Recording not found: {spec}")
 
 
@@ -842,6 +847,8 @@ class FlightSession:
                 "sample_frames": all_samples[:6],
             })
 
+        findings.extend(self._status_diagnostics())
+
         override_fids = [f["frame_id"] for f in self.frames if f["override_active"]]
         if override_fids:
             findings.append({
@@ -981,6 +988,67 @@ class FlightSession:
             })
 
         findings.sort(key=lambda x: _SEVERITY_RANK.get(x["severity"], 9))
+        return findings
+
+    def _status_diagnostics(self) -> List[Dict[str, Any]]:
+        """Faults the hardware reported itself: STM32 motors, ESP32 e-stop, ToF sensors, Pi power and heat."""
+        hits: Dict[str, List[int]] = {}
+        detail: Dict[str, set] = {}
+        max_temp = None
+
+        def hit(code: str, fid: int, what: str) -> None:
+            hits.setdefault(code, []).append(fid)
+            detail.setdefault(code, set()).add(what)
+
+        for f in self.frames:
+            p = f["payload"]
+            fid = f["frame_id"]
+            temp = p.get("pi_temp_c")
+            if temp is not None:
+                max_temp = temp if max_temp is None else max(max_temp, temp)
+            bits = p.get("pi_throttled") or 0
+            for bit, name in enumerate(("under-voltage", "frequency capped", "throttled", "soft temperature limit")):
+                if bits & (1 << bit):
+                    hit("PI_UNDERVOLTAGE" if bit == 0 else "PI_THROTTLED", fid, name)
+                elif bits & (1 << (bit + 16)):
+                    hit("PI_THROTTLE_SINCE_BOOT", fid, name)
+            if not (f["planner_running"] or f["is_driving"]):
+                continue
+            for axle, st in (p.get("stm32_telem") or {}).items():
+                if not (st or {}).get("online"):
+                    continue
+                for motor in ("m1", "m2"):
+                    if st.get(f"{motor}_fault"):
+                        hit("MOTOR_FAULT", fid, f"{axle} {motor}")
+                if st.get("stall_warning"):
+                    hit("MOTOR_STALL_WARNING", fid, axle)
+            if (p.get("flags") or {}).get("estop_latched"):
+                hit("ESTOP_LATCHED", fid, "ESP32 Main")
+            if f.get("mcu_tof_connected") is not False:  # a lost hub is already a LINK_DROP
+                for sid, online in (p.get("tof_sensor_online") or {}).items():
+                    if not online:
+                        hit("TOF_SENSOR_OFFLINE", fid, f"sensor {sid}")
+
+        kinds = {
+            "MOTOR_FAULT": ("CRITICAL", "POWERTRAIN", "STM32 reported a motor fault"),
+            "MOTOR_STALL_WARNING": ("WARN", "POWERTRAIN", "STM32 reported a motor stall"),
+            "ESTOP_LATCHED": ("CRITICAL", "SAFETY", "E-stop latched during an autonomous run"),
+            "TOF_SENSOR_OFFLINE": ("WARN", "SENSORS", "ToF sensor offline while the hub was connected"),
+            "PI_UNDERVOLTAGE": ("CRITICAL", "COMPUTE", "Raspberry Pi under-voltage"),
+            "PI_THROTTLED": ("WARN", "COMPUTE", "Raspberry Pi slowed down"),
+            "PI_THROTTLE_SINCE_BOOT": ("INFO", "COMPUTE", "Raspberry Pi had power or heat limits earlier since boot"),
+        }
+        findings = []
+        for code, fids in hits.items():
+            severity, category, title = kinds[code]
+            frames = sorted(set(fids))
+            evidence = ", ".join(sorted(detail[code]))
+            if code.startswith("PI_") and max_temp is not None:
+                evidence += f"; max CPU temperature {max_temp:.1f} C"
+            findings.append({
+                "severity": severity, "category": category, "code": code,
+                "title": f"{title} ({len(frames)} frames)", "evidence": evidence, "sample_frames": frames[:5],
+            })
         return findings
 
     @staticmethod
@@ -1415,6 +1483,7 @@ class FlightSession:
             "tof_channels": tof_table,
             "mcu_msg": str(p.get("mcu_msg") or ""),
             "mcu_log": [str(x) for x in (p.get("mcu_log") or [])][-5:],
+            "mcu_status": _mcu_status_line(p),
         }
         if include_radar:
             out["ascii_radar"] = render_ascii_radar(f)
@@ -1976,6 +2045,36 @@ def format_window_table(rows: List[Dict[str, Any]]) -> str:
     return "\n".join(out)
 
 
+def _mcu_status_line(payload: Dict[str, Any]) -> str:
+    """STM32 axle status, ToF sensors and ESP32 stop state (.flog v3+ and live .db recordings)."""
+    parts = []
+    stm32 = payload.get("stm32_telem")
+    if isinstance(stm32, dict):
+        for name in ("front", "rear"):
+            axle = stm32.get(name) or {}
+            if not axle.get("online"):
+                parts.append(f"stm32_{name}=offline")
+                continue
+            bad = [k for k in ("m1_fault", "m2_fault", "stall_warning", "calib_active") if axle.get(k)]
+            bad += [f"no_{k}" for k in ("m1_enabled", "m2_enabled", "enc1_ok", "enc2_ok") if not axle.get(k)]
+            parts.append(f"stm32_{name}={'+'.join(bad) or 'ok'}")
+    sensors = payload.get("tof_sensor_online")
+    if isinstance(sensors, dict):
+        down = [sid for sid, ok in sensors.items() if not ok]
+        parts.append(f"tof_offline={','.join(down) or 'none'}")
+    if payload.get("tof_front_stale"):
+        parts.append("tof_front_stale")
+    flags = payload.get("flags") if isinstance(payload.get("flags"), dict) else {}
+    parts += [k for k in ("estop_latched", "drive_stopped") if flags.get(k)]
+    ages = payload.get("tof_age_ms")
+    if ages is not None:
+        fmt = lambda a: "-" if a is None else str(a)
+        parts.append(f"data_age_ms chassis={fmt(payload.get('chassis_age_ms'))} tof={'/'.join(fmt(a) for a in ages)}")
+    if payload.get("pi_temp_c") is not None:
+        parts.append(f"pi={payload['pi_temp_c']:.1f}C throttled={hex(payload.get('pi_throttled') or 0)}")
+    return " | ".join(parts)
+
+
 def format_frame_markdown(info: Dict[str, Any]) -> str:
     m = info["motion"]
     w = info["wheels"]
@@ -2006,6 +2105,8 @@ def format_frame_markdown(info: Dict[str, Any]) -> str:
     if pl["corridor_samples"]:
         cs = ", ".join(f"{c['zone']}(w={c['width_m']}m)" for c in pl["corridor_samples"])
         lines.append(f"- **Corridor**: {cs} | best_line_pts={pl['best_line_len']}")
+    if info["mcu_status"]:
+        lines.append(f"- **MCU status**: {info['mcu_status']}")
     if info["mcu_msg"] or info["mcu_log"]:
         lines.append(f"- **MCU msg**: `{info['mcu_msg']}` | recent_log={info['mcu_log']}")
     lines.append("")

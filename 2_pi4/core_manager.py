@@ -13,6 +13,7 @@
 import os
 import sys
 import time
+import subprocess
 from typing import Set, Optional, Dict, Any
 
 
@@ -76,6 +77,34 @@ def set_process_priority(niceness: int = -10, realtime_fifo: bool = False, prior
     return False
 
 
+def read_cpu_temp_c() -> Optional[float]:
+    """Pi CPU temperature, None where it cannot be read."""
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", "r", encoding="utf-8") as f:
+            return round(int(f.read().strip()) / 1000.0, 1)
+    except (OSError, ValueError):
+        return None
+
+
+def read_throttled_bits() -> Optional[int]:
+    """
+    Pi firmware throttle flags: bit 0 under-voltage, 1 frequency capped, 2 throttled,
+    3 soft temperature limit; the same bits + 16 = happened since boot. None off the Pi.
+    """
+    try:
+        with open("/sys/devices/platform/soc/soc:firmware/get_throttled", "r", encoding="utf-8") as f:
+            return int(f.read().strip(), 16)
+    except (OSError, ValueError):
+        pass
+    if sys.platform.startswith("linux"):
+        try:
+            res = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=1.0)
+            return int(res.stdout.split("=")[1], 16)
+        except Exception:
+            pass
+    return None
+
+
 def get_system_cpu_stats() -> Dict[str, Any]:
     """
     Reads per-core CPU statistics and Pi 4 thermal readings.
@@ -87,14 +116,13 @@ def get_system_cpu_stats() -> Dict[str, Any]:
         "throttled": "0x0",
     }
 
-    # 1. Thermal reading
-    thermal_path = "/sys/class/thermal/thermal_zone0/temp"
-    if os.path.exists(thermal_path):
-        try:
-            with open(thermal_path, "r", encoding="utf-8") as f:
-                stats["temp_c"] = round(int(f.read().strip()) / 1000.0, 1)
-        except Exception:
-            pass
+    # 1. Thermal and throttle readings
+    temp = read_cpu_temp_c()
+    if temp is not None:
+        stats["temp_c"] = temp
+    bits = read_throttled_bits()
+    if bits is not None:
+        stats["throttled"] = hex(bits)
 
     # 2. Per-core CPU utilization via /proc/stat
     stat_path = "/proc/stat"

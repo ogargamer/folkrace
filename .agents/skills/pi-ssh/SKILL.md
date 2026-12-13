@@ -16,7 +16,6 @@ description: SSH connection, command execution, and code deployment for Raspberr
 - If it exits 1, **stop immediately**: do NOT rerun it in a loop and do NOT run your own scans. Tell the user the Pi is unreachable (e.g. still booting, brownout, power off, or network loss) and ask how to proceed.
 
 ## Quick Commands
+- **Upload code**: `python tools/pi_connect.py --sync` (never a hand `scp`: it skips the git snapshot the flight logs name)
 - **Run command**: `ssh robot "<command>"`
-- **Sync pi4 files**: `scp -r 2_pi4/* admin@robot:/home/admin/folkrace/`
-- **Sync planner stack**: `scp 5_webots/simulation/my_project/controllers/tof_path_planner/planner_config.py 5_webots/simulation/my_project/controllers/tof_path_planner/planner_sl_mpc.py 5_webots/simulation/my_project/controllers/tof_path_planner/cpp_smart_hybrid_costmap.py 5_webots/simulation/my_project/controllers/tof_path_planner/tof_gap_scout.py 5_webots/simulation/my_project/controllers/tof_path_planner/ramp_detector.py admin@robot:/home/admin/folkrace/`
 - **Check USB/Serial**: `ssh robot "ls -l /dev/ttyUSB* /dev/ttyACM*"`

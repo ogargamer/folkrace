@@ -6,10 +6,13 @@
   with a power-kill-safe, fixed-frame binary append-only log:
     - File header: magic, format version, frame size, session timestamp,
       meta JSON length, CRC16-CCITT, and UTF-8 metadata JSON (session_id,
-      git_commit, vehicle_config.json, best_planner_genome.json, planner_config).
-    - Fixed 167-byte binary frame (format v2; v1 = 161 bytes, still readable): 2-byte
-      sync word (0xFA 0xCE), raw 60 Hz ToF + chassis telemetry + Pi 4 planner outputs
-      + the three raw slip_ratio inputs, ending with CRC16-CCITT.
+      git_commit, upload snapshot, vehicle_config.json, best_planner_genome.json, planner_config).
+    - Fixed-size binary frame (FRAME_SIZE; older format versions are still readable):
+      2-byte sync word (0xFA 0xCE), raw ToF + chassis telemetry + Pi 4 planner outputs
+      + the three raw slip_ratio inputs + both ToF targets per zone + STM32 / ToF / ESP32 status,
+      ending with CRC16-CCITT.
+    - Event records (ESP32 messages, link and failsafe events) are the same size as a frame,
+      with their own sync word (0xFA 0xCF), and sit between the frames.
     - Non-blocking Core 1 ingestion into a bounded queue; Core 2/3 background
       writer appends ~15 frames every ~250 ms with flush() + periodic os.fsync()
       every ~500 ms so sudden power loss loses at most ~0.25-0.5 s with zero
@@ -19,6 +22,8 @@
 
 import os
 import sys
+import glob
+import hashlib
 import time
 import json
 import math
@@ -35,9 +40,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATA_DIR = os.path.join(BASE_DIR, "data", "recordings")
 
 FLOG_MAGIC = b"FLOG"
-FLOG_VERSION = 2          # version written by this logger
-FLOG_SUPPORTED_VERSIONS = (1, 2)
+FLOG_VERSION = 3          # version written by this logger
+FLOG_SUPPORTED_VERSIONS = (1, 2, 3)
 FRAME_SYNC = b"\xFA\xCE"
+EVENT_SYNC = b"\xFA\xCF"  # text event record (v3+)
 
 # Header prefix: magic(4s), version(H), frame_size(H), session_start_ts(d), meta_len(I), header_crc16(H)
 HEADER_PREFIX_FMT = "<4sHHdIH"
@@ -45,7 +51,7 @@ HEADER_PREFIX_STRUCT = struct.Struct(HEADER_PREFIX_FMT)
 HEADER_PREFIX_NO_CRC_STRUCT = struct.Struct("<4sHHdI")
 HEADER_PREFIX_SIZE = HEADER_PREFIX_STRUCT.size  # 22 bytes
 
-# Fixed frame (v1 = 161 bytes; v2 = v1 + slip terms = 167 bytes):
+# Fixed frame (each version appends to the one before it):
 #   sync(2s)
 #   step_counter(I), ts_offset_100us(I), sim_time(f), dt(f)
 #   tof_mm(16H), tof_target0_status(16B)
@@ -56,22 +62,51 @@ HEADER_PREFIX_SIZE = HEADER_PREFIX_STRUCT.size  # 22 bytes
 #   mode_id(B), recovery_state_id(B), winner_id(B), shield_chosen_id(b), osqp_iters(B), osqp_iters_alt(B)
 #   step_ms_x100(H), plan_ms_x100(H), map_ms_x100(H), scout_ms_x100(H)
 #   pose_x(f), pose_y(f), pose_yaw(f)
-#   [v2 only] slip_diff_err_mrad_s(h), slip_axle_disc_mm_s(h), slip_accel_mismatch_cm_s2(h); INT16_MIN = n/a
+#   [v2+] slip_diff_err_mrad_s(h), slip_axle_disc_mm_s(h), slip_accel_mismatch_cm_s2(h); INT16_MIN = n/a
+#   [v3+] tof_target0_mm(16H), tof_target1_mm(16H), tof_target1_status(16B)
+#   [v3+] stm32_front_status(h), stm32_rear_status(h); -1 = axle offline or not reported
+#   [v3+] status_bits(H): see FlogStatus
+#   [v3+] chassis_age_ms(H), tof_age_ms(4H, sensors 1-4): age of the data this frame's step used; 65535 = n/a
+#   [v3+] pi_temp_c_x10(h), pi_throttled(I): Raspberry Pi firmware throttle flags; INT16_MIN / all ones = n/a
 #   crc16(H)
 FRAME_FORMAT_V1 = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3fH"
-FRAME_FORMAT = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3f3hH"
+FRAME_FORMAT_V2 = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3f3hH"
+FRAME_FORMAT = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3f3h16H16H16BhhHH4HhIH"
 FRAME_STRUCT_V1 = struct.Struct(FRAME_FORMAT_V1)
+FRAME_STRUCT_V2 = struct.Struct(FRAME_FORMAT_V2)
 FRAME_STRUCT = struct.Struct(FRAME_FORMAT)
+FRAME_STRUCT_BY_VERSION = {1: FRAME_STRUCT_V1, 2: FRAME_STRUCT_V2, 3: FRAME_STRUCT}
 FRAME_BODY_STRUCT = struct.Struct(FRAME_FORMAT[:-1])
-FRAME_SIZE_V1 = FRAME_STRUCT_V1.size  # 161 bytes
-FRAME_SIZE = FRAME_STRUCT.size        # 167 bytes (current)
-FRAME_SIZE_BY_VERSION = {1: FRAME_SIZE_V1, 2: FRAME_SIZE}
+FRAME_SIZE_V1 = FRAME_STRUCT_V1.size
+FRAME_SIZE_V2 = FRAME_STRUCT_V2.size
+FRAME_SIZE = FRAME_STRUCT.size        # current version
+FRAME_SIZE_BY_VERSION = {v: s.size for v, s in FRAME_STRUCT_BY_VERSION.items()}
 SLIP_TERM_NA = -32768                  # int16 sentinel: terms not reported (older ESP32 firmware)
+STM32_STATUS_NA = -1                   # int16 sentinel: no status byte for this axle
+AGE_NA = 65535                         # ms sentinel: no data received yet
+PI_TEMP_NA = -32768
+PI_THROTTLED_NA = 0xFFFFFFFF
+PI_HEALTH_PERIOD_S = 1.0               # how often the writer thread reads temperature and throttle flags
+
+# Event record: sync, ts_offset_100us, step_counter, text length, zero-padded text, crc16
+EVENT_HEAD_STRUCT = struct.Struct("<2sIIH")
+EVENT_TEXT_MAX = FRAME_SIZE - EVENT_HEAD_STRUCT.size - 2
+
+
+class FlogStatus:
+    """status_bits of a v3+ frame."""
+    TOF_SENSOR_1 = 1 << 0    # ESP32_ToF sensor online, one bit per sensor id
+    TOF_SENSOR_2 = 1 << 1
+    TOF_SENSOR_3 = 1 << 2
+    TOF_SENSOR_4 = 1 << 3
+    TOF_FRONT_STALE = 1 << 4
+    ESTOP_LATCHED = 1 << 5   # ESP32_Main
+    DRIVE_STOPPED = 1 << 6   # ESP32_Main
 
 
 class FlogFlag:
     """16-bit flags packed into each binary .flog frame."""
-    OVERRIDE_ACTIVE = 1 << 0
+    OVERRIDE_ACTIVE = 1 << 0     # manual override; v1/v2 files stored "ESP32 is obeying commands" here
     FAKE_DATA = 1 << 1
     IMU_ONLINE = 1 << 2
     STM32_FRONT = 1 << 3
@@ -133,6 +168,7 @@ RECOVERY_TO_ID: Dict[str, int] = {
     "CORRECTIVE_180": 3,
     "WIGGLE_ESCAPE": 4,
     "STANDBY": 5,
+    "OFFLINE": 6,        # planner running but a link is down (failsafe)
     "UNKNOWN": 255,
 }
 ID_TO_RECOVERY: Dict[int, str] = {v: k for k, v in RECOVERY_TO_ID.items()}
@@ -214,8 +250,46 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+BUILD_INFO_NAME = "build_info.json"  # written next to the Pi scripts by every upload
+
+
+def file_digest(path: str) -> Optional[str]:
+    """Short content hash of a file, None if it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
+def _collect_build_info(base_dir: str = BASE_DIR) -> Dict[str, Any]:
+    """
+    Which code is running: the upload's git snapshot id, the uploaded files that no longer
+    match it (edited on the Pi, or copied by hand) and hashes of the compiled libraries.
+    """
+    build: Dict[str, Any] = {}
+    try:
+        with open(os.path.join(base_dir, BUILD_INFO_NAME), "r", encoding="utf-8") as f:
+            build = dict(json.load(f))
+        files = build.pop("files", {})
+        build["mismatched"] = sorted(
+            rel for rel, digest in files.items() if file_digest(os.path.join(base_dir, rel)) != digest
+        )
+    except (OSError, ValueError):
+        pass
+    native: Dict[str, str] = {}
+    for lib in sorted(glob.glob(os.path.join(base_dir, "brain", "*.so"))):
+        native[os.path.basename(lib)] = file_digest(lib) or ""
+    if native:
+        build["native"] = native
+    return build
+
+
 def _collect_flog_metadata(session_id: str, created_at: str, target_hz: float = 60.0) -> Dict[str, Any]:
-    """Collects git commit, vehicle_config.json, best_planner_genome.json, and planner_config once at init."""
+    """Collects the build info, vehicle_config.json, best_planner_genome.json, and planner_config once at init."""
+    build = _collect_build_info()
+    if build.get("mismatched"):
+        print(f"[FlogLogger] Files differ from upload {build.get('snapshot')}: {', '.join(build['mismatched'])}")
     git_commit = ""
     repo_candidates = [os.path.abspath(os.path.join(BASE_DIR, "..")), BASE_DIR]
     for repo_dir in repo_candidates:
@@ -286,7 +360,8 @@ def _collect_flog_metadata(session_id: str, created_at: str, target_hz: float = 
     return {
         "session_id": session_id,
         "created_at": created_at,
-        "git_commit": git_commit,
+        "git_commit": git_commit or str(build.get("head") or ""),
+        "build": build,
         "target_hz": float(target_hz),
         "vehicle_config": vehicle_config,
         "best_planner_genome": best_genome,
@@ -346,6 +421,44 @@ def parse_flog_header(raw_prefix: bytes, read_more_fn) -> Tuple[Dict[str, Any], 
     return header_info, HEADER_PREFIX_SIZE + int(meta_len)
 
 
+def _age_ms(age_s: Optional[float]) -> int:
+    return AGE_NA if age_s is None else _clamp_int(age_s * 1000.0, 0, AGE_NA - 1)
+
+
+def encode_state(obj: Any, skip_prefix: str = "") -> Dict[str, Any]:
+    """An object's plain attributes and numpy arrays as JSON-safe values (header brain_state)."""
+    import numpy as np
+
+    out: Dict[str, Any] = {}
+    for name, value in vars(obj).items():
+        if skip_prefix and name.startswith(skip_prefix):
+            continue
+        if isinstance(value, np.ndarray):
+            data = binascii.b2a_base64(np.ascontiguousarray(value).tobytes(), newline=False).decode("ascii")
+            out[name] = {"dtype": value.dtype.str, "shape": list(value.shape), "data": data}
+            continue
+        if isinstance(value, np.generic):
+            value = value.item()
+        if value is None or isinstance(value, (bool, int, float, str)):
+            out[name] = value
+        elif isinstance(value, list) and all(isinstance(v, (bool, int, float)) for v in value):
+            out[name] = [v.item() if isinstance(v, np.generic) else v for v in value]
+    return out
+
+
+def restore_state(obj: Any, state: Dict[str, Any]) -> None:
+    """Puts encode_state() values back on a freshly built object."""
+    import numpy as np
+
+    for name, value in state.items():
+        if not hasattr(obj, name):
+            continue
+        if isinstance(value, dict):
+            raw = binascii.a2b_base64(value["data"])
+            value = np.frombuffer(raw, dtype=value["dtype"]).reshape(value["shape"]).copy()
+        setattr(obj, name, value)
+
+
 def pack_flog_frame(
     *,
     step_counter: int,
@@ -387,8 +500,18 @@ def pack_flog_frame(
     slip_diff_err: Optional[float] = None,
     slip_axle_disc: Optional[float] = None,
     slip_accel_mismatch: Optional[float] = None,
+    tof_target0_mm: Optional[Sequence[int]] = None,
+    tof_target1_mm: Optional[Sequence[int]] = None,
+    tof_target1_status: Optional[Sequence[int]] = None,
+    stm32_front_status: Optional[int] = None,
+    stm32_rear_status: Optional[int] = None,
+    status_bits: int = 0,
+    chassis_age_s: Optional[float] = None,
+    tof_age_s: Optional[Sequence[Optional[float]]] = None,
+    pi_temp_c: Optional[float] = None,
+    pi_throttled: Optional[int] = None,
 ) -> bytes:
-    """Packs a single 167-byte (v2) fixed binary frame with zero JSON/numpy allocations."""
+    """Packs a single fixed-size binary frame (FLOG_VERSION) with zero JSON/numpy allocations."""
     ts_ticks = _clamp_int(ts_offset_s * 10000.0, 0, 0xFFFFFFFF)
 
     # 16 ToF distances in mm (0 = offline/missing; valid readings clamped to 1..65535 mm)
@@ -404,6 +527,14 @@ def pack_flog_frame(
         )
     else:
         s0 = s1 = s2 = s3 = s4 = s5 = s6 = s7 = s8 = s9 = s10 = s11 = s12 = s13 = s14 = s15 = 255
+
+    # Raw per-target readings behind the resolved distance (0 mm = no such target, 255 = no status)
+    m0 = ([_clamp_int(tof_target0_mm[i], 0, 65535) for i in range(16)]
+          if tof_target0_mm is not None and len(tof_target0_mm) >= 16 else (0,) * 16)
+    m1 = ([_clamp_int(tof_target1_mm[i], 0, 65535) for i in range(16)]
+          if tof_target1_mm is not None and len(tof_target1_mm) >= 16 else (0,) * 16)
+    st1 = ([int(tof_target1_status[i]) & 0xFF for i in range(16)]
+           if tof_target1_status is not None and len(tof_target1_status) >= 16 else (255,) * 16)
 
     if rpms_cmd is not None and len(rpms_cmd) >= 4:
         rc0 = _clamp_int(rpms_cmd[0], -32768, 32767)
@@ -462,16 +593,52 @@ def pack_flog_frame(
         SLIP_TERM_NA if slip_diff_err is None else _clamp_int(slip_diff_err * 1000.0, -32767, 32767),
         SLIP_TERM_NA if slip_axle_disc is None else _clamp_int(slip_axle_disc * 1000.0, -32767, 32767),
         SLIP_TERM_NA if slip_accel_mismatch is None else _clamp_int(slip_accel_mismatch * 100.0, -32767, 32767),
+        *m0, *m1, *st1,
+        STM32_STATUS_NA if stm32_front_status is None else int(stm32_front_status) & 0xFF,
+        STM32_STATUS_NA if stm32_rear_status is None else int(stm32_rear_status) & 0xFF,
+        int(status_bits) & 0xFFFF,
+        _age_ms(chassis_age_s),
+        *(_age_ms(tof_age_s[i] if tof_age_s is not None and i < len(tof_age_s) else None) for i in range(4)),
+        PI_TEMP_NA if pi_temp_c is None else _clamp_int(pi_temp_c * 10.0, -32767, 32767),
+        PI_THROTTLED_NA if pi_throttled is None else int(pi_throttled) & 0x7FFFFFFF,
     )
     return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def pack_flog_event(*, step_counter: int, ts_offset_s: float, text: str) -> bytes:
+    """Packs one text event into a frame-sized record (longer text is cut off)."""
+    data = b" ".join(str(text).encode("ascii", "ignore").split())[:EVENT_TEXT_MAX]
+    body = EVENT_HEAD_STRUCT.pack(
+        EVENT_SYNC,
+        _clamp_int(ts_offset_s * 10000.0, 0, 0xFFFFFFFF),
+        int(step_counter) & 0xFFFFFFFF,
+        len(data),
+    ) + data.ljust(EVENT_TEXT_MAX, b"\x00")
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def unpack_flog_event(raw: bytes, session_start_timestamp: float = 0.0) -> Optional[Dict[str, Any]]:
+    """Unpacks and CRC-verifies one event record."""
+    if len(raw) != FRAME_SIZE or raw[:2] != EVENT_SYNC:
+        return None
+    if crc16_ccitt(raw[:-2]) != struct.unpack_from("<H", raw, len(raw) - 2)[0]:
+        return None
+    _, ticks, step_counter, length = EVENT_HEAD_STRUCT.unpack_from(raw)
+    head = EVENT_HEAD_STRUCT.size
+    return {
+        "step_counter": int(step_counter),
+        "ts_offset_s": ticks / 10000.0,
+        "timestamp": float(session_start_timestamp) + ticks / 10000.0,
+        "text": raw[head:head + min(length, EVENT_TEXT_MAX)].decode("ascii", "replace"),
+    }
 
 
 def unpack_flog_frame(
     raw: bytes, session_start_timestamp: float = 0.0, version: int = FLOG_VERSION
 ) -> Optional[Dict[str, Any]]:
-    """Unpacks and CRC-verifies a single .flog frame (v1 161 B or v2 167 B) into a normalized dict."""
-    frame_struct = FRAME_STRUCT_V1 if version == 1 else FRAME_STRUCT
-    if len(raw) != frame_struct.size or raw[:2] != FRAME_SYNC:
+    """Unpacks and CRC-verifies a single .flog frame of any supported version into a normalized dict."""
+    frame_struct = FRAME_STRUCT_BY_VERSION.get(version)
+    if frame_struct is None or len(raw) != frame_struct.size or raw[:2] != FRAME_SYNC:
         return None
     unpacked = frame_struct.unpack(raw)
     if crc16_ccitt(raw[:-2]) != unpacked[-1]:
@@ -523,8 +690,35 @@ def unpack_flog_frame(
         if t_accel != SLIP_TERM_NA:
             slip_terms["slip_accel_mismatch"] = t_accel / 100.0      # m/s^2
 
+    # None (not zeros) for recordings made before v3: the values were never stored
+    targets: Dict[str, Optional[List[int]]] = {
+        "tof_target0_mm": None, "tof_target1_mm": None, "tof_target1_status": None,
+    }
+    status: Dict[str, Any] = {
+        "stm32_front_status": None, "stm32_rear_status": None, "tof_sensor_online": None,
+        "tof_front_stale": None, "estop_latched": None, "drive_stopped": None,
+        "chassis_age_ms": None, "tof_age_ms": None, "pi_temp_c": None, "pi_throttled": None,
+    }
+    if version >= 3:
+        targets["tof_target0_mm"] = list(unpacked[76:92])
+        targets["tof_target1_mm"] = list(unpacked[92:108])
+        targets["tof_target1_status"] = list(unpacked[108:124])
+        front, rear, bits = unpacked[124:127]
+        status["stm32_front_status"] = None if front == STM32_STATUS_NA else front
+        status["stm32_rear_status"] = None if rear == STM32_STATUS_NA else rear
+        status["tof_sensor_online"] = {str(i + 1): bool(bits & (1 << i)) for i in range(4)}
+        status["tof_front_stale"] = bool(bits & FlogStatus.TOF_FRONT_STALE)
+        status["estop_latched"] = bool(bits & FlogStatus.ESTOP_LATCHED)
+        status["drive_stopped"] = bool(bits & FlogStatus.DRIVE_STOPPED)
+        ages = [None if a == AGE_NA else a for a in unpacked[127:132]]
+        status["chassis_age_ms"], status["tof_age_ms"] = ages[0], ages[1:]
+        temp, throttled = unpacked[132:134]
+        status["pi_temp_c"] = None if temp == PI_TEMP_NA else temp / 10.0
+        status["pi_throttled"] = None if throttled == PI_THROTTLED_NA else throttled
+
     flags_dict = {
-        "override_active": bool(flags & FlogFlag.OVERRIDE_ACTIVE),
+        # Older files set this bit throughout every autonomous run, so it says nothing there
+        "override_active": version >= 3 and bool(flags & FlogFlag.OVERRIDE_ACTIVE),
         "fake_data": bool(flags & FlogFlag.FAKE_DATA),
         "imu_online": bool(flags & FlogFlag.IMU_ONLINE),
         "stm32_front": bool(flags & FlogFlag.STM32_FRONT),
@@ -586,6 +780,8 @@ def unpack_flog_frame(
         "scout_ms": float(scout_ms),
         "pose": [float(pose_x), float(pose_y), float(pose_yaw)],
         **slip_terms,
+        **targets,
+        **status,
     }
 
 
@@ -624,6 +820,8 @@ class BinaryFlightLogger:
         self.session_id = f"{session_name}_{timestamp_str}" if session_name else f"session_{timestamp_str}"
         self.created_at = now_dt.isoformat()
         self.session_start_timestamp = time.time()
+        # Frame offsets are measured on this clock: the Pi has no RTC, so NTP can step the wall clock mid-run
+        self.session_start_monotonic = time.monotonic()
         self.flog_path = os.path.join(self.output_dir, f"{self.session_id}.flog")
 
         self.meta = _collect_flog_metadata(self.session_id, self.created_at, target_hz=self.target_hz)
@@ -633,6 +831,9 @@ class BinaryFlightLogger:
         self.running = False
         self.worker_thread: Optional[threading.Thread] = None
         self._fp: Optional[Any] = None
+        self._pending: Optional[Tuple[str, bytes]] = None  # (path, header) of a file not created yet
+        self.pi_temp_c: Optional[float] = None             # sampled by the writer thread
+        self.pi_throttled: Optional[int] = None
 
         self.total_frames_recorded = 0
         self.total_bytes_written = 0
@@ -643,16 +844,12 @@ class BinaryFlightLogger:
     def start(self) -> None:
         if self.running:
             return
-        self._fp = open(self.flog_path, "wb")
-        self._fp.write(self.header_bytes)
-        self._fp.flush()
-        os.fsync(self._fp.fileno())
-        self.total_bytes_written = len(self.header_bytes)
-
+        self._pending = (self.flog_path, self.header_bytes)
+        self.total_bytes_written = 0
         self.running = True
         self.worker_thread = threading.Thread(target=self._writer_loop, name="FlogWriter", daemon=True)
         self.worker_thread.start()
-        print(f"[FlogLogger] Recording 60 Hz binary flight log to: {self.flog_path}")
+        print(f"[FlogLogger] Ready; 60 Hz binary flight log: {self.flog_path}")
 
     def stop(self) -> None:
         if not self.running and self._fp is None:
@@ -661,40 +858,72 @@ class BinaryFlightLogger:
         if self.worker_thread is not None:
             self.worker_thread.join(timeout=3.0)
             self.worker_thread = None
-        if self._fp is not None:
-            try:
-                remaining = bytearray()
-                cnt = 0
-                while True:
-                    try:
-                        chunk = self.queue.get_nowait()
-                        if isinstance(chunk, tuple) and len(chunk) >= 4 and chunk[0] == "__ROTATE__":
-                            continue
-                        remaining.extend(chunk)
-                        cnt += 1
-                    except queue.Empty:
-                        break
-                if remaining:
-                    self._fp.write(remaining)
-                    self.total_frames_recorded += cnt
-                    self.total_bytes_written += len(remaining)
-                self._fp.flush()
-                os.fsync(self._fp.fileno())
-            except Exception as e:
-                print(f"[FlogLogger] Flush error on stop: {e}")
-            finally:
+        try:
+            buf = bytearray()
+            count = 0
+            while True:
                 try:
-                    self._fp.close()
-                except Exception:
-                    pass
-                self._fp = None
+                    chunk = self.queue.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(chunk, tuple) and chunk[0] == "__ROTATE__":
+                    self._write(buf, count)
+                    buf, count = bytearray(), 0
+                    self._switch_file(chunk[2], chunk[3])
+                    continue
+                buf.extend(chunk)
+                count += 1
+            self._write(buf, count)
+        except Exception as e:
+            print(f"[FlogLogger] Flush error on stop: {e}")
+        self._close_file()
+        self._pending = None
         print(f"[FlogLogger] Stopped. Frames: {self.total_frames_recorded}, Dropped: {self.dropped_frames}")
 
-    def rotate_session(self) -> str:
+    def _write(self, buf: bytearray, count: int) -> None:
+        """Appends to the current file, creating it on its first data."""
+        if not buf:
+            return
+        if self._fp is None:
+            if self._pending is None:
+                return
+            path, header = self._pending
+            self._fp = open(path, "wb")
+            self._fp.write(header)
+            self._fp.flush()
+            os.fsync(self._fp.fileno())
+            self._pending = None
+            self.total_bytes_written += len(header)
+        self._fp.write(buf)
+        self._fp.flush()
+        self.total_frames_recorded += count
+        self.total_bytes_written += len(buf)
+
+    def _close_file(self) -> None:
+        if self._fp is None:
+            return
+        try:
+            self._fp.flush()
+            os.fsync(self._fp.fileno())
+        except Exception as e:
+            print(f"[FlogLogger] Flush error on close: {e}")
+        finally:
+            try:
+                self._fp.close()
+            except Exception:
+                pass
+            self._fp = None
+
+    def _switch_file(self, path: str, header: bytes) -> None:
+        self._close_file()
+        self._pending = (path, header)
+
+    def rotate_session(self, extra_meta: Optional[Dict[str, Any]] = None) -> str:
         """
         Non-blocking session rotation for Core 1:
         Creates a new .flog session ID + header and enqueues an atomic file switch
         handled by the Core 2/3 writer thread (flush + fsync + close old, open new).
+        extra_meta is added to this file's header only.
         """
         now_dt = datetime.datetime.now()
         timestamp_str = now_dt.strftime("%Y%m%d_%H%M%S")
@@ -708,20 +937,22 @@ class BinaryFlightLogger:
         new_created_at = now_dt.isoformat()
         new_start_ts = time.time()
         new_flog_path = os.path.join(self.output_dir, f"{new_session_id}.flog")
-        new_meta = dict(self.meta)
+        new_meta = {k: v for k, v in self.meta.items() if k != "brain_state"}
         new_meta["session_id"] = new_session_id
         new_meta["created_at"] = new_created_at
+        new_meta.update(extra_meta or {})
         new_header = build_flog_header(new_start_ts, new_meta)
 
         self.session_id = new_session_id
         self.created_at = new_created_at
         self.session_start_timestamp = new_start_ts
+        self.session_start_monotonic = time.monotonic()
         self.flog_path = new_flog_path
         self.meta = new_meta
         self.header_bytes = new_header
         self.total_frames_recorded = 0
         self.dropped_frames = 0
-        self.total_bytes_written = len(new_header)
+        self.total_bytes_written = 0
 
         if self.running:
             sentinel = ("__ROTATE__", new_session_id, new_flog_path, new_header)
@@ -757,84 +988,55 @@ class BinaryFlightLogger:
         except Exception:
             pass
 
+        try:
+            from core_manager import read_cpu_temp_c, read_throttled_bits
+        except Exception:
+            read_cpu_temp_c = read_throttled_bits = None
+
         buf = bytearray()
         buf_frames = 0
         last_flush = time.monotonic()
         last_fsync = last_flush
+        last_health = 0.0
         dirty_since_fsync = False
         disk_check_counter = 0
 
-        def _handle_rotate(new_path: str, new_hdr: bytes) -> None:
-            nonlocal buf, buf_frames, last_flush, last_fsync, dirty_since_fsync
-            if self._fp is not None:
-                try:
-                    if buf:
-                        self._fp.write(buf)
-                        buf.clear()
-                        buf_frames = 0
-                    self._fp.flush()
-                    os.fsync(self._fp.fileno())
-                except Exception as e:
-                    print(f"[FlogLogger] Flush error on rotate: {e}")
-                finally:
-                    try:
-                        self._fp.close()
-                    except Exception:
-                        pass
-                    self._fp = None
+        def _flush() -> None:
+            nonlocal buf_frames, last_flush, dirty_since_fsync, disk_check_counter
             try:
-                self._fp = open(new_path, "wb")
-                self._fp.write(new_hdr)
-                self._fp.flush()
-                os.fsync(self._fp.fileno())
-                dirty_since_fsync = False
-                last_flush = time.monotonic()
-                last_fsync = last_flush
+                self._write(buf, buf_frames)
+                dirty_since_fsync = True
+                disk_check_counter += buf_frames
             except Exception as e:
-                print(f"[FlogLogger] Failed opening rotated log {new_path}: {e}")
-                self._fp = None
+                print(f"[FlogLogger] Write error: {e}")
+            buf.clear()
+            buf_frames = 0
+            last_flush = time.monotonic()
 
         while self.running or not self.queue.empty():
-            rotated = False
+            if read_cpu_temp_c is not None and time.monotonic() - last_health >= PI_HEALTH_PERIOD_S:
+                last_health = time.monotonic()
+                self.pi_temp_c, self.pi_throttled = read_cpu_temp_c(), read_throttled_bits()
+
             try:
                 item = self.queue.get(timeout=0.05)
-                if isinstance(item, tuple) and len(item) >= 4 and item[0] == "__ROTATE__":
-                    _handle_rotate(item[2], item[3])
-                    rotated = True
-                else:
+                while True:
+                    if isinstance(item, tuple) and item[0] == "__ROTATE__":
+                        _flush()  # what is buffered belongs to the previous file
+                        self._switch_file(item[2], item[3])
+                        dirty_since_fsync = False
+                        break
                     buf.extend(item)
                     buf_frames += 1
-                    while buf_frames < self.batch_frames:
-                        try:
-                            item = self.queue.get_nowait()
-                            if isinstance(item, tuple) and len(item) >= 4 and item[0] == "__ROTATE__":
-                                _handle_rotate(item[2], item[3])
-                                rotated = True
-                                break
-                            buf.extend(item)
-                            buf_frames += 1
-                        except queue.Empty:
-                            break
+                    if buf_frames >= self.batch_frames:
+                        break
+                    item = self.queue.get_nowait()
             except queue.Empty:
                 pass
-            if rotated:
-                continue
 
             now = time.monotonic()
-            should_flush = (buf_frames >= self.batch_frames) or (buf_frames > 0 and (now - last_flush) >= self.flush_interval_s)
-            if should_flush and self._fp is not None:
-                try:
-                    self._fp.write(buf)
-                    self._fp.flush()
-                    self.total_frames_recorded += buf_frames
-                    self.total_bytes_written += len(buf)
-                    dirty_since_fsync = True
-                    disk_check_counter += buf_frames
-                except Exception as e:
-                    print(f"[FlogLogger] Write error: {e}")
-                buf.clear()
-                buf_frames = 0
-                last_flush = now
+            if (buf_frames >= self.batch_frames) or (buf_frames > 0 and (now - last_flush) >= self.flush_interval_s):
+                _flush()
 
             if dirty_since_fsync and (now - last_fsync) >= self.fsync_interval_s and self._fp is not None:
                 try:
@@ -848,14 +1050,8 @@ class BinaryFlightLogger:
                 disk_check_counter = 0
                 self._check_disk_space()
 
-        if buf_frames > 0 and self._fp is not None:
-            try:
-                self._fp.write(buf)
-                self._fp.flush()
-                self.total_frames_recorded += buf_frames
-                self.total_bytes_written += len(buf)
-            except Exception as e:
-                print(f"[FlogLogger] Final flush error: {e}")
+        if buf_frames > 0:
+            _flush()
 
     def _cleanup_old_session_files(self) -> None:
         """Deletes oldest .flog/.db files if recording folder exceeds max_dir_bytes."""
@@ -911,6 +1107,7 @@ class FlogReader:
         self.truncated_tail_bytes = 0
         self.corrupt_skips = 0
         self.valid_frames = 0
+        self.events: List[Dict[str, Any]] = []
 
         with open(self.flog_path, "rb") as fp:
             raw_prefix = fp.read(HEADER_PREFIX_SIZE)
@@ -922,7 +1119,11 @@ class FlogReader:
         self.frame_size = int(self.header["frame_size"])
 
     def iter_frames(self) -> Iterator[Dict[str, Any]]:
-        """Yields decoded frames, stopping cleanly on mid-frame EOF truncation."""
+        """Yields decoded frames, stopping cleanly on mid-frame EOF truncation.
+
+        Event records are collected in self.events as they are passed, so when a frame is
+        yielded the list holds everything written before it."""
+        self.events = []
         self.truncated_tail_bytes = 0
         self.corrupt_skips = 0
         self.valid_frames = 0
@@ -939,8 +1140,9 @@ class FlogReader:
                     self.truncated_tail_bytes = len(buf)
                     break
 
-                if buf[:2] != FRAME_SYNC:
-                    idx = buf.find(FRAME_SYNC, 1)
+                syncs = (FRAME_SYNC, EVENT_SYNC) if self.version >= 3 else (FRAME_SYNC,)
+                if bytes(buf[:2]) not in syncs:
+                    idx = min((i for i in (buf.find(s, 1) for s in syncs) if i != -1), default=-1)
                     if idx == -1:
                         self.corrupt_skips += max(0, len(buf) - 1)
                         buf = buf[-1:]
@@ -950,6 +1152,15 @@ class FlogReader:
                     continue
 
                 raw_frame = bytes(buf[:self.frame_size])
+                if raw_frame[:2] == EVENT_SYNC:
+                    event = unpack_flog_event(raw_frame, self.session_start_timestamp)
+                    if event is None:
+                        self.corrupt_skips += 2
+                        del buf[:2]
+                        continue
+                    del buf[:self.frame_size]
+                    self.events.append(event)
+                    continue
                 decoded = unpack_flog_frame(raw_frame, self.session_start_timestamp, self.version)
                 if decoded is None:
                     # False sync or bit error inside frame: advance past sync and resync
@@ -970,12 +1181,13 @@ def read_flog_file(flog_path: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]
         "valid_frames": reader.valid_frames,
         "truncated_tail_bytes": reader.truncated_tail_bytes,
         "corrupt_skips": reader.corrupt_skips,
+        "events": reader.events,
     }
     return reader.header, frames, stats
 
 
 def get_flog_frame_count(flog_path: str) -> int:
-    """Fast O(1) frame count estimate from header length and file size."""
+    """Fast O(1) frame count estimate from header length and file size (counts event records too)."""
     try:
         file_size = os.path.getsize(flog_path)
         if file_size < HEADER_PREFIX_SIZE:

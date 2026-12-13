@@ -449,6 +449,7 @@ def _decode_stm32_axle_telem(online: bool, st: int, raw_pr: int,
 
     return {
         "online": bool(online),
+        "status_raw": int(st),
         "m1_enabled": m1_en,
         "m2_enabled": m2_en,
         "calib_active": calib_active,
@@ -510,6 +511,7 @@ class MCU_UART_Bridge:
         self.tof_serial: Optional[Any] = None
         self.latest_mcu_msg: str = ""
         self.mcu_log: list = []
+        self.mcu_log_seq = 0  # entries ever appended; lets the planner pick out the new ones
 
         # State aggregation & Option 1 Latency Compensator
         self.compensator = ToFLatencyCompensator()
@@ -568,10 +570,23 @@ class MCU_UART_Bridge:
         """True only when BOTH front ToFs have been silent for a long time, with boot time allowed for."""
         return (now - self._last_front_tof_rx) > FRONT_TOF_REBOOT_S and (now - self._tof_boot_ref_ts) > TOF_BOOT_GRACE_S
 
+    def _append_log(self, text: str) -> None:
+        """Adds one line to the MCU log. The caller holds self.lock."""
+        self.mcu_log.append(text)
+        if len(self.mcu_log) > 50:
+            self.mcu_log = self.mcu_log[-50:]
+        self.mcu_log_seq += 1
+
+    def _bridge_event(self, text: str) -> None:
+        """Puts a link event into the MCU log, so it reaches the flight recording."""
+        with self.lock:
+            self._append_log(f"Bridge: {text}")
+
     def trigger_tof_reboot(self, reason: str = "Front ToF failure") -> None:
         """Pulses EN on ESP32_ToF only, without disrupting ESP32_Main."""
         self._tof_boot_ref_ts = time.monotonic()
         print(f"[MCU Bridge] Auto-rebooting ESP32_ToF ({reason})...")
+        self._bridge_event(f"rebooting ESP32_ToF ({reason})")
         self.tof_reconnect_gen += 1
 
     def _clear_link_state(self, label: str):
@@ -878,6 +893,8 @@ class MCU_UART_Bridge:
                         if had_valid_packet:
                             last_pkt_time = now
                             self.last_rx_timestamp[label] = now
+                            if not self.link_active.get(label, False):
+                                self._bridge_event(f"{label} link up")
                             self.link_active[label] = True
 
                         if needs_dispatch:
@@ -886,6 +903,7 @@ class MCU_UART_Bridge:
                     # Fast link-loss safeguard (250 ms): mark offline and clear stale state immediately
                     if self.link_active.get(label, False) and (now - self.last_rx_timestamp.get(label, 0.0) > LINK_TIMEOUT_S):
                         print(f"[MCU Bridge] Failsafe: {label} telemetry timed out (>{int(LINK_TIMEOUT_S*1000)}ms). Marking OFFLINE.")
+                        self._bridge_event(f"{label} link lost (telemetry timed out)")
                         self.link_active[label] = False
                         self._clear_link_state(label)
                         self._dispatch_telemetry(now, force_planner=True)
@@ -917,6 +935,8 @@ class MCU_UART_Bridge:
                         ser.close()
                     except Exception:
                         pass
+                if self.link_active.get(label, False):
+                    self._bridge_event(f"{label} link lost (serial port closed)")
                 self.link_active[label] = False
                 self.last_rx_timestamp[label] = 0.0
                 self.assigned_ports[label] = None
@@ -971,17 +991,13 @@ class MCU_UART_Bridge:
                                         f"Pairing: {pair_str} | Flash: {flash_str}{conflict_str}"
                                     )
                                     self.latest_mcu_msg = summary
-                                    self.mcu_log.append(summary)
-                                    if len(self.mcu_log) > 50:
-                                        self.mcu_log = self.mcu_log[-50:]
+                                    self._append_log(summary)
                                     print(f"[MCU Main Text] {summary}")
                             return True
                     except Exception:
                         pass
                 self.latest_mcu_msg = text
-                self.mcu_log.append(text)
-                if len(self.mcu_log) > 50:
-                    self.mcu_log = self.mcu_log[-50:]
+                self._append_log(text)
                 if text.startswith("{") and "servo_center_us" in text:
                     try:
                         trim_obj = json.loads(text)
@@ -997,6 +1013,7 @@ class MCU_UART_Bridge:
                 return True
 
             if msg_type == MSG_ID_CHASSIS_TELEM:
+                pkt["chassis_rx_mono"] = time.monotonic()  # the planner logs the data's age
                 self.latest_chassis = pkt
                 return True
             elif msg_type == MSG_ID_SLIP_DIAG:
@@ -1108,11 +1125,13 @@ class MCU_UART_Bridge:
             telemetry["f_tof_raw"] = f_tof_raw_val
             telemetry["mcu_msg"] = self.latest_mcu_msg
             telemetry["mcu_log"] = list(self.mcu_log[-10:])
+            telemetry["mcu_log_seq"] = self.mcu_log_seq
             telemetry["mcu_main_connected"] = main_fresh
             telemetry["mcu_tof_connected"] = tof_fresh
             telemetry["tof_front_ok"] = front_tofs_ok
             # Early warning ahead of tof_front_ok: the planner brakes on this one
             telemetry["tof_front_stale"] = not (tof_fresh and self._are_front_tofs_fresh(now, FRONT_TOF_STALE_S))
+            telemetry["tof_sensor_rx_mono"] = {str(sid): t for sid, t in self.last_tof_sensor_rx.items()}
             telemetry["tof_sensor_online"] = {
                 str(sid): (
                     tof_fresh
