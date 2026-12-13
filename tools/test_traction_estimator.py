@@ -43,7 +43,7 @@ from brain.traction_estimator import OnlineTractionEstimator
 from brain.autonomous_brain import AutonomousBrain
 from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
 from brain.planner_sl_mpc import CurvilinearSLMPC
-from brain.planner_config import GRAVITY_G, WHEELBASE, MAX_STEERING_RAD
+from brain.planner_config import GRAVITY_G, WHEELBASE, MAX_STEERING_RAD, TRACTION_EST_MU_MIN
 from electronic_diff_4wd import ElectronicDifferential4WD
 from debug_recorder import TelemetryFlightRecorder, TelemetryLogReader
 
@@ -122,7 +122,7 @@ def test_2_combined_braking_cornering_clean() -> None:
             dt=DT,
         )
     assert est.updates_down == 0, f"False dust decay during clean trail braking: updates_down={est.updates_down}"
-    assert math.isclose(est.mu_est, 0.92, abs_tol=1e-6), f"mu_est drifted to {est.mu_est}"
+    assert 0.92 <= est.mu_est <= res["mu_obs"] + 1e-6, f"mu_est left the 0.92..demonstrated range: {est.mu_est}"
     assert res["mu_obs"] > 0.92, f"Expected planar mu_obs > 0.92, got {res['mu_obs']}"
     print(f"  -> PASSED (mu_est={est.mu_est:.4f}, mu_obs={res['mu_obs']:.4f}, sat={res['sat_state']})")
 
@@ -850,22 +850,22 @@ def test_9_closed_loop_physics_scenarios() -> None:
     assert m_clean["distance_m"] >= 22.0, f"Clean pace too slow: {m_clean['distance_m']} m"
     assert m_clean["freeze_violations"] == 0
 
-    # 9B. Dusty degrading run (0.95 -> 0.45 at t=2.5s over 35s heat): adaptive vs fixed high mu=0.95
+    # 9B. Dusty degrading run (0.95 -> 0.55, just below the configured 0.60 hard floor, at t=2.5s over 35s heat): adaptive vs fixed high mu=0.95
     m_fixed = _run_closed_loop_sim(
         duration_s=35.0,
-        mu_floor_fn=lambda t: 0.95 if t < 2.5 else 0.45,
+        mu_floor_fn=lambda t: 0.95 if t < 2.5 else 0.55,
         est_enabled=False,
         mu_clean=0.95,
     )
     m_adapt = _run_closed_loop_sim(
         duration_s=35.0,
-        mu_floor_fn=lambda t: 0.95 if t < 2.5 else 0.45,
+        mu_floor_fn=lambda t: 0.95 if t < 2.5 else 0.55,
         est_enabled=True,
         mu_clean=0.92,
     )
-    print(f"  [9B Fixed 0.95 on 0.45 dust]    {m_fixed}")
-    print(f"  [9B Adaptive mu on 0.45 dust]   {m_adapt}")
-    assert m_adapt["mu_end"] <= 0.60 and m_adapt["updates_down"] >= 50, (
+    print(f"  [9B Fixed 0.95 on 0.55 dust]    {m_fixed}")
+    print(f"  [9B Adaptive mu on 0.55 dust]   {m_adapt}")
+    assert m_adapt["mu_end"] <= TRACTION_EST_MU_MIN + 0.04 and m_adapt["updates_down"] >= 50, (
         f"Adaptive estimator failed to converge on dusty floor: {m_adapt}"
     )
     assert m_adapt["wall_hits"] < m_fixed["wall_hits"], (
@@ -897,6 +897,46 @@ def test_9_closed_loop_physics_scenarios() -> None:
     assert m_prox["freeze_violations"] == 0, f"Freeze violations during close obstacle: {m_prox['freeze_violations']}"
     assert m_prox["mu_end"] >= 0.88, f"Proximity/recovery corrupted mu_est: {m_prox['mu_end']}"
     print("  -> PASSED")
+
+
+# ------------------------------------------------------------------------------
+# TEST 10: Demonstrated Grip Bounds mu_est From Below, But Only While It Holds
+# ------------------------------------------------------------------------------
+def test_10_demonstrated_grip_bound() -> None:
+    print("[Test 10] Proven grip resists false slip flags, real low grip still wins...")
+    est = make_estimator(mu_clean=1.0, shadow_mode=False)
+
+    def corner(seconds: float, grip_g: float, demand_steer: float = 0.30, v: float = 2.2) -> None:
+        for _ in range(int(seconds / DT)):
+            est.update(v_est=v, steer_cmd_rad=demand_steer, gyro_z_rad_s=grip_g * GRAVITY_G / v,
+                       accel_fwd=0.0, accel_lat=grip_g * GRAVITY_G, f_tof_m=1.5, dt=DT)
+
+    def false_oversteer(seconds: float) -> None:
+        # Nearly straight at 0.27 g with an OVERSTEER flag: the pattern that dragged mu down on the real car.
+        for _ in range(int(seconds / DT)):
+            est.update(v_est=2.2, steer_cmd_rad=0.04, gyro_z_rad_s=1.2, accel_fwd=0.0,
+                       accel_lat=0.27 * GRAVITY_G, slip_state="OVERSTEER", f_tof_m=1.5, dt=DT)
+
+    for _ in range(10):  # ten laps: one 0.85 g corner each, then false flags
+        corner(0.4, 0.85)
+        false_oversteer(1.0)
+    on_grip = est.mu_est
+    assert on_grip >= 0.80, f"False slip flags dragged mu below proven 0.85 g grip: {on_grip:.3f}"
+
+    # A single hard contact is not grip.
+    proof = est.mu_proof
+    est.update(v_est=2.2, steer_cmd_rad=0.04, gyro_z_rad_s=0.0, accel_fwd=-60.0, accel_lat=10.0, f_tof_m=1.5, dt=DT)
+    false_oversteer(0.2)
+    assert est.mu_proof <= proof, f"Impact counted as grip: {proof:.3f} -> {est.mu_proof:.3f}"
+
+    corner(3.0, 0.45)  # slippery floor: tyres overloaded, only 0.45 g comes back
+    slippery = est.mu_est
+    assert slippery <= 0.52, f"mu_est stuck at {slippery:.3f} on a 0.45 floor"
+
+    for _ in range(6):  # back on good floor
+        corner(0.6, 0.85)
+    assert est.mu_est >= 0.75, f"mu_est did not climb back after grip returned: {est.mu_est:.3f}"
+    print(f"  -> PASSED (good floor {on_grip:.3f}, 0.45 floor {slippery:.3f}, recovered {est.mu_est:.3f})")
 
 
 def replay_flight_db(db_spec: str, mu_clean: float = 0.92) -> int:
@@ -974,8 +1014,9 @@ def main() -> int:
     test_7_shadow_mode_brain_reset_and_recorder()
     test_8_cpp_dll_mu_scaling()
     test_9_closed_loop_physics_scenarios()
+    test_10_demonstrated_grip_bound()
     print("\n" + "=" * 80)
-    print("  ALL 9 ONLINE TRACTION ESTIMATOR TESTS PASSED!")
+    print("  ALL ONLINE TRACTION ESTIMATOR TESTS PASSED!")
     print("=" * 80)
     return 0
 

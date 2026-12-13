@@ -92,13 +92,17 @@ PLANNER_HZ: float = PI_LOOP_HZ                 # ToF scan processing & trajector
 
 # Realistic Hardware Latency & Lookahead Compensation (Time-Based)
 TOF_LATENCY_S: float = 0.01667          # 16.67 ms (nominal 1 frame @ 60 Hz ToF integration & transport delay)
-ACTUATOR_LATENCY_S: float = 0.00800     # 8.0 ms (UART transmission + servo physical response lag)
-TOTAL_LATENCY_S: float = TOF_LATENCY_S + ACTUATOR_LATENCY_S  # 24.67 ms total latency
+# Steering command -> chassis turning takes ~80-85 ms on the car (2026-12-12 logs; reads as 100 ms in the .flog
+# because of sampling), mostly servo travel and tyre build-up. 50 ms is a deliberate
+# middle value: the yaw-rate projection is accurate that far, and 25-55 ms drove equally well in Webots.
+# Speed needs none here: braking lag is covered by WALL_BRAKE_LAG_S.
+ACTUATOR_LATENCY_S: float = 0.05000
+TOTAL_LATENCY_S: float = TOF_LATENCY_S + ACTUATOR_LATENCY_S  # 66.67 ms total latency
 
 # Discrete step counts at current DT (120 Hz in simulation = 8.333 ms):
 TOF_LATENCY_STEPS: int = max(1, int(round(TOF_LATENCY_S / DT)))        # 2 steps = 16.67 ms
-ACTUATOR_LATENCY_STEPS: int = max(1, int(round(ACTUATOR_LATENCY_S / DT))) # 1 step = 8.33 ms
-TOTAL_LATENCY_STEPS: int = TOF_LATENCY_STEPS + ACTUATOR_LATENCY_STEPS      # 3 steps = 25.0 ms
+ACTUATOR_LATENCY_STEPS: int = max(1, int(round(ACTUATOR_LATENCY_S / DT))) # 6 steps = 50 ms
+TOTAL_LATENCY_STEPS: int = TOF_LATENCY_STEPS + ACTUATOR_LATENCY_STEPS      # 8 steps = 66.7 ms
 
 # 3.3 Sensor Device Names & Measurement Limits (16-Channel Front Rig: only_front_tofs.proto)
 TOF_SENSOR_NAMES: List[str] = [
@@ -342,14 +346,17 @@ TRACTION_EST_SHADOW_MODE: bool = os.environ.get("TRACTION_EST_SHADOW_MODE", "0")
 # Real car: start from 1.0 (clean tyres) and let the estimator lower it as the tyres get dusty. The Webots
 # simulator has constant grip and overrides this with SIM_TIRE_MU = 0.8 (vehicle_harness.py).
 TRACTION_EST_MU_CLEAN: float = TIRE_MU       # Starting grip estimate = vehicle_config.json tire_mu (drops on slip/dust, climbs on clean high-g cornering)
-TRACTION_EST_MU_MIN: float = 0.60            # Lower bound on dusty floor grip estimate
+TRACTION_EST_MU_MIN: float = 0.60            # Hard lower bound on the grip estimate (proven grip keeps it higher on good floors)
 TRACTION_EST_MU_MAX: float = 1.05            # Upper bound on clean tire grip estimate
 TRACTION_EST_MAX_DOWN_RATE: float = 0.32     # Max downward decay rate (mu/s) during confirmed saturation
-TRACTION_EST_MAX_UP_RATE: float = 0.06       # Max upward floor correction rate (mu/s) during clean high-g cornering
+TRACTION_EST_MAX_UP_RATE: float = 0.12       # Max upward correction rate (mu/s) after proven grip / clean high-g cornering
 TRACTION_EST_DOWN_CONFIRM_S: float = 0.083   # Continuous confirmed saturation duration before decay (~5 frames @ 60 Hz)
 TRACTION_EST_UP_CONFIRM_S: float = 0.067     # Continuous clean high-g duration before upward nudge (~4 frames @ 60 Hz)
 TRACTION_EST_DOWN_MARGIN: float = 0.03       # Deadband below mu_est before decaying
 TRACTION_EST_UP_MARGIN: float = 0.02         # Deadband above mu_est before nudging upward
+# Grip the tyres demonstrably held (planar g for 100 ms) bounds the estimate from below until the proof expires:
+TRACTION_EST_PROOF_FADE_RATE: float = 0.03   # Normal expiry of that proof (mu/s)
+TRACTION_EST_PROOF_BREAK_RATE: float = 0.60  # Expiry while overloaded tyres deliver clearly less than the proof (mu/s)
 
 
 # ==============================================================================

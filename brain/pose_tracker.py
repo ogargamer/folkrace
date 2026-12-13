@@ -160,11 +160,14 @@ class PoseTracker:
         steer_target: float,
         dt: float,
         is_reversing: bool = False,
+        yaw_rate: Optional[float] = None,
     ) -> Tuple[Tuple[float, float, float], float, float]:
         """
         Computes 3-step composite SE(2) lookahead projection in sensor frame F_sens:
           - Past Motion: step k-2 -> step k (ToF integration latency, ~16 ms)
-          - Future Motion: step k -> step k+1 (actuator execution lag, ~8 ms)
+          - Future Motion: over actuator_latency_s, until a new steering command takes effect.
+            Until then the car keeps turning at its present rate, so the measured yaw_rate
+            predicts it far better than the servo angle (which leads the chassis and ignores slip).
 
         Returns:
           ((dx_anchor, dy_anchor, delta_yaw_anchor), projected_v, projected_steer)
@@ -181,10 +184,12 @@ class PoseTracker:
         dx_past = cos_p * dx_w + sin_p * dy_w
         dy_past = -sin_p * dx_w + cos_p * dy_w
 
-        # 2. Future Motion via single-track bicycle model (time-based actuator latency)
+        # 2. Future Motion at the present yaw rate (bicycle model only when no gyro is given)
         v_k = v_current if is_reversing else max(0.0, v_current)
         dt_act = self.actuator_latency_s if hasattr(self, "actuator_latency_s") else (self.actuator_latency_steps * dt)
-        delta_yaw_future = (v_k / self.wheelbase) * math.tan(steer_current) * dt_act
+        if yaw_rate is None or not math.isfinite(yaw_rate):
+            yaw_rate = (v_k / self.wheelbase) * math.tan(steer_current)
+        delta_yaw_future = yaw_rate * dt_act
         yaw_future_mid = 0.5 * delta_yaw_future
         dx_future = -v_k * math.sin(yaw_future_mid) * dt_act
         dy_future =  v_k * math.cos(yaw_future_mid) * dt_act

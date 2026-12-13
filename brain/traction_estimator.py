@@ -18,6 +18,11 @@
       acceleration shortfall never triggers downward mu decay.
     - Hard freeze gates protect against wall rubs (f_tof < 0.25 m), shield
       swerves, recovery maneuvers, ramps/tilts, low speed, and steering flicks.
+    - Demonstrated grip bounds the estimate from below: planar acceleration the
+      tires held for PROOF_SUSTAIN_S proves mu was at least that much, so slip
+      flags raised well inside the grip limit cannot talk mu down. The proof
+      fades with time, and quickly while the tires are overloaded and deliver
+      less, so a genuinely slippery surface still pulls mu down.
     - Supports shadow mode (estimate + log without modifying planner mu).
 ================================================================================
 """
@@ -25,11 +30,14 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Optional
+from collections import deque
+from typing import Any, Deque, Dict, Optional, Tuple
 
 try:
     from .planner_config import (
         GRAVITY_G,
+        TRACTION_EST_PROOF_FADE_RATE,
+        TRACTION_EST_PROOF_BREAK_RATE,
         WHEELBASE,
         MAX_STEERING_RAD,
         TRACTION_EST_ENABLED,
@@ -47,6 +55,8 @@ try:
 except ImportError:
     from planner_config import (
         GRAVITY_G,
+        TRACTION_EST_PROOF_FADE_RATE,
+        TRACTION_EST_PROOF_BREAK_RATE,
         WHEELBASE,
         MAX_STEERING_RAD,
         TRACTION_EST_ENABLED,
@@ -89,6 +99,12 @@ OS_EXCESS_REL_FRAC = 0.40      # fallback oversteer relative threshold
 UP_MIN_STEER_RAD = 0.08        # min steering angle for upward floor correction
 UP_MIN_GYRO_RAD_S = 0.80       # min yaw rate for upward floor correction
 
+# Demonstrated-grip proof
+PROOF_SUSTAIN_S = 0.10         # planar g must be held this long; shorter peaks are bumps, not grip
+PROOF_IMPACT_MPS2 = 20.0       # raw planar accel beyond any tire: a contact, so blank the proof...
+PROOF_IMPACT_BLANK_S = 0.20    # ...until the filtered accel has settled again
+PROOF_BREAK_FRAC = 0.80        # overloaded tires delivering less than this share of the proof contradict it
+
 
 def _clamp(val: float, lo: float, hi: float) -> float:
     return lo if val < lo else (hi if val > hi else val)
@@ -118,6 +134,8 @@ class OnlineTractionEstimator:
         wheelbase_m: float = WHEELBASE,
         gravity_g: float = GRAVITY_G,
         max_steer_rad: float = MAX_STEERING_RAD,
+        proof_fade_rate: float = TRACTION_EST_PROOF_FADE_RATE,
+        proof_break_rate: float = TRACTION_EST_PROOF_BREAK_RATE,
     ):
         self.enabled: bool = bool(enabled)
         self.shadow_mode: bool = bool(shadow_mode)
@@ -136,6 +154,9 @@ class OnlineTractionEstimator:
         self.wheelbase_m: float = max(0.05, float(wheelbase_m))
         self.gravity_g: float = max(1.0, float(gravity_g))
         self.max_steer_rad: float = max(0.10, float(max_steer_rad))
+        self.proof_sustain_s: float = max(PROOF_SUSTAIN_S, self.up_confirm_s)
+        self.proof_fade_rate: float = max(0.0, float(proof_fade_rate))
+        self.proof_break_rate: float = max(0.0, float(proof_break_rate))
 
         self.reset()
 
@@ -154,12 +175,39 @@ class OnlineTractionEstimator:
         self._accel_init: bool = False
         self._sat_timer_s: float = 0.0
         self._up_timer_s: float = 0.0
+        self.mu_proof: float = 0.0  # 0 = nothing demonstrated yet
+        self._proof_run_s: float = 0.0
+        self._proof_window: Deque[Tuple[float, float]] = deque()  # (age marker, planar g)
+        self._impact_blank_s: float = 0.0
         self.sat_state: str = "NONE"
         self.frozen: bool = True
         self.freeze_reason: str = "init"
         self.updates_down: int = 0
         self.updates_up: int = 0
         self._last_telemetry: Dict[str, Any] = self.get_telemetry_dict()
+
+    def _clear_proof_window(self) -> None:
+        self._proof_window.clear()
+        self._proof_run_s = 0.0
+
+    def _update_proof(self, overloaded: bool, dt: float) -> None:
+        """Raises mu_proof to the planar g held for proof_sustain_s, otherwise fades it."""
+        g_now = self.a_planar / self.gravity_g
+        rate = self.proof_fade_rate
+        if overloaded and g_now < PROOF_BREAK_FRAC * self.mu_proof:
+            rate = self.proof_break_rate
+        self.mu_proof = max(0.0, self.mu_proof - rate * dt)
+
+        if self._impact_blank_s > 0.0:
+            self._clear_proof_window()
+            return
+        self._proof_run_s += dt
+        self._proof_window.append((self._proof_run_s, g_now))
+        while self._proof_window and self._proof_window[0][0] < self._proof_run_s - self.proof_sustain_s + 1e-9:
+            self._proof_window.popleft()
+        if self._proof_run_s >= self.proof_sustain_s:
+            held_g = min(g for _, g in self._proof_window)
+            self.mu_proof = max(self.mu_proof, min(held_g, self.mu_max))
 
     def get_telemetry_dict(self) -> Dict[str, Any]:
         """Returns compact telemetry dictionary for HUD, debug_recorder, and unit tests."""
@@ -169,6 +217,7 @@ class OnlineTractionEstimator:
             "mu_est": round(float(self.mu_est), 4),
             "mu_obs": round(float(self.mu_obs), 4),
             "mu_clean": round(float(self.mu_clean), 3),
+            "mu_proof": round(float(self.mu_proof), 4),
             "a_planar": round(float(self.a_planar), 3),
             "a_fwd_f": round(float(self.a_fwd_f), 3),
             "a_lat_f": round(float(self.a_lat_f), 3),
@@ -264,6 +313,10 @@ class OnlineTractionEstimator:
                 self.a_lat_f += alpha_a * (al - self.a_lat_f)
             self.a_planar = math.hypot(self.a_fwd_f, self.a_lat_f)
             self.mu_obs = _clamp(self.a_planar / self.gravity_g, self.mu_min, self.mu_max)
+            if math.hypot(af, al) > PROOF_IMPACT_MPS2:
+                self._impact_blank_s = PROOF_IMPACT_BLANK_S
+            else:
+                self._impact_blank_s = max(0.0, self._impact_blank_s - safe_dt)
 
         if not self.enabled:
             self._sat_timer_s = 0.0
@@ -303,6 +356,7 @@ class OnlineTractionEstimator:
             else:
                 self._sat_timer_s = 0.0
                 self._up_timer_s = 0.0
+            self._clear_proof_window()
             self.sat_state = "NONE"
             self.frozen = True
             self.freeze_reason = freeze_reason
@@ -338,10 +392,20 @@ class OnlineTractionEstimator:
             if us_deficit >= us_thresh:
                 is_understeer = True
 
-        # 7. Asymmetric Adaptation
+        # 7. Demonstrated grip: refresh, or let it fade / break
         plausible_accel = (self.a_planar >= MIN_PLANAR_ACCEL_MPS2)
+        demand_g = abs(v_val * self.omega_kin_lag) / self.gravity_g
+        overloaded = (is_oversteer or is_understeer) and plausible_accel and demand_g >= self.mu_proof
+        self._update_proof(overloaded, safe_dt)
+        mu_floor = max(self.mu_min, min(self.mu_proof, self.mu_max))
 
-        if (is_oversteer or is_understeer) and plausible_accel and (self.mu_obs < self.mu_est - self.down_margin):
+        # 8. Asymmetric Adaptation
+        if (
+            (is_oversteer or is_understeer)
+            and plausible_accel
+            and self.mu_est > mu_floor
+            and (self.mu_obs < self.mu_est - self.down_margin)
+        ):
             self.sat_state = "OVERSTEER" if is_oversteer else "UNDERSTEER"
             self._sat_timer_s += safe_dt
             self._up_timer_s = 0.0
@@ -351,8 +415,15 @@ class OnlineTractionEstimator:
                 max_drop = self.max_down_rate * safe_dt
                 step_drop = min(gap, min(raw_drop, max_drop))
                 if step_drop > 0.0:
-                    self.mu_est = _clamp(self.mu_est - step_drop, self.mu_min, self.mu_max)
+                    self.mu_est = _clamp(self.mu_est - step_drop, mu_floor, self.mu_max)
                     self.updates_down += 1
+        elif self.mu_est < mu_floor:
+            # More grip was demonstrated than we believe in: climb at the capped rate.
+            self.sat_state = "PROVEN_GRIP"
+            self._sat_timer_s = 0.0
+            self._up_timer_s = 0.0
+            self.mu_est = min(mu_floor, self.mu_est + self.max_up_rate * safe_dt)
+            self.updates_up += 1
         elif (
             (not is_oversteer)
             and (not is_understeer)

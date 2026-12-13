@@ -737,6 +737,7 @@ class AutonomousBrain:
             steer_target=self.cached_target_steer,
             dt=dt,
             is_reversing=is_reversing,
+            yaw_rate=gyro_z_rad_s,
         )
 
         # 5. Gap Scouting from Projected Anchor
