@@ -160,6 +160,26 @@ if hasattr(_lib, "costmap_set_track_flow"):
     ]
     _lib.costmap_set_track_flow.restype = None
 
+# Missing in libraries built before path_scout.hpp existed
+HAS_PATH_SCOUT: bool = hasattr(_lib, "costmap_path_scout_plan")
+if HAS_PATH_SCOUT:
+    _c_float_p = ctypes.POINTER(ctypes.c_float)
+    _lib.costmap_path_scout_set_params.argtypes = [ctypes.c_void_p, _c_float_p, ctypes.c_int]
+    _lib.costmap_path_scout_set_params.restype = ctypes.c_int
+    _lib.costmap_path_scout_reset.argtypes = [ctypes.c_void_p]
+    _lib.costmap_path_scout_reset.restype = None
+    _lib.costmap_path_scout_set_target.argtypes = [ctypes.c_void_p] + [ctypes.c_float] * 5
+    _lib.costmap_path_scout_set_target.restype = None
+    _lib.costmap_path_scout_plan.argtypes = [
+        ctypes.c_void_p,
+        _c_float_p,                      # ranges_16
+        _c_float_p,                      # anchor x, y, yaw; pose x, y, yaw; speed, steer, mu, wheelbase, max steer
+        ctypes.c_float,                  # dt
+        ctypes.POINTER(ctypes.c_uint8),  # custom_hazard_mask (optional)
+        _c_float_p, _c_float_p, _c_float_p, _c_float_p,  # out x, y, aperture, clear
+    ]
+    _lib.costmap_path_scout_plan.restype = ctypes.c_int
+
 # Standard sensor names order matching C++ array and only_front_tofs.proto
 SENSOR_NAMES = [
     # Front-Left (0..7)
@@ -240,6 +260,7 @@ class CppSmartHybridCostmap:
         self._out_targets_y = (ctypes.c_float * 4)()
         self._out_targets_ap = (ctypes.c_float * 4)()
         self._out_targets_clear = (ctypes.c_float * 4)()
+        self._path_scout_in = (ctypes.c_float * 11)()
         self._perf_buf = (ctypes.c_float * 6)()
         self.last_perf = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
@@ -281,6 +302,49 @@ class CppSmartHybridCostmap:
                 ctypes.c_float(float(flow_gap_bias)),
                 ctypes.c_float(float(flow_signal_dir)),
             )
+
+    def set_path_scout_params(self, values: List[float]) -> bool:
+        """Weights in the order of PATH_SCOUT_PARAMS. False when this library has no path scout."""
+        if not HAS_PATH_SCOUT:
+            return False
+        return bool(_lib.costmap_path_scout_set_params(self._handle, (ctypes.c_float * len(values))(*values), len(values)))
+
+    def reset_path_scout(self) -> None:
+        if HAS_PATH_SCOUT:
+            _lib.costmap_path_scout_reset(self._handle)
+
+    def set_path_scout_target(self, x: float, y: float, pose: Tuple[float, float, float]) -> None:
+        """Tells the path scout that another target than its own was driven (body frame)."""
+        if HAS_PATH_SCOUT:
+            _lib.costmap_path_scout_set_target(self._handle, x, y, *pose)
+
+    def scout_path_native(
+        self,
+        anchor: Tuple[float, float, float],
+        pose: Tuple[float, float, float],
+        speed: float,
+        steer: float,
+        mu: float,
+        wheelbase: float,
+        max_steer: float,
+        dt: float,
+        hazard_mask: Optional[np.ndarray] = None,
+    ) -> List[Tuple[float, float, float, bool]]:
+        """The path scout's target [(x, y, aperture, clear)], plus an emergency alternative if there is one."""
+        haz_ptr = None
+        if hazard_mask is not None and hazard_mask is not self.hazard_mask:
+            haz_c = np.ascontiguousarray(hazard_mask, dtype=np.uint8)
+            haz_ptr = _ptr(haz_c, ctypes.c_uint8)
+        self._path_scout_in[:] = (*anchor, *pose, speed, steer, mu, wheelbase, max_steer)
+        n = _lib.costmap_path_scout_plan(
+            self._handle, self.raw_ranges_c, self._path_scout_in, dt, haz_ptr,
+            self._out_targets_x, self._out_targets_y, self._out_targets_ap, self._out_targets_clear,
+        )
+        return [
+            (float(self._out_targets_x[i]), float(self._out_targets_y[i]),
+             float(self._out_targets_ap[i]), bool(self._out_targets_clear[i] > 0.5))
+            for i in range(n)
+        ]
 
     def get_blind_mask(self) -> np.ndarray:
         """Cells inside an offline sensor's cone that no live sensor observed (1 = blind)."""

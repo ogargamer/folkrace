@@ -409,6 +409,8 @@ class CppCurvilinearSLMPC:
         self.nu = 2
         self._last_winner = 0
         self._active_target: Optional[Tuple[float, float]] = None
+        # True: the first target is the line to drive, the second only a way out when that line is blocked
+        self.single_line: bool = False
         self._last_alt_target: Optional[Tuple[float, float]] = None
 
         # Preallocated ctypes outputs
@@ -776,6 +778,19 @@ class CppCurvilinearSLMPC:
 
         return None, None
 
+    @property
+    def _shield_arbitrates(self) -> bool:
+        return bool(self.shield_alt_arbitration) and self.shield_mode != 0 and _lib is not None
+
+    @staticmethod
+    def _shield_severity(handle) -> int:
+        """How badly the shield had to intervene on this solver's line (3 = every way forward is blocked)."""
+        if hasattr(_lib, "sl_mpc_get_shield_severity"):
+            return int(_lib.sl_mpc_get_shield_severity(handle))
+        if hasattr(_lib, "sl_mpc_get_shield_active"):
+            return int(_lib.sl_mpc_get_shield_active(handle))
+        return 0
+
     def plan(
         self,
         xg: float,
@@ -815,7 +830,7 @@ class CppCurvilinearSLMPC:
         alt_target = targets[1] if len(targets) >= 2 else None
 
         # Associate incoming stateless candidates with tracked active target
-        if self._active_target is not None and len(targets) >= 2:
+        if self._active_target is not None and len(targets) >= 2 and not self.single_line:
             act_x, act_y = self._active_target
             d0 = math.hypot(targets[0][0] - act_x, targets[0][1] - act_y)
             d1 = math.hypot(targets[1][0] - act_x, targets[1][1] - act_y)
@@ -965,6 +980,9 @@ class CppCurvilinearSLMPC:
                 else:
                     has_challenger = False
 
+                if self.single_line and status_prim == 0 and not (self._shield_arbitrates and self._shield_severity(self._handle) >= 3):
+                    has_challenger = False
+
                 if has_challenger:
                     if hasattr(_lib, "sl_mpc_reset"):
                         if (
@@ -1025,13 +1043,9 @@ class CppCurvilinearSLMPC:
             alt_ok = (status_alt == 0)
             sev_prim = 0
             sev_alt = 0
-            if self.shield_alt_arbitration and self.shield_mode != 0 and _lib is not None:
-                if hasattr(_lib, "sl_mpc_get_shield_severity"):
-                    sev_prim = int(_lib.sl_mpc_get_shield_severity(self._handle))
-                    sev_alt = int(_lib.sl_mpc_get_shield_severity(self._handle_alt))
-                elif hasattr(_lib, "sl_mpc_get_shield_active"):
-                    sev_prim = int(_lib.sl_mpc_get_shield_active(self._handle))
-                    sev_alt = int(_lib.sl_mpc_get_shield_active(self._handle_alt))
+            if self._shield_arbitrates:
+                sev_prim = self._shield_severity(self._handle)
+                sev_alt = self._shield_severity(self._handle_alt)
             if not primary_ok and alt_ok:
                 # Primary line blocked/infeasible, challenger clear: immediate safety switch
                 winner = 1
@@ -1043,6 +1057,8 @@ class CppCurvilinearSLMPC:
                 winner = 1
             elif self.shield_alt_arbitration and sev_alt >= 3 and sev_prim < sev_alt:
                 # Challenger is ALL_BLOCKED_REVERSE while Primary has a forward path
+                winner = 0
+            elif self.single_line:
                 winner = 0
             elif is_clear_alt and not is_clear_prim:
                 # Challenger reaches unobstructed open horizon while primary terminates in an obstacle:

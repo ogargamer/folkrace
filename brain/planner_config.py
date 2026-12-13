@@ -176,6 +176,29 @@ SCOUT_OBS_WIDTH_M: float = 0.22        # Effective obstacle width (m) for angula
 SCOUT_STRAIGHT_PEN_K: float = 2.50     # Base straight obstacle penalty scaling factor
 SCOUT_STRAIGHT_EXP_K: float = 1.50     # Exponential curvature factor peaking at dead center (0 deg)
 
+# 4.4 Path Scout (default; the settings above belong to the ray scout it replaced, plus its primary/challenger duel)
+USE_PATH_SCOUT: int = 1                # 1 = one continuous target from drivable curves, 0 = ray scout
+PATH_SCOUT_PARAMS: Dict[str, float] = {  # gene name -> default, same order as PathScoutParam in path_scout.hpp
+    "path_w_depth": 13.077,            # Free distance in the target direction
+    "path_depth_exp": 0.537,           # Extra growth of that term beyond path_depth_thresh_m
+    "path_depth_thresh_m": 0.821,
+    "path_w_open": 5.572,              # Smooth bonus for directions open further than path_open_at_m
+    "path_open_at_m": 1.982,
+    "path_w_side": 2.364,              # Towards the side with more room
+    "path_w_center": 2.284,            # Towards the middle of an opening
+    "path_w_straight": 0.738,          # Against large heading changes
+    "path_w_steer": 0.0,               # Against leaving the present steering direction while the way ahead is open
+    "path_memory_s": 0.003,            # How long old heading scores linger (0 = only the newest frame)
+    "path_w_hold": 0.0,                # Stickiness: bonus for the target driven so far
+    "path_peak_width": 0.944,          # Averages the target over headings scoring nearly as high
+    "path_w_length": 2.534,            # Longer drivable curves
+    "path_w_grip": 0.0,                # Against curves beyond the grip at the present speed
+    "path_w_last_path": 2.926,         # Stickiness: against curves away from the last planned path
+    "path_block_width_m": 0.306,       # Assumed width of an obstacle straight ahead
+    "path_block_penalty": 0.507,       # Against driving at it
+    "path_block_exp": 2.488,
+}
+
 
 # ==============================================================================
 # 5. CURVILINEAR SLACK-CONSTRAINED SL-MPC (OSQP / C++ NATIVE)
@@ -430,6 +453,7 @@ def _apply_best_genome_overrides() -> None:
         "scout_obs_width_m": ("SCOUT_OBS_WIDTH_M", float),
         "scout_straight_pen_k": ("SCOUT_STRAIGHT_PEN_K", float),
         "scout_straight_exp_k": ("SCOUT_STRAIGHT_EXP_K", float),
+        "use_path_scout": ("USE_PATH_SCOUT", int),
         "mpc_max_iter": ("MPC_MAX_ITER", int),
         "horizon_N": ("MPC_HORIZON_N", int),
         "dt": ("MPC_DT", float),
@@ -492,6 +516,10 @@ def _apply_best_genome_overrides() -> None:
     for gene_key, (const_name, cast) in mapping.items():
         if gene_key in genes:
             g[const_name] = cast(genes[gene_key])
+
+    for gene_key in PATH_SCOUT_PARAMS:
+        if gene_key in genes:
+            PATH_SCOUT_PARAMS[gene_key] = float(genes[gene_key])
 
     # Keep alias constants synchronized
     g["MPC_ALT_MIN_SEPARATION_M"] = g["ALT_MIN_SEPARATION_M"]

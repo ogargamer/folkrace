@@ -5,6 +5,7 @@
 #include <cstring>
 #include <vector>
 
+#include "path_scout.hpp"
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #define COSTMAP_API __declspec(dllexport)
@@ -142,6 +143,8 @@ public:
     float ox, oy, cos_az, sin_az, col0, row0, dcol, drow;
   };
   PrecomputedRay pod_rays[180];
+
+  PathScout path_scout;
 
   SmartHybridCostmapFront(float x_min_ = -1.25f, float x_max_ = 1.25f,
                           float y_min_ = 0.0f, float y_max_ = 2.60f,
@@ -575,6 +578,49 @@ public:
     bool is_clear;
   };
 
+  // Room on the left minus room on the right (> 0: more room on the left)
+  float side_balance(const float *ranges_16) const {
+    float side_diff = 0.0f;
+    if (ranges_16) {
+      // Cone-normalized smooth x_end clearance deficit (SmD_Cone):
+      // Each valid beam's hit lateral offset x_end = x0 + r * cos(heading) is
+      // smoothly weighted by tanh(x_end / (0.04 + 0.06 * r)), matching the
+      // 11.25 deg ToF beam lateral spread + pod offset.
+      // - C-infinity smooth (zero step jumps across x=0 crossover)
+      // - Fixed symmetric denominator (zero l_cnt/r_cnt gain spikes)
+      // - Exact 0.000 mirror symmetry and offline <= 0.0 sensor immunity
+      // - Fixes 12.0 deg cross-pod close-range sign inversion (L1/R1 < 0.68m,
+      //   L2/R2 < 0.21m) while preserving full 2.40m 90-deg corner depth.
+      float signed_def = 0.0f;
+      float sum_r = 0.0f;
+      int n_valid = 0;
+      for (int k = 0; k < 16; ++k) {
+        float rk = ranges_16[k];
+        if (rk <= 0.0f || std::isnan(rk))
+          continue;
+        // Mirror partner offline: skip this beam too, otherwise the surviving
+        // side dominates the balance and pushes the car toward the blind side.
+        float rk_mirror = ranges_16[(k + 8) & 15];
+        if (rk_mirror <= 0.0f || std::isnan(rk_mirror))
+          continue;
+        float max_rk = SENSOR_RIG[k].max_range;
+        float rc = std::min(max_rk, std::max(SENSOR_RIG[k].min_range, rk));
+        float x_end = SENSOR_RIG[k].x0 + rc * sensor_cos[k];
+        float sigma_x = 0.04f + 0.06f * rc;
+        float s = std::tanh(x_end / sigma_x);
+        signed_def += s * (max_rk - rc);
+        sum_r += rc;
+        n_valid++;
+      }
+      if (n_valid > 0) {
+        float diff_m = signed_def / (0.5f * static_cast<float>(n_valid));
+        float mean_r = sum_r / static_cast<float>(n_valid);
+        side_diff = diff_m / std::max(0.25f, mean_r);
+      }
+    }
+    return side_diff;
+  }
+
   int scout_gaps(const float *ranges_16, float max_lookahead_m,
                  float steer_current, float w_gap_distance, float w_gap_width,
                  float w_align_steer, float w_align_straight,
@@ -820,44 +866,7 @@ public:
       }
     }
 
-    float side_diff = 0.0f;
-    if (ranges_16) {
-      // Cone-normalized smooth x_end clearance deficit (SmD_Cone):
-      // Each valid beam's hit lateral offset x_end = x0 + r * cos(heading) is
-      // smoothly weighted by tanh(x_end / (0.04 + 0.06 * r)), matching the
-      // 11.25 deg ToF beam lateral spread + pod offset.
-      // - C-infinity smooth (zero step jumps across x=0 crossover)
-      // - Fixed symmetric denominator (zero l_cnt/r_cnt gain spikes)
-      // - Exact 0.000 mirror symmetry and offline <= 0.0 sensor immunity
-      // - Fixes 12.0 deg cross-pod close-range sign inversion (L1/R1 < 0.68m,
-      //   L2/R2 < 0.21m) while preserving full 2.40m 90-deg corner depth.
-      float signed_def = 0.0f;
-      float sum_r = 0.0f;
-      int n_valid = 0;
-      for (int k = 0; k < 16; ++k) {
-        float rk = ranges_16[k];
-        if (rk <= 0.0f || std::isnan(rk))
-          continue;
-        // Mirror partner offline: skip this beam too, otherwise the surviving
-        // side dominates the balance and pushes the car toward the blind side.
-        float rk_mirror = ranges_16[(k + 8) & 15];
-        if (rk_mirror <= 0.0f || std::isnan(rk_mirror))
-          continue;
-        float max_rk = SENSOR_RIG[k].max_range;
-        float rc = std::min(max_rk, std::max(SENSOR_RIG[k].min_range, rk));
-        float x_end = SENSOR_RIG[k].x0 + rc * sensor_cos[k];
-        float sigma_x = 0.04f + 0.06f * rc;
-        float s = std::tanh(x_end / sigma_x);
-        signed_def += s * (max_rk - rc);
-        sum_r += rc;
-        n_valid++;
-      }
-      if (n_valid > 0) {
-        float diff_m = signed_def / (0.5f * static_cast<float>(n_valid));
-        float mean_r = sum_r / static_cast<float>(n_valid);
-        side_diff = diff_m / std::max(0.25f, mean_r);
-      }
-    }
+    float side_diff = side_balance(ranges_16);
 
     float w_straight = w_align_straight;
     float straight_block_penalty = 0.0f;
@@ -1182,6 +1191,58 @@ COSTMAP_API int costmap_scout_gaps_projected(
       scout_straight_exp_k, out_targets_x, out_targets_y, out_targets_aperture,
       max_targets, custom_hazard_mask, out_targets_clear, anchor_x, anchor_y,
       anchor_yaw);
+}
+
+COSTMAP_API int costmap_path_scout_set_params(void *handle, const float *params,
+                                              int count) {
+  if (!handle || !params || count != PS_COUNT)
+    return 0;
+  auto *cm = static_cast<SmartHybridCostmapFront *>(handle);
+  std::copy(params, params + count, cm->path_scout.params);
+  cm->path_scout.reset();
+  return 1;
+}
+
+COSTMAP_API void costmap_path_scout_reset(void *handle) {
+  if (handle)
+    static_cast<SmartHybridCostmapFront *>(handle)->path_scout.reset();
+}
+
+COSTMAP_API void costmap_path_scout_set_target(void *handle, float x, float y,
+                                               float pose_x, float pose_y,
+                                               float pose_yaw) {
+  if (handle)
+    static_cast<SmartHybridCostmapFront *>(handle)->path_scout.set_target(
+        x, y, pose_x, pose_y, pose_yaw);
+}
+
+// inputs_11: anchor x, y, yaw; pose x, y, yaw; speed, steer, mu, wheelbase, max steer
+COSTMAP_API int costmap_path_scout_plan(
+    void *handle, const float *ranges_16, const float *inputs_11, float dt,
+    const uint8_t *custom_hazard_mask, float *out_targets_x,
+    float *out_targets_y, float *out_targets_aperture,
+    float *out_targets_clear) {
+  if (!handle || !inputs_11 || !out_targets_x || !out_targets_y ||
+      !out_targets_aperture || !out_targets_clear)
+    return 0;
+  auto *cm = static_cast<SmartHybridCostmapFront *>(handle);
+  const float *v = inputs_11;
+  PathScoutGrid grid = {custom_hazard_mask ? custom_hazard_mask
+                                           : cm->hazard_mask.data(),
+                        cm->blind_active ? cm->blind_mask.data() : nullptr,
+                        cm->width, cm->height, cm->x_min, cm->y_min, cm->res};
+  PathScoutInput in = {v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], dt,
+                       cm->side_balance(ranges_16),
+                       cm->flow_gap_bias * cm->flow_signal_dir, v[9], v[10]};
+  PathScoutTarget found[2];
+  int n = cm->path_scout.plan(grid, in, found);
+  for (int i = 0; i < n; ++i) {
+    out_targets_x[i] = found[i].x;
+    out_targets_y[i] = found[i].y;
+    out_targets_aperture[i] = found[i].aperture;
+    out_targets_clear[i] = found[i].clear ? 1.0f : 0.0f;
+  }
+  return n;
 }
 
 COSTMAP_API int costmap_probe_path(void *handle, const float *xs,

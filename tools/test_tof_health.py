@@ -6,6 +6,7 @@ ToF sensor-loss tests (brain level, no hardware):
   3. Health monitor: speed caps (both front 0, one front 2.5x, side 2.0x), side hold, front never holds
   4. Health monitor: a side sensor that looks blind is treated as offline, and is released when it sees again
   5. Brain: the speed caps hold end to end, and a healthy rig is not limited
+  6. Path scout: steady target under noise, blind space, bad input, ray scout when switched off or not built
 """
 
 import math
@@ -18,8 +19,10 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+import brain.cpp_smart_hybrid_costmap as costmap_module
 from brain.autonomous_brain import AutonomousBrain
 from brain.cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
+from brain.planner_config import PATH_SCOUT_PARAMS, WHEELBASE, MAX_STEERING_RAD
 from brain.tof_gap_scout import ToFGapScout, FRONT_TOF_SENSOR_RIG
 from brain.tof_health import ToFHealthMonitor, SENSOR_SLOTS
 
@@ -223,6 +226,55 @@ def test_brain_speed_caps():
     print(f"  -> PASSED (healthy {cmd_ok:.2f}, side {cmd_side:.2f}, front {cmd_front:.2f}, both {cmd_both:.2f} m/s)")
 
 
+def _path_scout(cm, ranges, speed=1.5, anchor_x=0.0):
+    cm.process_tof_frame(dict(zip(SENSOR_NAMES, ranges)))
+    return cm.scout_path_native(
+        anchor=(anchor_x, 0.10, 0.0), pose=(0.0, 0.0, 0.0), speed=speed, steer=0.0, mu=0.80,
+        wheelbase=WHEELBASE, max_steer=MAX_STEERING_RAD, dt=DT,
+    )
+
+
+def test_path_scout():
+    print("\n[Test 6] Path scout...")
+    cm = CppSmartHybridCostmap()
+    assert cm.set_path_scout_params(list(PATH_SCOUT_PARAMS.values())), "weights do not match PathScoutParam in path_scout.hpp"
+    assert not cm.set_path_scout_params([1.0]), "a wrong number of weights must be refused"
+
+    # Two equally good openings left and right of a block: noise must not throw the target from one to the other
+    rng = np.random.default_rng(0)
+    fork = [1.6 if abs(math.degrees(s[3]) - 90.0) > 20.0 else 0.7 for s in FRONT_TOF_SENSOR_RIG]
+    bearings = []
+    for _ in range(120):
+        t = _path_scout(cm, [r * (1.0 + rng.normal(0.0, 0.02)) for r in fork])
+        assert t and all(math.isfinite(v) for v in t[0][:3]), t
+        bearings.append(math.degrees(math.atan2(t[0][0], t[0][1])))
+    flips = int((np.abs(np.diff(bearings[5:])) > 25.0).sum())
+    assert flips <= 2, f"{flips} target flips in {len(bearings)} frames of a symmetric fork"
+
+    cm.reset_path_scout()
+    dead = _path_scout(cm, rig(1.2, s2=0.0))
+    assert dead and all(math.hypot(t[0], t[1]) < 1.75 for t in dead), f"target deep in blind space: {dead}"
+    assert _path_scout(cm, rig(1.2), speed=float("nan")) == [], "bad input must give no target"
+    again = _path_scout(cm, rig(1.2))
+    assert again and math.isfinite(again[0][0]), "bad input must not poison the next frame"
+
+    _, on = _run_brain(rig(2.40))
+    assert on.gap_scout.use_path_scout and on.planner.single_line
+    genes = {"v_cruise_min": VMIN, "use_path_scout": 0}
+    off = AutonomousBrain(genes=genes)
+    assert not off.gap_scout.use_path_scout and not off.planner.single_line
+    costmap_module.HAS_PATH_SCOUT = False
+    try:
+        old_lib = AutonomousBrain(genes={"v_cruise_min": VMIN})
+        assert not old_lib.gap_scout.use_path_scout and not old_lib.planner.single_line
+        old_lib.reset((0.0, 0.0, 0.0))
+        cmd, _, _ = old_lib.step(rig(2.40), 1.0, 0.0, 0.0, DT, 0.0)
+        assert cmd > 0.0
+    finally:
+        costmap_module.HAS_PATH_SCOUT = True
+    print(f"  -> PASSED ({flips} flips on a symmetric fork)")
+
+
 if __name__ == "__main__":
     test_blind_mask()
     test_scout_respects_blind_space()
@@ -230,4 +282,5 @@ if __name__ == "__main__":
     test_front_fill_follows_wall()
     test_monitor_suspect_side()
     test_brain_speed_caps()
+    test_path_scout()
     print("\nAll ToF health tests passed.")

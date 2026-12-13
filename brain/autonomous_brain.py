@@ -88,6 +88,8 @@ try:
         MPC_MAX_ITER,
         COSTMAP_PERSISTENCE_FRAMES,
         GAP_USE_TRUE_APERTURE,
+        USE_PATH_SCOUT,
+        PATH_SCOUT_PARAMS,
         WEIGHT_GAP_CENTER,
         SCOUT_OBS_WIDTH_M,
         SCOUT_STRAIGHT_PEN_K,
@@ -165,6 +167,8 @@ except ImportError:
         MPC_MAX_ITER,
         COSTMAP_PERSISTENCE_FRAMES,
         GAP_USE_TRUE_APERTURE,
+        USE_PATH_SCOUT,
+        PATH_SCOUT_PARAMS,
         WEIGHT_GAP_CENTER,
         SCOUT_OBS_WIDTH_M,
         SCOUT_STRAIGHT_PEN_K,
@@ -332,6 +336,16 @@ class AutonomousBrain:
             elif self.traction_estimator.enabled and not self.traction_estimator.shadow_mode:
                 self.set_dynamic_mu(self.traction_estimator.mu_est)
 
+    def _configure_path_scout(self, genes: Dict[str, Any]) -> bool:
+        """Pushes the path scout weights to the native library. False = drive with the ray scout."""
+        if not int(genes.get("use_path_scout", USE_PATH_SCOUT)):
+            return False
+        weights = [float(genes.get(name, default)) for name, default in PATH_SCOUT_PARAMS.items()]
+        if self.costmap.set_path_scout_params(weights):
+            return True
+        print("[AutonomousBrain] Native library has no path scout, using the ray scout. Rebuild it (2_pi4/build_so.sh).", flush=True)
+        return False
+
     def configure(self, genes: Dict[str, Any]) -> None:
         """Applies dynamic tuning parameters or genome weights."""
         if not genes:
@@ -400,6 +414,7 @@ class AutonomousBrain:
             scout_straight_pen_k=float(genes.get("scout_straight_pen_k", SCOUT_STRAIGHT_PEN_K)),
             scout_straight_exp_k=float(genes.get("scout_straight_exp_k", SCOUT_STRAIGHT_EXP_K)),
             w_gap_clear=float(genes.get("w_gap_clear", genes.get("alt_lookahead_depth_weight", 3.00))),
+            use_path_scout=self._configure_path_scout(genes),
         )
 
         self.shield_rev_confirm_frames = max(
@@ -460,6 +475,7 @@ class AutonomousBrain:
             shield_alt_arbitration=int(_sh_alt_arb),
         )
         self.planner.costmap = self.costmap
+        self.planner.single_line = self.gap_scout.use_path_scout
 
         rec_steer = min(self.max_steer_rad, float(genes.get("recovery_steer_angle_rad", RECOVERY_STEER_ANGLE_RAD)))
         r_min_turn = WHEELBASE / max(0.01, math.tan(abs(rec_steer)))
@@ -567,6 +583,7 @@ class AutonomousBrain:
     def reset(self, start_pose: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> None:
         """Resets all internal filters, costmap, pose tracker, and recovery state machines."""
         self.costmap.clear()
+        self.costmap.reset_path_scout()
         self.pose_tracker.reset(start_pose[0], start_pose[1], start_pose[2])
         self.recovery_manager.reset()
         self.watchdog.reset(seed_pose=start_pose)
@@ -742,6 +759,7 @@ class AutonomousBrain:
 
         # 5. Gap Scouting from Projected Anchor
         t_scout_0 = time.perf_counter()
+        pose = (self.pose_tracker.x, self.pose_tracker.y, self.pose_tracker.yaw)
         xg, yg, width, theta_g = self.gap_scout.scout_gap(
             tof_readings=clean_tofs,
             hazard_mask=hazard_mask,
@@ -752,6 +770,10 @@ class AutonomousBrain:
             anchor_x=dx_3,
             anchor_y=dy_3,
             anchor_yaw=delta_yaw_3,
+            pose=pose,
+            speed=v_est,
+            mu=self.mu_val,
+            max_steer_rad=self.max_steer_rad,
         )
         t_scout_ms = (time.perf_counter() - t_scout_0) * 1000.0
         self.last_gap_info = (xg, yg, width, theta_g)
@@ -776,6 +798,9 @@ class AutonomousBrain:
         )
         t_plan_ms = (time.perf_counter() - t_plan_0) * 1000.0
         self.last_plan_res = plan_res
+        if self.planner.single_line and plan_res.get("winner_id") == 1:
+            x_alt, y_alt = self.gap_scout.last_targets[1][:2]
+            self.costmap.set_path_scout_target(x_alt, y_alt, pose)
 
         raw_target_steer = float(plan_res.get("cmd_steer_rad", 0.0))
         raw_target_speed = float(plan_res.get("cmd_speed_mps", self.v_cruise_min))

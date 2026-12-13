@@ -10,6 +10,8 @@
   2. MULTI-TARGET DISCOVERY:
      Finds the top local maxima (distinct furthest clear targets) so the vehicle
      is not stuck to a single centerline point.
+  (Both describe the ray scout, now the fallback. By default scout_gap() returns the
+  single continuous target of the path scout, see cpp/path_scout.hpp.)
   3. APERTURE & HEADING ESTIMATION:
      Provides primary target (xg, yg, width, theta) plus alternative targets
      so the trajectory planners evaluate candidates toward multiple openings.
@@ -45,6 +47,9 @@ try:
         SCOUT_OBS_WIDTH_M,
         SCOUT_STRAIGHT_PEN_K,
         SCOUT_STRAIGHT_EXP_K,
+        WHEELBASE,
+        MAX_STEERING_RAD,
+        DT_PLANNER,
     )
 except ImportError:
     from planner_config import (
@@ -71,6 +76,9 @@ except ImportError:
         SCOUT_OBS_WIDTH_M,
         SCOUT_STRAIGHT_PEN_K,
         SCOUT_STRAIGHT_EXP_K,
+        WHEELBASE,
+        MAX_STEERING_RAD,
+        DT_PLANNER,
     )
 
 # 16-Channel Physical ToF Sensor Mounting Poses
@@ -147,8 +155,10 @@ class ToFGapScout:
         scout_straight_exp_k: float = SCOUT_STRAIGHT_EXP_K,
         ray_origin_offset_m: float = 0.0575,
         w_gap_clear: float = 3.00,
+        use_path_scout: bool = False,
         **kwargs,
     ):
+        self.use_path_scout = bool(use_path_scout)
         self.w_gap_distance = float(w_gap_distance)
         self.w_gap_width = float(w_gap_width)
         self.w_align_steer = float(w_align_steer)
@@ -183,22 +193,32 @@ class ToFGapScout:
         anchor_x: float = 0.0,
         anchor_y: float = 0.0,
         anchor_yaw: float = 0.0,
+        pose: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        speed: float = 0.0,
+        mu: float = 0.80,
+        max_steer_rad: float = MAX_STEERING_RAD,
     ) -> Tuple[float, float, float, float]:
         """
         Returns primary (x_g, y_g, aperture_width_m, recovery_heading_rad).
         Also stores multi-target options in self.last_targets: [(xg, yg, score), ...].
         """
-        targets = self.find_furthest_targets(
-            tof_readings=tof_readings,
-            hazard_mask=hazard_mask,
-            costmap_obj=costmap_obj,
-            max_lookahead_m=target_lookahead_m,
-            top_k=2,
-            steer_current=steer_current,
-            anchor_x=anchor_x,
-            anchor_y=anchor_y,
-            anchor_yaw=anchor_yaw,
-        )
+        if self.use_path_scout:
+            targets = costmap_obj.scout_path_native(
+                anchor=(anchor_x, anchor_y, anchor_yaw), pose=pose, speed=speed, steer=steer_current,
+                mu=mu, wheelbase=WHEELBASE, max_steer=max_steer_rad, dt=DT_PLANNER, hazard_mask=hazard_mask,
+            ) or [(anchor_x, anchor_y + 0.40, 0.40, False)]
+        else:
+            targets = self.find_furthest_targets(
+                tof_readings=tof_readings,
+                hazard_mask=hazard_mask,
+                costmap_obj=costmap_obj,
+                max_lookahead_m=target_lookahead_m,
+                top_k=2,
+                steer_current=steer_current,
+                anchor_x=anchor_x,
+                anchor_y=anchor_y,
+                anchor_yaw=anchor_yaw,
+            )
 
         if not targets:
             xg_prim = anchor_x

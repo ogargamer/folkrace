@@ -1,6 +1,7 @@
 {
   "note": "Frozen genes for the opponent robots (champion of 2026-12-12). The optimizer never writes this file.",
   "genes": {
+    "use_path_scout": 0,
     "v_cruise_max": 4.0,
     "v_cruise_min": 1.223,
     "horizon_N": 30,

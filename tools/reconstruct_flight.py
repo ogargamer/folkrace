@@ -239,6 +239,10 @@ def reconstruct_flog_to_db(
     }
     config_json = json.dumps(config_payload)
 
+    if recorded_genes:
+        # Recordings from before the path scout existed were driven by the ray scout
+        recorded_genes = dict(recorded_genes)
+        recorded_genes.setdefault("use_path_scout", config_payload["planner_config"].get("USE_PATH_SCOUT", 0))
     brain = AutonomousBrain(genes=recorded_genes if recorded_genes else None)
     brain.reset((0.0, 0.0, 0.0))
 
