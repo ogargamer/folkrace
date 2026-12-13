@@ -12,7 +12,7 @@ Speed policy while sensors are missing:
     both front sensors offline -> 0
     one front sensor offline   -> 2.5 x cruise minimum
     one front and any side     -> cruise minimum
-    any side sensor offline    -> 1.5 x cruise minimum
+    any side sensor offline    -> 2.0 x cruise minimum
 
 One front sensor offline leaves a wedge (about 12..33 deg to one side) that no sensor covers. It is
 filled from the neighbouring zones, assuming a flat wall between what they hit, so the planner can keep
@@ -48,7 +48,7 @@ SIDE_IDS: Tuple[int, ...] = (1, 3)
 OPPOSITE_SIDE: Dict[int, int] = {1: 3, 3: 1}
 
 FRONT_SPEED_MULT = 2.5       # one front sensor offline (all else alive): this x cruise minimum
-SIDE_SPEED_MULT = 1.5        # side sensor offline: this x cruise minimum
+SIDE_SPEED_MULT = 2.0        # side sensor offline: this x cruise minimum
 FRONT_SLOT_BASE: Dict[int, int] = {2: 0, 4: 8}   # first zone of each front sensor
 SIDE_HOLD_S = 0.10           # a side sensor keeps its last reading this long after dropping out
 SUSPECT_OPEN_S = 1.5         # all zones at max range this long (see conditions below) -> suspect

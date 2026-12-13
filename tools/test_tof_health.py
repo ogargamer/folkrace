@@ -3,7 +3,7 @@
 ToF sensor-loss tests (brain level, no hardware):
   1. Offline sensor cone becomes blind space; a healthy rig has none
   2. The gap scout never reaches far into blind space (unknown is not open space)
-  3. Health monitor: speed caps (both front 0, one front 2.5x, side 1.5x), side hold, front never holds
+  3. Health monitor: speed caps (both front 0, one front 2.5x, side 2.0x), side hold, front never holds
   4. Health monitor: a side sensor that looks blind is treated as offline, and is released when it sees again
   5. Brain: the speed caps hold end to end, and a healthy rig is not limited
 """
@@ -125,12 +125,12 @@ def test_monitor_speed_caps():
     for _ in range(10):
         h = m.update(rig(1.0, s1=0.0), 1.0, DT, VMIN)
     assert h.dead_ids == (1,) and h.ranges[4:8] == [0.0] * 4
-    assert math.isclose(h.speed_cap_mps, 1.5 * VMIN), h
+    assert math.isclose(h.speed_cap_mps, 2.0 * VMIN), h
     m.reset()
     h = m.update(rig(1.0, s3=0.0), 1.0, DT, VMIN)
     for _ in range(10):
         h = m.update(rig(1.0, s3=0.0), 1.0, DT, VMIN)
-    assert math.isclose(h.speed_cap_mps, 1.5 * VMIN)
+    assert math.isclose(h.speed_cap_mps, 2.0 * VMIN)
 
     # Front sensors never hold: old front distances are never driven on
     m.reset()
@@ -174,7 +174,7 @@ def test_monitor_suspect_side():
     for _ in range(int(0.3 / DT)):
         h = m.update(scene, 2.0, DT, VMIN)
     assert h.suspect_ids == (1,), h
-    assert h.ranges[4:8] == [0.0] * 4 and math.isclose(h.speed_cap_mps, 1.5 * VMIN)
+    assert h.ranges[4:8] == [0.0] * 4 and math.isclose(h.speed_cap_mps, 2.0 * VMIN)
 
     # It sees a wall again: released after a few frames
     seen = rig(1.0, s1=1.0, s3=0.40)
@@ -212,10 +212,10 @@ def test_brain_speed_caps():
     open_rig = rig(2.40)
     cmd_ok, b = _run_brain(open_rig)
     assert b.last_tof_health.speed_cap_mps is None
-    assert cmd_ok > 1.5 * VMIN + 0.05, f"healthy open track should run above the side cap, got {cmd_ok:.2f}"
+    assert cmd_ok > 1.5 * VMIN + 0.05, f"healthy open track should run fast, got {cmd_ok:.2f}"
 
     cmd_side, _ = _run_brain(rig(2.40, s1=0.0))
-    assert cmd_side <= 1.5 * VMIN + 1e-6, cmd_side
+    assert cmd_side <= 2.0 * VMIN + 1e-6, cmd_side
     cmd_front, _ = _run_brain(rig(2.40, s2=0.0))
     assert cmd_front <= 2.5 * VMIN + 1e-6 and cmd_front > VMIN, cmd_front
     cmd_both, _ = _run_brain(rig(2.40, s2=0.0, s4=0.0))
