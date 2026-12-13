@@ -313,85 +313,133 @@ private:
     return best;
   }
 
+  // One curve while it is being followed. Positions are relative to the anchor.
+  struct Curve {
+    float x = 0.0f, y = 0.0f, sin_h = 0.0f, cos_h = 1.0f, turned = 0.0f, kap = 0.0f;
+    float end_x = 0.0f, end_y = 0.0f, length = 0.0f, overload = 0.0f, off_path = 0.0f;
+    float pts[PATH_PTS][2];
+    int n_pts = 0;
+    bool blocked = false;
+  };
+
+  // Good to about 1e-6 rad, far below the width of a bin
+  static float fast_atan2(float y, float x) {
+    float ax = std::fabs(x), ay = std::fabs(y);
+    float t = std::min(ax, ay) / std::max(std::max(ax, ay), 1e-12f), q = t * t;
+    float a = t * (0.99999612f + q * (-0.33317333f + q * (0.19807817f + q * (-0.13233341f +
+              q * (0.07962316f + q * (-0.03360500f + q * 0.00681247f))))));
+    if (ay > ax)
+      a = 0.5f * PI_F - a;
+    if (x < 0.0f)
+      a = PI_F - a;
+    return y < 0.0f ? -a : a;
+  }
+
   // Returns the bearing of the winning curve's end point and moves `best` to its bin
   float score_paths(const PathScoutInput &in, int &best) {
     const float *p = params;
     const float k_max = std::tan(in.max_steer) / in.wheelbase;
-    const float k_now = std::tan(in.steer) / in.wheelbase;
     const float k_grip = std::min(k_max, 1.15f * in.mu * GRAVITY / std::max(0.60f, in.speed * in.speed));
     const float k_first = std::max(k_grip, k_max * 0.45f), k_second = k_max * 0.45f;
     const float k_step = 2.10f; // curvature the servo can change per path step
-    const float cy = std::cos(in.pose_yaw), sy = std::sin(in.pose_yaw);
+    const float yaw = wrap(in.pose_yaw), v2_mu_g = in.speed * in.speed / (in.mu * GRAVITY);
+    const bool use_grip = p[PS_W_GRIP] > 0.0f;
+    const int first_steps = static_cast<int>(PATH_SWITCH_M / PATH_DS_M);
 
-    float best_score = -1e9f, best_bearing = bearing[best];
-    float best_pts[PATH_PTS][2];
-    bool found = false;
-    for (int i = -6; i <= 6; ++i) {
-      for (int j = -5; j <= 5; ++j) {
-        float u = i / 6.0f, z = j / 5.0f;
-        float k1 = std::copysign(u * u, u) * k_first;
-        float k2 = std::copysign(z * z, z) * k_second;
-        float x = in.anchor_x, y = in.anchor_y, heading = -in.anchor_yaw, kap = k_now;
-        float end_x = x, end_y = y, length = 0.0f, overload = 0.0f, off_path = 0.0f;
-        float pts[PATH_PTS][2];
-        int n_pts = 0;
-        for (int q = 1; q <= PATH_STEPS; ++q) {
-          float s = q * PATH_DS_M;
-          float want = s < PATH_SWITCH_M ? k1 : k2;
-          kap += std::max(-k_step, std::min(k_step, want - kap));
-          heading -= kap * PATH_DS_M;
-          if (std::fabs(wrap(heading + in.anchor_yaw)) > 1.75f)
-            break;
-          x += std::sin(heading) * PATH_DS_M;
-          y += std::cos(heading) * PATH_DS_M;
-          int k = bin_of(in, std::atan2(x - in.anchor_x, y - in.anchor_y));
-          if (!visible[k] || std::hypot(x - in.anchor_x, y - in.anchor_y) > depth[k])
-            break;
-          end_x = x;
-          end_y = y;
-          length = s;
-          overload += std::max(0.0f, in.speed * in.speed * std::fabs(kap) / (in.mu * GRAVITY) - 1.0f) *
-                      std::exp(-s / 0.50f);
-          if (q % 5 == 0 && n_pts < PATH_PTS) {
-            pts[n_pts][0] = x;
-            pts[n_pts][1] = y;
-            ++n_pts;
-            if (has_path) {
-              float wx = in.pose_x + x * cy - y * sy, wy = in.pose_y + x * sy + y * cy;
-              float near = 1e9f;
-              for (int a = 0; a < PATH_PTS; ++a)
-                near = std::min(near, std::hypot(wx - path_wx[a], wy - path_wy[a]));
-              off_path += std::min(1.0f, near / 0.40f);
+    float last_path[PATH_PTS][2]; // seen from the anchor
+    if (has_path) {
+      const float cy = std::cos(in.pose_yaw), sy = std::sin(in.pose_yaw);
+      for (int a = 0; a < PATH_PTS; ++a) {
+        float dx = path_wx[a] - in.pose_x, dy = path_wy[a] - in.pose_y;
+        last_path[a][0] = dx * cy + dy * sy - in.anchor_x;
+        last_path[a][1] = -dx * sy + dy * cy - in.anchor_y;
+      }
+    }
+
+    // Follows a curve over steps from..to, until a wall or too sharp a turn ends it
+    auto follow = [&](Curve &c, float want, int from, int to) {
+      for (int q = from; q <= to && !c.blocked; ++q) {
+        c.kap += std::max(-k_step, std::min(k_step, want - c.kap));
+        const float d = c.kap * PATH_DS_M, d2 = d * d;
+        c.turned += d;
+        if (std::fabs(c.turned) > 1.75f) {
+          c.blocked = true;
+          break;
+        }
+        // Turn the heading by the small angle d (series, no trigonometry)
+        const float sd = d * (1.0f - d2 / 6.0f * (1.0f - d2 / 20.0f));
+        const float cd = 1.0f - d2 * 0.5f * (1.0f - d2 / 12.0f);
+        const float sh = c.sin_h * cd - c.cos_h * sd;
+        c.cos_h = c.cos_h * cd + c.sin_h * sd;
+        c.sin_h = sh;
+        c.x += c.sin_h * PATH_DS_M;
+        c.y += c.cos_h * PATH_DS_M;
+
+        int k = static_cast<int>(std::floor((yaw - fast_atan2(c.x, c.y)) / BIN_RAD + 0.5f));
+        k += k < 0 ? BINS : (k >= BINS ? -BINS : 0);
+        if (c.x * c.x + c.y * c.y > depth[k] * depth[k]) { // depth is 0 outside the view
+          c.blocked = true;
+          break;
+        }
+        c.end_x = c.x;
+        c.end_y = c.y;
+        c.length = q * PATH_DS_M;
+        if (use_grip)
+          c.overload += std::max(0.0f, v2_mu_g * std::fabs(c.kap) - 1.0f) * std::exp(-c.length / 0.50f);
+        if (q % 5 == 0) {
+          c.pts[c.n_pts][0] = c.x;
+          c.pts[c.n_pts][1] = c.y;
+          ++c.n_pts;
+          if (has_path) {
+            float near2 = 1e9f;
+            for (int a = 0; a < PATH_PTS; ++a) {
+              float dx = c.x - last_path[a][0], dy = c.y - last_path[a][1];
+              near2 = std::min(near2, dx * dx + dy * dy);
             }
+            c.off_path += std::min(1.0f, std::sqrt(near2) / 0.40f);
           }
         }
-        if (length < 0.20f)
+      }
+    };
+
+    float best_score = -1e9f, best_bearing = bearing[best];
+    Curve winner;
+    bool found = false;
+    for (int i = -6; i <= 6; ++i) {
+      float u = i / 6.0f;
+      Curve first; // shared by every curve that starts this way
+      first.kap = std::tan(in.steer) / in.wheelbase;
+      first.sin_h = -std::sin(in.anchor_yaw);
+      first.cos_h = std::cos(in.anchor_yaw);
+      follow(first, std::copysign(u * u, u) * k_first, 1, first_steps);
+      // Blocked already: all second halves are the same curve
+      for (int j = first.blocked ? 5 : -5; j <= 5; ++j) {
+        float z = j / 5.0f;
+        Curve c = first;
+        follow(c, std::copysign(z * z, z) * k_second, first_steps + 1, PATH_STEPS);
+        if (c.length < 0.20f)
           continue;
-        float end_b = std::atan2(end_x - in.anchor_x, end_y - in.anchor_y);
+        float end_b = std::atan2(c.end_x, c.end_y);
         int k = bin_of(in, end_b);
         if (total[k] < -1e8f)
           continue;
-        float sc = total[k] + p[PS_W_LENGTH] * length / (PATH_STEPS * PATH_DS_M) -
-                   p[PS_W_GRIP] * overload / 8.0f -
-                   (has_path && n_pts > 0 ? p[PS_W_PATH] * off_path / n_pts : 0.0f);
+        float sc = total[k] + p[PS_W_LENGTH] * c.length / (PATH_STEPS * PATH_DS_M) -
+                   p[PS_W_GRIP] * c.overload / 8.0f -
+                   (has_path && c.n_pts > 0 ? p[PS_W_PATH] * c.off_path / c.n_pts : 0.0f);
         if (sc > best_score) {
           best_score = sc;
           best_bearing = end_b;
           best = k;
           found = true;
-          for (int a = 0; a < PATH_PTS; ++a) {
-            int m = std::max(0, std::min(a, n_pts - 1));
-            best_pts[a][0] = n_pts ? pts[m][0] : end_x;
-            best_pts[a][1] = n_pts ? pts[m][1] : end_y;
-          }
+          winner = c;
         }
       }
     }
     has_path = found;
-    if (found) {
-      for (int a = 0; a < PATH_PTS; ++a)
-        to_world(best_pts[a][0], best_pts[a][1], in.pose_x, in.pose_y, in.pose_yaw,
-                 path_wx[a], path_wy[a]);
+    for (int a = 0; found && a < PATH_PTS; ++a) {
+      int m = std::min(a, winner.n_pts - 1);
+      float x = m >= 0 ? winner.pts[m][0] : winner.end_x, y = m >= 0 ? winner.pts[m][1] : winner.end_y;
+      to_world(x + in.anchor_x, y + in.anchor_y, in.pose_x, in.pose_y, in.pose_yaw, path_wx[a], path_wy[a]);
     }
     return best_bearing;
   }
