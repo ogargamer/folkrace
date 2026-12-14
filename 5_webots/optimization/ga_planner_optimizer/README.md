@@ -39,10 +39,17 @@ Every candidate drives each scenario with a weight above 0. The score is the wei
 
 | Scenario | What happens |
 |---|---|
-| `forward` | Normal lap, all opponents going our way |
-| `reverse_lap` | The same track driven the other way |
+| `forward_map` | All opponents going our way, and we know the map and racing line of the world, like the champion drive |
+| `forward` | The same without a map, like the car today |
+| `reverse_lap` | The same track driven the other way, without a map |
 | `one_oncoming` | Normal lap, one robot (`opponent_dirs`) comes towards us |
 | `all_oncoming` | All three come towards us |
+
+### Races (`VARY_RACES`)
+Every generation drives another race, the same one for all its candidates: sensor noise, our place at the start (`race_start`) and the places of the opponents ahead of us (`rivals_ahead` in `tof_path_planner.py`). Scores of different generations therefore cannot be compared. The final check drives races that the search has not seen.
+
+### Genes
+`--active-genes` takes a name from `GENE_SETS` in `ga_optimizer.py` or a list of genes. `race` holds the genes for racing with and without a map among robots going our way. The `line_*` genes only act with a map, the `flow_*`, `path_*` and `wall_turn_*` genes only without one or while the place on it is lost. A new parameter needs a line in `OPTION_2_SL_MPC_GENE_SPECS`, a `genes.get` in the brain and a place in a gene set.
 
 ### Opponents (`track_main.wbt`, `OPPONENT_PROFILES` in `tof_path_planner.py`)
 
@@ -65,13 +72,15 @@ Distance, speed and laps, normalized to `FITNESS_BASE_DURATION_S`. A wall crash 
 Scores from before 2026-12-14 come from another track and cannot be compared.
 
 ### Noise and the final check
-One run of the same genome varies by about 4%. After the search, the seed, the centre of the search and the three best runs are each driven `--check-repeats` times, and the best mean becomes `best_planner_genome.json`.
+One run of the same genome varies by about 4%. After the search, the seed, the centre of the search and the best candidates of the last three generations are each driven `--check-repeats` times, and the best mean becomes `best_planner_genome.json`.
 
-### Short run (about 30 minutes)
+### Typical run
 ```bash
-python ga_optimizer.py --use-best-genome --active-genes quick --pop-size 20 --duration 20 --sigma0 0.15 --scenarios forward,reverse_lap --max-minutes 22 --save-dir <folder>
+python ga_optimizer.py --use-best-genome --active-genes race --duration 20 --sigma0 0.15 --no-track2 --max-minutes 240 --check-repeats 16 --save-dir <folder>
 ```
-With `--save-dir` the live genome is not touched. On the 5800H laptop 10 workers simulate about 4 s per real second; more workers do not help.
+`--no-track2` drives only the scenarios with all robots going our way. With `--save-dir` the live genome is not touched. `--resume` goes on from the folder's last generation. On the 5800H laptop 10 workers simulate about 8 s per real second.
+
+The GA lets the planner solve in full (`time_limited` in `brain/autonomous_brain.py`), so a busy PC does not change the scores.
 
 ---
 

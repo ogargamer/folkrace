@@ -71,6 +71,7 @@ def _new_recorder_helper() -> TelemetryFlightRecorder:
     helper._prev_wrong_way = 0
     helper._prev_on_ramp = 0
     helper._prev_link_state = None
+    helper._prev_race = None
     helper._seen_mcu_logs = deque(maxlen=200)
     return helper
 
@@ -416,6 +417,8 @@ def reconstruct_flog_to_db(
                     "trail": [],
                     "sightlines": [],
                     "shield": {},
+                    "opponents": [],
+                    "race_drawing": {},
                     "grid_shape": [int(s) for s in brain.costmap.shape],
                     "grid_bounds": [
                         float(brain.costmap.x_min),
@@ -512,6 +515,11 @@ def reconstruct_flog_to_db(
                 telem["mcu_log"] = list(recent_log)
                 for _k in ("chassis_age_ms", "tof_age_ms", "pi_temp_c", "pi_throttled"):
                     telem[_k] = f[_k]
+            if f["race"] is not None:  # .flog v4+; older files show what the replay found
+                for _k in ("race", "opponents", "gap", "track_flow_locked", "track_flow_conf"):
+                    telem[_k] = f[_k]
+                if isinstance(telem.get("track_flow"), dict):
+                    telem["track_flow"].update(locked=f["track_flow_locked"], conf=f["track_flow_conf"])
             telem["mcu_main_connected"] = fdict["mcu_main_connected"]
             telem["mcu_tof_connected"] = fdict["mcu_tof_connected"]
             telem["tof_front_ok"] = fdict["tof_front_ok"]

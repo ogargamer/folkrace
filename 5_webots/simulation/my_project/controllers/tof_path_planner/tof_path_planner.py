@@ -43,6 +43,7 @@ except ImportError:
 from vehicle_harness import SIM_TIRE_MU, SIM_TOF_NOISE_SEED, FolkraceVehicle, read_tof_multi_ray
 from progress_tracker import WebotsTrackProgressTracker, load_track_walls_3d, min_wall_distance_3d
 from obstacle_engine import ReverseObstacleEngine, MovingObstacleManager
+from brain.race_telemetry import empty_race_state, race_line
 from brain.planner_config import (
     TIME_STEP_MS,
     DT,
@@ -118,6 +119,29 @@ def random_line_up(traj_csv: str, n_rivals: int, seed: int) -> List[Tuple[List[f
         poses.append(([float(row["x_m"]), float(row["y_m"]), 0.0275],
                       [0.0, 0.0, 1.0, float(row["yaw_rad"]) - math.pi / 2.0]))
     return poses
+
+
+RIVAL_MIN_AHEAD_M, RIVAL_MAX_AHEAD_M, RIVAL_SPACING_M = 0.6, 12.0, 0.5
+
+
+def rivals_ahead(traj_csv: str, start_xy: List[float], n_rivals: int, seed: int, reverse: bool = False) -> List[Tuple[List[float], List[float]]]:
+    """Start poses (translation, rotation) for the rivals at random places ahead of our start, in random order.
+    The same seed gives the same places. reverse: we drive the lap the other way round, so ahead is the other way."""
+    with open(traj_csv, "r", encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f)]
+    length = float(rows[-1]["dist_m"])
+    ours = min(rows, key=lambda r: math.hypot(float(r["x_m"]) - start_xy[0], float(r["y_m"]) - start_xy[1]))
+    way = -1.0 if reverse else 1.0
+    ahead = [(way * (float(r["dist_m"]) - float(ours["dist_m"]))) % length for r in rows]
+    free = [k for k, a in enumerate(ahead) if RIVAL_MIN_AHEAD_M <= a <= RIVAL_MAX_AHEAD_M and rows[k].get("start_ok", "1") == "1"]
+    rng = np.random.default_rng([seed, 78])
+    while True:
+        picked = [int(k) for k in rng.choice(free, n_rivals, replace=False)]
+        at = sorted(ahead[k] for k in picked)
+        if all(b - a >= RIVAL_SPACING_M for a, b in zip(at, at[1:])):
+            break
+    return [([float(rows[k]["x_m"]), float(rows[k]["y_m"]), 0.0275],
+             [0.0, 0.0, 1.0, float(rows[k]["yaw_rad"]) - math.pi / 2.0]) for k in picked]
 
 
 def _json_default(obj):
@@ -420,6 +444,7 @@ def run_racing_studio(robot: any, vehicle: FolkraceVehicle) -> None:
                     robot.setLabel(0, f"SL-MPC {telemetry_hz}Hz | Mode: {mode_str:16s} | t: {sim_time:5.1f} | Plan: {plan_ms:4.1f}ms", 0.01, 0.01, 0.06, 0x00E5FF, 0.0, "Arial")
                     robot.setLabel(1, f"v: {v_real:+4.2f} (cmd: {v_cmd:+4.2f}, plan: {v_plan:+4.2f}) | Steer: {steer_act:+5.1f} (cmd: {steer_cmd:+5.1f}, plan: {steer_plan:+5.1f})", 0.01, 0.04, 0.06, color_mode, 0.0, "Arial")
                     robot.setLabel(2, f"Track: {track_dist:5.1f}m | f_tof: {f_tof_val:4.2f} | map:{map_ms:.1f} p:{opt_prim_ms:.1f}({iters_prim}) a:{opt_alt_ms:.1f}({iters_alt}) step:{step_ms:.1f}ms cpu:{step_cpu_ms:.1f}ms", 0.01, 0.07, 0.05, 0xFFFFFF, 0.0, "Arial")
+                    robot.setLabel(3, race_line(telemetry.get("opponents") or [], telemetry.get("race") or empty_race_state()), 0.01, 0.10, 0.05, 0xFF8ADC, 0.0, "Arial")
 
                 # Terminal Telemetry Output (throttled to telemetry_hz)
                 v_real_val = telemetry.get("v_real", 0.0)
@@ -457,6 +482,7 @@ def run_racing_studio(robot: any, vehicle: FolkraceVehicle) -> None:
                     f"Mode: {telemetry['mode']:20s} | t: {sim_time:5.2f} | f_tof: {f_tof_val:4.2f} | "
                     f"v: {v_real_val:+5.2f} (cmd: {v_cmd_val:+5.2f}, plan: {v_plan_val:+5.2f}) | "
                     f"Steer: {steer_act_val:+5.1f} (cmd: {steer_cmd_val:+5.1f}, plan: {steer_plan_val:+5.1f}) | "
+                    f"{race_line(telemetry.get('opponents') or [], telemetry.get('race') or empty_race_state())} | "
                     f"{perf_breakdown}",
                     flush=True,
                 )
@@ -747,6 +773,7 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
                     robot.setLabel(0, f"CHAMPION PREVIEW {telemetry_hz}Hz | Mode: {mode_str:16s} | t: {sim_time:5.1f} | Plan: {plan_ms:4.1f}ms", 0.01, 0.01, 0.06, 0x00E5FF, 0.0, "Arial")
                     robot.setLabel(1, f"v: {v_real:+4.2f} (cmd: {v_cmd:+4.2f}, plan: {v_plan:+4.2f}) | Steer: {steer_act:+5.1f} (cmd: {steer_cmd:+5.1f}, plan: {steer_plan:+5.1f})", 0.01, 0.04, 0.06, color_mode, 0.0, "Arial")
                     robot.setLabel(2, f"Track: {track_dist:5.1f}m | map:{map_ms:.1f} p:{opt_prim_ms:.1f}({iters_prim}) a:{opt_alt_ms:.1f}({iters_alt}) step:{step_ms:.1f}ms cpu:{step_cpu_ms:.1f}ms | {title[:25]}", 0.01, 0.07, 0.05, 0xFFFFFF, 0.0, "Arial")
+                    robot.setLabel(3, race_line(telemetry.get("opponents") or [], telemetry.get("race") or empty_race_state()), 0.01, 0.10, 0.05, 0xFF8ADC, 0.0, "Arial")
 
                 # Terminal Telemetry Output (throttled to telemetry_hz)
                 v_real_val = telemetry.get("v_real", 0.0)
@@ -784,6 +811,7 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
                     f"Mode: {telemetry['mode']:20s} | t: {sim_time:5.2f} | f_tof: {f_tof_val:4.2f} | "
                     f"v: {v_real_val:+5.2f} (cmd: {v_cmd_val:+5.2f}, plan: {v_plan_val:+5.2f}) | "
                     f"Steer: {steer_act_val:+5.1f} (cmd: {steer_cmd_val:+5.1f}, plan: {steer_plan_val:+5.1f}) | "
+                    f"{race_line(telemetry.get('opponents') or [], telemetry.get('race') or empty_race_state())} | "
                     f"{perf_breakdown}",
                     flush=True,
                 )
@@ -798,11 +826,15 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
 # ==============================================================================
 # MODE 2B: FAST CHAMPION PURE DRIVE (MAX REAL-TIME PERFORMANCE)
 # ==============================================================================
+def world_map_path(robot: any) -> str:
+    """Where tools/make_track_map.py puts the map and racing line of the loaded world."""
+    return os.path.join(DATA_DIR, f"{os.path.splitext(os.path.basename(robot.getWorldPath()))[0]}_map.json")
+
+
 def use_world_map(robot: any, vehicle: FolkraceVehicle) -> None:
     """Gives the robot the map and racing line of the loaded world (tools/make_track_map.py), if there is one.
     FOLKRACE_MAP=0 drives without."""
-    name = os.path.splitext(os.path.basename(robot.getWorldPath()))[0]
-    path = os.path.join(DATA_DIR, f"{name}_map.json")
+    path = world_map_path(robot)
     use = os.environ.get("FOLKRACE_MAP", "1") != "0" and os.path.exists(path)
     vehicle.brain.use_known_track(path if use else None)
     print(f"[Map] {os.path.basename(path)}: the robot knows the track and the racing line." if use
@@ -938,6 +970,7 @@ def run_fast_champion_drive(robot: any, vehicle: FolkraceVehicle) -> None:
                 f"Mode: {telemetry['mode']:20s} | t: {sim_time:5.2f} | f_tof: {f_tof_val:4.2f} | "
                 f"v: {v_real_val:+5.2f} (cmd: {v_cmd_val:+5.2f}, plan: {v_plan_val:+5.2f}) | "
                 f"Steer: {steer_act_val:+5.1f} (cmd: {steer_cmd_val:+5.1f}, plan: {steer_plan_val:+5.1f}) | "
+                f"{race_line(telemetry.get('opponents') or [], telemetry.get('race') or empty_race_state())} | "
                 f"{perf_breakdown}",
                 flush=True,
             )
@@ -1669,6 +1702,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         combine_scenario_fitness,
         compute_scalar_fitness,
         compute_efficiency_multiplier,
+        race_start,
     )
 
     worker_port = int(os.environ.get("GA_WORKER_PORT", BASE_WORKER_PORT))
@@ -1684,6 +1718,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         elevation_z=MOVING_OBSTACLE_Z_ELEVATION,
         speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS,
     )
+    world_places = [(opp["spawn_pos"], opp["spawn_rot"]) for opp in obs_manager.opponent_robots]
     track_walls_3d = load_track_walls_3d(robot.getWorldPath())
     start_pos, start_rot = world_start_pose(vehicle)
 
@@ -1726,6 +1761,12 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         reverse_lap = bool(scenario.get("reverse_lap", False))
         trial_rot = [0.0, 0.0, 1.0, start_rot[3] + math.pi] if reverse_lap else start_rot
         trial_pos = start_pos
+        for opp, (pos, rot) in zip(obs_manager.opponent_robots, world_places):  # an earlier trial may have moved them
+            opp["spawn_pos"], opp["spawn_rot"] = pos, rot
+        if "rivals_seed" in scenario:
+            places = rivals_ahead(traj_csv, start_pos, len(obs_manager.opponent_robots), scenario["rivals_seed"], reverse_lap)
+            for opp, (pos, rot) in zip(obs_manager.opponent_robots, places):
+                opp["spawn_pos"], opp["spawn_rot"] = pos, rot
         if "line_up_seed" in scenario:
             poses = random_line_up(traj_csv, len(obs_manager.opponent_robots), scenario["line_up_seed"])
             trial_pos, trial_rot = poses[0]
@@ -1741,6 +1782,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         _move_pillars(scenario.get("pillar_shift"))
 
         vehicle.tof_seed = int(scenario.get("noise_seed", scenario.get("line_up_seed", SIM_TOF_NOISE_SEED)))
+        obs_manager.restore()
         vehicle.reset(start_pos=trial_pos, start_rot=trial_rot)
         obs_manager.reset(scenario.get("opponent_dirs"), scenario.get("start_slots"))
         if park_opponents:
@@ -1784,6 +1826,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         last_lap_time_s = 0.50  # account for 0.50s physics warmup
         flow_confs: List[float] = []
         planner_steps = 0
+        line_steps = 0  # on the known racing line
         shield_steps = 0
         shield_episodes = 0
         prev_shield_on = False
@@ -1848,6 +1891,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 if telemetry.get("track_flow_locked"):
                     flow_confs.append(float(telemetry.get("track_flow_conf", 0.0)))
                 mode_s = str(telemetry.get("mode", ""))
+                line_steps += "KNOWN_LINE" in mode_s
                 sh_d = vehicle.brain.last_plan_res.get("shield") or {}
                 sh_on = bool(sh_d.get("active") or sh_d.get("reverse_suggested") or ("SHIELD" in mode_s))
                 if sh_on:
@@ -1972,6 +2016,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             "contact_wins": int(contact_wins),
             "opponent_speeds_mps": [round(d / max(0.1, sim_time), 2) for d in opp_travel_m],
             "planner_steps": int(planner_steps),
+            "line_share": round(line_steps / max(1, planner_steps), 3),
             "shield_steps": int(shield_steps),
             "shield_episodes": int(shield_episodes),
             "shield_breakdown": shield_breakdown,
@@ -1996,16 +2041,22 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         return trial_metrics
 
     def evaluate_scenarios(
-        gene_dict: Dict[str, Any], duration_s: float, names: List[str], line_up_seed: Optional[int] = None
+        gene_dict: Dict[str, Any], duration_s: float, names: List[str], line_up_seed: Optional[int] = None,
+        race_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Drives the named GA scenarios and combines them into one result.
 
         line_up_seed: start from a random line-up instead of the poses in the world file.
+        race_seed: a race of its own from the world's start (race_start). The map works only from there.
         """
         extra = {} if line_up_seed is None else {"line_up_seed": int(line_up_seed)}
+        if race_seed is not None:
+            extra.update(race_start(race_seed))
+        on_map = {"known_track": {"map": world_map_path(robot)}}
         runs = {
             name: _run_single_trial(
-                gene_dict, duration_s, TRACK1_MOVING_OBSTACLE_SPEED_MPS, scenario={**GA_SCENARIOS[name], **extra}
+                gene_dict, duration_s, TRACK1_MOVING_OBSTACLE_SPEED_MPS,
+                scenario={**GA_SCENARIOS[name], **extra, **(on_map if GA_SCENARIOS[name].get("known_map") else {})},
             )
             for name in names
         }
@@ -2132,7 +2183,8 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 park_opponents = bool(req_data.get("park_opponents", False))
                 scenarios = req_data.get("scenarios")
                 if scenarios:
-                    metrics = evaluate_scenarios(genes, duration_s, list(scenarios), req_data.get("line_up_seed"))
+                    metrics = evaluate_scenarios(genes, duration_s, list(scenarios), req_data.get("line_up_seed"),
+                                                 req_data.get("race_seed"))
                 else:
                     metrics = evaluate_candidate(
                         genes, duration_s, use_track2=use_track2, park_opponents=park_opponents,

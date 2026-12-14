@@ -1125,6 +1125,32 @@
           </div>
         </div>
 
+        <!-- 4. Other robots, learned walls and known track (brain/race_telemetry.py) -->
+        <div class="card">
+          <div class="card-title">
+            <span>Other Robots &amp; Track Knowledge</span>
+            <span id="lblScout" style="font-size:11px;color:var(--text-secondary)"></span>
+          </div>
+          <div class="gauge-grid">
+            <div class="gauge-box">
+              <div class="gauge-label">NEAREST ROBOT</div>
+              <div class="gauge-val"><span id="robotNear">none</span> <small style="font-size:11px;color:var(--text-secondary)" id="robotNearSub"></small></div>
+            </div>
+            <div class="gauge-box">
+              <div class="gauge-label">MOVING THING AHEAD</div>
+              <div class="gauge-val"><span id="robotMoving">no</span> <small style="font-size:11px;color:var(--text-secondary)" id="robotMovingSub"></small></div>
+            </div>
+            <div class="gauge-box">
+              <div class="gauge-label">LEARNED WALLS</div>
+              <div class="gauge-val"><span id="wallsState">--</span> <small style="font-size:11px;color:var(--text-secondary)" id="wallsSub"></small></div>
+            </div>
+            <div class="gauge-box">
+              <div class="gauge-label">KNOWN TRACK &amp; LINE</div>
+              <div class="gauge-val"><span id="mapState">no map</span> <small style="font-size:11px;color:var(--text-secondary)" id="mapSub"></small></div>
+            </div>
+          </div>
+        </div>
+
         <!-- 5. Display Layer Options (Matching Webots GUI) -->
         <div class="card">
           <div class="card-title">Layer Display Options</div>
@@ -1143,6 +1169,9 @@
             <label><input type="checkbox" id="chkGrid" checked> Grid &amp; Circles</label>
             <label><input type="checkbox" id="chkTrail" checked> Historic Trail (Cyan)</label>
             <label><input type="checkbox" id="chkSightlines" checked> Wrong-Way Rays (Cyan/Red)</label>
+            <label><input type="checkbox" id="chkRobots" checked> Other Robots (Magenta)</label>
+            <label><input type="checkbox" id="chkKnownTrack" checked> Known Track &amp; Line (Lime)</label>
+            <label><input type="checkbox" id="chkLearnedWalls" checked> Learned Walls (Violet)</label>
           </div>
         </div>
 
@@ -1795,7 +1824,7 @@
     }
 
     // Layer toggle checkboxes
-    const layerIds = ["chkBest", "chkCand", "chkCorridor", "chkGuide", "chkShield", "chkBackup", "chkGap", "chkHazard", "chkCostmap", "chkRays", "chkChassis", "chkGrid", "chkTrail", "chkSightlines"];
+    const layerIds = ["chkBest", "chkCand", "chkCorridor", "chkGuide", "chkShield", "chkBackup", "chkGap", "chkHazard", "chkCostmap", "chkRays", "chkChassis", "chkGrid", "chkTrail", "chkSightlines", "chkRobots", "chkKnownTrack", "chkLearnedWalls"];
     for (const id of layerIds) {
       const el = document.getElementById(id);
       if (el) {
@@ -2546,6 +2575,9 @@
         ctx.restore();
       }
 
+      // 6b. Walls learned in earlier laps, and the map and racing line known before the race
+      drawTrackKnowledge(pkt.race_drawing || {});
+
       // 7. Best / Winning Planned Driving Line (Bright Gold Solid Line with Step Dots)
       if (isLayerOn("chkBest") && pkt.best_line && pkt.best_line.length > 1) {
         ctx.save();
@@ -2821,6 +2853,9 @@
         ctx.restore();
       }
 
+      // 10b. Other robots
+      if (isLayerOn("chkRobots")) drawRobots(pkt);
+
       // 11. Breadcrumb Historical Trail & Wrong-Way Sightlines (if present)
       if (isLayerOn("chkTrail") && pkt.trail && Array.isArray(pkt.trail) && pkt.trail.length > 0) {
         const pose = (pkt.pose && pkt.pose.length >= 3) ? pkt.pose : [0.0, 0.0, 0.0];
@@ -2967,7 +3002,96 @@
       }
 
       // 13. Costmap Category & Breadcrumb Legend (Free / Unknown / Obstacle / C-Space / Trail / LOS Ray)
-      drawWebotsLegend();
+      drawWebotsLegend(pkt);
+    }
+
+    // Line through points in the car frame; null = a gap in it
+    function strokePoints(points) {
+      ctx.beginPath();
+      let down = false;
+      for (const p of points || []) {
+        if (!p) { down = false; continue; }
+        const [px, py] = toPixel(p[0], p[1]);
+        if (down) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+        down = true;
+      }
+      ctx.stroke();
+    }
+
+    function drawTrackKnowledge(drawing) {
+      ctx.save();
+      ctx.lineCap = "round";
+      if (isLayerOn("chkLearnedWalls")) {
+        ctx.strokeStyle = "rgba(176, 130, 255, 0.90)";
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([2, 5]);
+        for (const side of drawing.learned_walls || []) strokePoints(side);
+      }
+      if (isLayerOn("chkKnownTrack")) {
+        ctx.strokeStyle = "rgba(170, 255, 60, 0.45)";
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([]);
+        for (const side of drawing.known_walls || []) strokePoints(side);
+        ctx.fillStyle = "rgba(170, 255, 60, 0.25)";
+        for (const p of drawing.known_pillars || []) {
+          const [px, py] = toPixel(p[0], p[1]);
+          ctx.beginPath();
+          ctx.arc(px, py, Math.abs(toPixel(p[0] + p[2], p[1])[0] - px), 0, 2 * Math.PI);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.strokeStyle = "rgba(170, 255, 60, 0.95)";
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([9, 5]);
+        strokePoints(drawing.known_line);
+      }
+      ctx.restore();
+    }
+
+    function drawRobots(pkt) {
+      const robotR = 0.09;  // drawn size only, the detector does not measure it
+      ctx.save();
+      ctx.font = "bold 8pt Consolas, monospace";
+      for (const o of pkt.opponents || []) {
+        const [px, py] = toPixel(o.x, o.y);
+        const color = !o.sure ? "rgba(200, 170, 190, 0.75)" : o.oncoming ? "rgb(255, 80, 60)" : "rgb(255, 70, 200)";
+        ctx.strokeStyle = ctx.fillStyle = color;
+        ctx.lineWidth = o.sure ? 2.5 : 1.3;
+        ctx.setLineDash(o.sure ? [] : [3, 3]);
+        ctx.beginPath();
+        ctx.arc(px, py, Math.abs(toPixel(o.x + robotR, o.y)[0] - px), 0, 2 * Math.PI);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(px, py, 2.5, 0, 2 * Math.PI);
+        ctx.fill();
+        if (o.sure) ctx.fillText(`${o.dist.toFixed(2)}m ${o.speed.toFixed(1)}m/s`, px + 14, py - 12);
+      }
+      const at = (pkt.race_drawing || {}).lap_robot_at;
+      if (at) {  // where the map says the followed robot is, also when out of sight
+        const [px, py] = toPixel(at[0], at[1]);
+        ctx.strokeStyle = "rgba(170, 255, 60, 0.95)";
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(px - 7, py); ctx.lineTo(px, py - 7); ctx.lineTo(px + 7, py); ctx.lineTo(px, py + 7);
+        ctx.closePath();
+        ctx.stroke();
+      }
+      if ((pkt.race || {}).braking) {
+        ctx.font = "bold 10pt 'Segoe UI', sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "rgba(45, 12, 36, 0.88)";
+        ctx.strokeStyle = "rgb(255, 70, 200)";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([]);
+        drawRoundedRect(ctx, 14, 44, 360, 26, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "rgb(255, 140, 220)";
+        ctx.fillText("ROBOT AHEAD: BRAKING INSTEAD OF REVERSING", 14 + 180, 44 + 13);
+      }
+      ctx.restore();
     }
 
     function drawChassis(steerRad) {
@@ -3037,7 +3161,7 @@
       ctx.restore();
     }
 
-    function drawWebotsLegend() {
+    function drawWebotsLegend(pkt) {
       const legendItems = [
         { name: "Free", bg: "rgba(14, 22, 34, 0.90)", fg: "rgb(0, 229, 255)" },
         { name: "Unknown", bg: "rgba(245, 215, 30, 0.82)", fg: "rgb(20, 20, 20)" },
@@ -3046,6 +3170,10 @@
         { name: "Trail", bg: "rgba(0, 220, 255, 0.78)", fg: "rgb(10, 20, 30)" },
         { name: "LOS Ray", bg: "rgba(0, 255, 180, 0.86)", fg: "rgb(10, 20, 20)" }
       ];
+      const drawing = pkt.race_drawing || {};
+      if ((pkt.opponents || []).length) legendItems.push({ name: "Robot", bg: "rgba(255, 70, 200, 0.86)", fg: "rgb(30, 5, 20)" });
+      if (drawing.known_line) legendItems.push({ name: "Known", bg: "rgba(170, 255, 60, 0.86)", fg: "rgb(15, 25, 5)" });
+      if (drawing.learned_walls) legendItems.push({ name: "Learned", bg: "rgba(176, 130, 255, 0.86)", fg: "rgb(15, 5, 30)" });
       let lx = 14;
       const ly = canvas.height - 26;
       ctx.save();
@@ -3132,6 +3260,8 @@
         }
       }
 
+      updateRaceCard(pkt);
+
       // Time / Frame labels
       const simT = pkt.sim_time || 0;
       const mins = Math.floor(simT / 60);
@@ -3140,6 +3270,53 @@
 
       // Update Page 2 Dedicated Powertrain & STM32 Pipeline
       updateMotorPage(pkt);
+    }
+
+    // Other robots, learned walls and known track. "--" = the recording or the running code does not have it
+    function updateRaceCard(pkt) {
+      const set = (id, text, color, sub) => {
+        const el = document.getElementById(id);
+        el.innerText = text;
+        el.style.color = color || "var(--text-primary)";
+        document.getElementById(id === "wallsState" ? "wallsSub" : id === "mapState" ? "mapSub" : id + "Sub").innerText = sub || "";
+      };
+      const green = "var(--accent-green)", red = "var(--accent-red)", grey = "var(--text-secondary)";
+      const robots = pkt.opponents, race = pkt.race;
+
+      if (!robots) {
+        set("robotNear", "--", grey);
+      } else if (!robots.length) {
+        set("robotNear", "none", grey);
+      } else {
+        const o = robots.reduce((a, b) => (b.dist < a.dist ? b : a));
+        const kind = !o.sure ? "not sure" : o.oncoming ? "oncoming" : `${o.speed.toFixed(1)} m/s`;
+        set("robotNear", `${o.dist.toFixed(2)} m`, o.sure ? "rgb(255, 70, 200)" : grey, robots.length > 1 ? `${kind}, ${robots.length} seen` : kind);
+      }
+
+      const scout = document.getElementById("lblScout");
+      scout.innerText = !race || race.path_scout == null ? "" : race.path_scout ? "PATH SCOUT" : "RAY SCOUT";
+      if (!race) {
+        for (const id of ["robotMoving", "wallsState", "mapState"]) set(id, "--", grey);
+        return;
+      }
+      if (race.braking) set("robotMoving", "BRAKING", "rgb(255, 70, 200)", `${race.braked_s.toFixed(1)} s`);
+      else set("robotMoving", race.moving_s > 0 ? "moves" : "no", race.moving_s > 0 ? green : grey);
+
+      const walls = race.walls;
+      if (!walls) set("wallsState", "--", grey);
+      else if (walls.trusted) set("wallsState", "IN USE", green, `${walls.laps} laps`);
+      else set("wallsState", walls.located ? "unsure" : "learning", grey);
+
+      const map = race.map, robot = race.lap_robot;
+      if (!map) {
+        set("mapState", "no map", grey);
+      } else {
+        const behind = robot ? `, robot ${robot.gap.toFixed(1)} m` : "";
+        const sub = `fit ${Math.round(map.fit * 100)}%${behind}`;
+        if (!map.good) set("mapState", map.strikes ? `place lost (${map.strikes}x)` : "searching", red, sub);
+        else if (map.line === "GUIDES" || map.line === "DRIVES") set("mapState", map.line === "GUIDES" ? "LINE GUIDES" : "ON LINE", green, sub);
+        else set("mapState", map.line === "BLOCKED" || map.line === "SHIELD" ? "line blocked" : "line not used", "var(--text-primary)", sub);
+      }
     }
 
     // =============================================================================

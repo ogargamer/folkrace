@@ -113,6 +113,7 @@ from brain.planner_config import (
     RAMP_HOLD_TIME_S,
 )
 from brain.ramp_detector import RampDetector
+from brain.race_telemetry import race_drawing, race_state
 
 
 def to_py(obj: Any) -> Any:
@@ -457,6 +458,7 @@ class FolkraceVehicle:
 
         # 3. Core Perception & Autonomous Trajectory Planner (Shared Brain)
         self.brain = AutonomousBrain(genes=genes, disable_alt_solver=disable_alt_solver)
+        self.brain.time_limited = os.environ.get("WEBOTS_CONTROLLER_MODE") != "ga_eval"
         self._apply_sim_grip()
 
         # Expose sub-modules for backwards compatibility & telemetry
@@ -1295,6 +1297,8 @@ class FolkraceVehicle:
                 "traction": self.brain.last_traction_res,
                 "slip_state": diff_res["slip_state"],
                 "yaw_error": round(float(diff_res["yaw_error"]), 3),
+                "opponents": self.brain.opponent_detector.get_telemetry(),
+                "race": race_state(self.brain),
             }
             return telemetry, planner_ran
 
@@ -1405,6 +1409,10 @@ class FolkraceVehicle:
             "watchdog_mode": str(getattr(self.watchdog.mode, "name", self.watchdog.mode)),
             "aww": aww_detailed,
             "plan": self.last_plan_res,
+            "track_flow": self.brain.track_flow.get_telemetry_dict(),
+            "opponents": self.brain.opponent_detector.get_telemetry(),
+            "race": race_state(self.brain),
+            "race_drawing": race_drawing(self.brain),
         }
 
         return telemetry, planner_ran

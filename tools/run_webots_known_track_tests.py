@@ -38,18 +38,11 @@ for p in (REPO_ROOT, GA_DIR, MY_PROJECT_DIR, os.path.join(MY_PROJECT_DIR, "contr
 
 TRACE_DIR = os.path.join(REPO_ROOT, "scratch", "known_track_runs")
 CASES = {"today": "", "true": "true", "matched": "matched"}
-# How far off the start place can be: metres to the side, metres ahead or back, degrees
-START_SIDE_M, START_AHEAD_M, START_TURN_DEG = 0.15, 0.10, 8.0
 TOUCH_M = 0.004          # hull this close to a wall or pillar = touching
 SAME_TOUCH_S = 0.30      # touches closer together than this are one
 
 T, X, Y, YAW, Z, V_TRUE, V_EST, V_CMD, STEER, YAW_RATE, RECOVER, PLAN_MS, \
     ON_LINE, SURE, EST_X, EST_Y, EST_YAW, SCALE, FIT = range(19)  # columns of a trace
-
-
-def start_offset(seed: int) -> List[float]:
-    rng = np.random.default_rng([seed, 77])
-    return [float(rng.uniform(-a, a)) for a in (START_SIDE_M, START_AHEAD_M, START_TURN_DEG)]
 
 
 class Clearance:
@@ -104,7 +97,7 @@ def episodes(on: np.ndarray, t: np.ndarray) -> int:
 def drive(args: argparse.Namespace, jobs: List[Tuple[str, bool, int]]) -> List[Dict[str, Any]]:
     from brain.planner_config import load_best_genome_genes
     from ga_evaluator import HeadlessWebotsWorker
-    from ga_planner_config import ACTIVE_PLANNER
+    from ga_planner_config import ACTIVE_PLANNER, race_start
 
     world = os.path.join(MY_PROJECT_DIR, "worlds", f"{args.world}.wbt")
     genes = dict(load_best_genome_genes()[0])
@@ -125,7 +118,7 @@ def drive(args: argparse.Namespace, jobs: List[Tuple[str, bool, int]]) -> List[D
     def one(job: Tuple[str, bool, int]) -> Dict[str, Any]:
         case, solo, seed = job
         trace = os.path.join(args.traces, f"{case}_{'solo' if solo else 'traffic'}_{seed:03d}.npy")
-        trial: Dict[str, Any] = {"trace": trace, "noise_seed": seed, "start_offset": start_offset(seed)}
+        trial: Dict[str, Any] = {"trace": trace, "noise_seed": seed, "start_offset": race_start(seed)["start_offset"]}
         if CASES[case]:
             trial["known_track"] = {"map": os.path.abspath(args.map), "position": CASES[case]}
         if args.pillar_shift:

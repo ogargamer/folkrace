@@ -45,6 +45,7 @@ flowchart LR
 * **Core 2 & 3 (Diagnostics & Telemetry)**:
   * Hosts the local debugging server (HTTP / WebSockets / UDP) for real-time live telemetry display.
   * Displays the 2D tactical radar, vehicle heading, slip alerts, and MPC prediction horizon on mobile/laptop browsers.
+  * Also shows other robots, learned walls, and the known track and racing line (values from `brain/race_telemetry.py`); each is a layer that can be switched off.
   * High-speed logging to flash storage without interrupting the real-time planner.
 
 ---

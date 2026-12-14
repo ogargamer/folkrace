@@ -23,6 +23,7 @@ python tools/ai_debug_suite.py episodes [db] [--category SHIELD|STALL|LINK_DROP]
 python tools/ai_debug_suite.py window [db] <start> <end> [--by-time] [--stride N]
 python tools/ai_debug_suite.py frame [db] <frame_id>       # full state + ASCII radar
 python tools/ai_debug_suite.py query [db] --shield --max-tof 0.25 --limit 20
+python tools/ai_debug_suite.py query [db] --robot            # also --robot-brake, --known-line
 python tools/ai_debug_suite.py compare <db_a> <db_b>
 python tools/ai_debug_suite.py export [db] [--formats md,json,csv,npz]
 python tools/ai_debug_suite.py tag [db] <start> <end> <tag> --note "..."
@@ -36,5 +37,7 @@ python tools/ai_debug_suite.py pull --digest               # download the Pi 4 r
   - Check **wheel tracking MAE (`cmd - act`)**, not just raw RPM lag (track turn direction creates Ackermann speed differences).
   - `override_active` means a manual CLI/GUI drive took over. It needs ESP32 Main firmware that sends `FLAG_MANUAL_OVERRIDE`; `.flog` recordings before v3 always report it as false, meaning unknown.
   - From `.flog` v3 on: `mcu_logs` holds ESP32 messages, MCU bridge link events and planner failsafe/stop events, `frame` shows an `MCU status` line (STM32 axle status, ToF sensors, e-stop, drive stopped), and both ToF targets per zone are recorded. Each Start begins a new file (a learned track map is carried over in its header), and each frame has the age of the ESP32 data and the Pi's temperature and throttle flags, which `digest` checks along with motor faults, stalls, e-stops and offline ToF sensors. Earlier recordings have none of these, so an empty `mcu_logs` there says nothing about faults.
+  - From `.flog` v4 on, each frame has the other robots the detector saw, learned walls, braking for a moving robot, and the place and line on the known track (`brain/race_telemetry.py` says what each value is). They are in the `digest` rows "Other robots" and "Track knowledge", the `robot` column of `window`/`query` (`?` = not sure, `BRK` = braking for it), `frame`, the radar (`R`, `w`, `o`, `L`), `export`, `ROBOT_BRAKE` episodes and the events table. In older recordings these are what the replay found with the code it ran, or empty if that code did not have them. The known line and known walls themselves are not recorded, only the place on them.
+  - The detector can be wrong for a moment, and recordings hold no truth about where the other robots were.
   - Check `pitch_deg` directly if `is_on_ramp` stays high (an IMU pitch offset above the `mean_abs_pitch` limit in `tools/flight_analyzer.py` bypasses the flat-floor warning; the ramp detector uses `RAMP_ENTER_PITCH_DEG` / `RAMP_EXIT_PITCH_DEG` in `brain/planner_config.py`).
   - Silent tuning issues (slow lap, mild oscillation, poor line choice) may trigger zero anomalies—verify with `window` and `compare`.

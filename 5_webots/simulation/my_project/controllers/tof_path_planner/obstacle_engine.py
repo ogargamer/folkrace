@@ -137,6 +137,7 @@ class MovingObstacleManager:
                     except Exception:
                         pass
 
+                    node.saveState("start")  # for restore()
                     self.opponent_robots.append({
                         "def_name": name,
                         "node": node,
@@ -211,6 +212,13 @@ class MovingObstacleManager:
                 custom_field.setSFString(json.dumps(payload))
             except Exception:
                 pass
+
+    def restore(self) -> None:
+        """Gives the opponents the wheels, steering and suspension of the first moment back. reset() alone only moves
+        them: after a long run they then got hung up with spinning wheels. Loading undoes setVisibility(), so call
+        this before our own vehicle.reset(), which hides the bridge deck from all ToFs again."""
+        for opp in self.opponent_robots:
+            opp["node"].loadState("start")
 
     def reset(
         self,

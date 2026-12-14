@@ -140,10 +140,34 @@ def test_load_best_genome_and_seeding():
     print("  -> Verified Candidate 0 accurately seeded with best_planner_genome.json parameters.")
 
 
+def test_genes_reach_the_brain():
+    print("Testing that new genes are searched and used...")
+    from brain.autonomous_brain import AutonomousBrain
+    from brain.known_track import guide_params, line_params
+    from ga_optimizer import GENE_SETS
+
+    specs = {s[0]: s for s in OPTION_2_SL_MPC_GENE_SPECS}
+    for set_name, names in GENE_SETS.items():
+        assert set(names) <= set(specs), f"{set_name}: unknown genes {set(names) - set(specs)}"
+    assert all(specs[n][2] > specs[n][1] for n in GENE_SETS["race"]), "a fixed gene cannot be searched"
+
+    low, high = ({n: float(s[k]) for n, s in specs.items()} for k in (1, 2))
+    for n in (n for n in specs if n.startswith("line_")):
+        one = {**low, n: high[n]}
+        assert any((f(one) != f(low)).any() for f in (guide_params, line_params)), f"{n} does nothing"
+    brain = AutonomousBrain(genes={**low, "wall_turn_radius_m": 0.5, "moving_stop_gap_m": 0.2, "moving_min_speed_mps": 0.9,
+                                   "moving_max_brake_s": 1.5, "recovery_reverse_dist_m": 0.25})
+    got = (brain.wall_turn_radius_m, brain.moving_stop_gap_m, brain.moving_min_speed, brain.moving_test.max_brake_s,
+           brain.recovery_manager.reverse_dist_m)
+    assert got == (0.5, 0.2, 0.9, 1.5, 0.25), got
+    print(f"  -> {len(GENE_SETS['race'])} race genes, all known and free.")
+
+
 if __name__ == "__main__":
     import math
     test_genome_codecs()
     test_reverse_obstacle_engine()
     test_fitness_computation()
     test_load_best_genome_and_seeding()
+    test_genes_reach_the_brain()
     print("\nALL GA OPTIMIZER OFFLINE TESTS PASSED!")

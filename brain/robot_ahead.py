@@ -38,6 +38,7 @@ _SENSOR_Y = _ZONES[0][1]
 class MovingThingTest:
     def __init__(self) -> None:
         self._frames: Deque[Tuple[Pose, List[float]]] = deque(maxlen=max(cfg.MOVING_LOOK_BACK) + 1)
+        self.max_brake_s = cfg.MOVING_MAX_BRAKE_S
         self.reset()
 
     def reset(self) -> None:
@@ -78,11 +79,11 @@ class MovingThingTest:
         return votes >= cfg.MOVING_MIN_VOTES
 
     def brake_instead(self, front_m: float, dt: float) -> bool:
-        """Call when the car is about to reverse. True = brake only. Not for longer than MOVING_MAX_BRAKE_S."""
+        """Call when the car is about to reverse. True = brake only. Not for longer than max_brake_s."""
         if self._moves_s <= 0.0 or front_m >= cfg.MOVING_NEAR_M:
             return False
         self._braked_s += dt
-        return self._braked_s <= cfg.MOVING_MAX_BRAKE_S
+        return self._braked_s <= self.max_brake_s
 
 
 class LapRobot:
@@ -95,6 +96,7 @@ class LapRobot:
         self.way = 0.0     # along the lap, m
         self.side = 0.0    # left of the middle, m
         self.speed = 0.0   # along the lap, m/s
+        self.gap = 0.0     # way ahead of the car, m
         self.unseen_s = 0.0
 
     def _read_map(self, track: KnownTrack) -> None:
@@ -147,7 +149,7 @@ class LapRobot:
                 self.way, self.side, self.speed = at, seen[1], cfg.LAP_ROBOT_FIRST_SPEED * v_est
                 self.found, self.unseen_s = True, 0.0
         if self.found:
-            gap = (self.way - base + 0.5 * lap) % lap - 0.5 * lap
+            gap = self.gap = (self.way - base + 0.5 * lap) % lap - 0.5 * lap
             self.found = self.unseen_s <= cfg.LAP_ROBOT_LOST_S and -cfg.LAP_ROBOT_BEHIND_M <= gap <= cfg.KNOWN_MAX_UNKNOWN_M
 
     def _look(self, track: KnownTrack, x: float, y: float, yaw: float, own: float) -> Optional[Tuple[float, float]]:

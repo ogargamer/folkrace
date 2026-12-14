@@ -84,7 +84,10 @@ from ga_planner_config import (
     get_genome_class,
     generate_logical_initial_population,
     load_best_planner_genome,
+    CHECK_RACE_SEED,
+    GA_FORWARD_SCENARIOS,
     GA_TRAINING_SCENARIOS,
+    VARY_RACES,
     BasePlannerGenome,
     USE_TRACK2,
 )
@@ -146,6 +149,23 @@ QUICK_GENES: Tuple[str, ...] = (
     "wall_turn_room_m",
 )
 
+# Racing on a known track among robots going our way: the line, the solver, robots ahead and the shield, plus the
+# genes that matter most while there is no map. Switches and hardly used genes stay as they are.
+RACE_GENES: Tuple[str, ...] = (
+    "line_speed_scale", "line_lat_accel", "line_speed_lead_s", "line_speed_tau_s", "line_cte_gain",
+    "line_heading_gain", "line_margin_m", "line_blocked_speed", "line_costmap_m",
+    "q_cte", "q_heading", "r_steer", "r_steer_rate", "r_accel",
+    "v_cruise_min", "v_corner_factor", "brake_decel_scale", "blind_turn_kappa",
+    "flow_speed_blend", "flow_v_corner_scale", "wall_turn_room_m", "wall_turn_radius_m",
+    "path_w_depth", "path_w_side", "path_w_center", "path_w_last_path",
+    "contact_push_s", "moving_stop_gap_m", "moving_min_speed_mps", "moving_max_brake_s", "recovery_reverse_dist_m",
+    "shield_check_horizon_s", "shield_speed_horizon_gain", "shield_skip_s_m", "shield_brake_scale",
+    "shield_max_check_dist_m", "shield_rev_dist_m",
+)
+GENE_SETS: Dict[str, Tuple[str, ...]] = {
+    "race": RACE_GENES, "quick": QUICK_GENES, "flow": FLOW_FOCUSED_GENES, "shield": SHIELD_FOCUSED_GENES,
+}
+
 
 def final_check(
     pool: ParallelWorkerPool,
@@ -162,7 +182,10 @@ def final_check(
     """
     print(f"\n[Final Check] {len(finalists)} genomes x {repeats} runs each...", flush=True)
     jobs = [g for _ in range(repeats) for _, g in finalists]
-    results = pool.evaluate_population(planner, jobs, duration_s, controller=controller, scenarios=scenarios)
+    seeds = [CHECK_RACE_SEED + k for k in range(repeats) for _ in finalists] if VARY_RACES else None
+    results = pool.evaluate_population(
+        planner, jobs, duration_s, controller=controller, scenarios=scenarios, race_seeds=seeds
+    )
     if len(results) != len(jobs):
         raise RuntimeError("final check was interrupted")
     best = None
@@ -171,15 +194,17 @@ def final_check(
         fits = [fit for fit, _ in runs]
         crashes = sum(1 for _, m in runs if m.get("crashed"))
         mean = float(np.mean(fits))
-        scen = [sm for _, m in runs for sm in (m.get("scenario_metrics") or {}).values()]
-        dist = float(np.mean([sm["distance_m"] for sm in scen])) if scen else 0.0
-        laps = [t for sm in scen for t in sm["lap_times_s"][1:]]  # the first lap starts from standstill
-        lap_s = float(np.median(laps)) if laps else 0.0
-        print(
-            f"  {name:<16s} mean {mean:8.1f}  spread {np.std(fits):6.1f}  dist {dist:5.2f} m  "
-            f"lap {lap_s:5.2f} s  crashes {crashes}/{repeats}",
-            flush=True,
-        )
+        print(f"  {name:<16s} mean {mean:8.1f}  spread {np.std(fits):6.1f}  crashes {crashes}/{repeats}", flush=True)
+        for scenario in scenarios:
+            scen = [m["scenario_metrics"][scenario] for _, m in runs if scenario in (m.get("scenario_metrics") or {})]
+            laps = [t for sm in scen for t in sm["lap_times_s"][1:]]  # the first lap starts from standstill
+            if scen:
+                print(
+                    f"      {scenario:<14s} dist {np.mean([sm['distance_m'] for sm in scen]):5.2f} m  "
+                    f"lap {np.median(laps) if laps else 0.0:5.2f} s  "
+                    f"crashed or stalled {sum(bool(sm['crashed'] or sm['stalled']) for sm in scen)}/{len(scen)}",
+                    flush=True,
+                )
         if best is None or mean > best[1]:
             median_run = sorted(runs, key=lambda r: r[0])[len(runs) // 2][1]
             best = (genome, mean, {**median_run, "check_mean": round(mean, 2), "check_runs": repeats, "check_crashes": crashes})
@@ -515,7 +540,7 @@ def run_genetic_algorithm(
     best_genome_out = os.path.join(out_dir, "best_planner_genome.json")
     cma_state_default = os.path.join(out_dir, "cma_state.pkl")
 
-    scenarios = list(scenarios) if scenarios else (list(GA_TRAINING_SCENARIOS) if use_track2 else ["forward"])
+    scenarios = list(scenarios) if scenarios else list(GA_TRAINING_SCENARIOS if use_track2 else GA_FORWARD_SCENARIOS)
     print(f"  Scenarios: {', '.join(scenarios)}", flush=True)
     print(f"  Save Directory: {out_dir}", flush=True)
 
@@ -783,6 +808,7 @@ def run_genetic_algorithm(
                     duration_s=current_eval_duration_s,
                     controller=controller,
                     scenarios=scenarios,
+                    race_seeds=[gen + 1] * len(populations[p]) if VARY_RACES else None,
                 )
 
                 if controller and controller.abort_requested:
@@ -801,9 +827,12 @@ def run_genetic_algorithm(
                 t_p_elapsed = time.time() - t_p_start
 
                 last_gen_time_s = t_p_elapsed
-                top_runs[p] = sorted(
-                    top_runs[p] + list(zip(fitnesses, populations[p])), key=lambda r: r[0], reverse=True
-                )[:3]
+                if VARY_RACES:  # scores of different races cannot be compared, so the best of each late generation
+                    top_runs[p] = [(gen_best_fit, populations[p][best_idx])] + top_runs[p][:2]
+                else:
+                    top_runs[p] = sorted(
+                        top_runs[p] + list(zip(fitnesses, populations[p])), key=lambda r: r[0], reverse=True
+                    )[:3]
 
                 extra_s = " | " + " ".join(
                     f"{n}:{m['fitness']:.0f}" for n, m in (gen_best_metrics.get("scenario_metrics") or {}).items()
@@ -1004,10 +1033,10 @@ if __name__ == "__main__":
     parser.add_argument("--preview", action="store_true", help="Run 1 rendered 20s preview per planner in real-time Webots GUI before optimization")
     parser.add_argument("--use-best-genome", "--use-best", "--seed-from-best", dest="use_best_genome", action="store_true", help="Seed optimizer using 5_webots/optimization/ga_planner_optimizer/best_planner_genome.json instead of planner defaults")
     parser.add_argument("--seed-file", "--genome-file", dest="seed_file", type=str, default=None, help="Custom path to best genome JSON file to seed from")
-    parser.add_argument("--no-track2", dest="use_track2", action="store_false", default=USE_TRACK2, help="Train on the forward scenario only")
+    parser.add_argument("--no-track2", dest="use_track2", action="store_false", default=USE_TRACK2, help="Train only with all robots going the right way")
     parser.add_argument("--use-track2", dest="use_track2", action="store_true", help="Train on all weighted scenarios (default)")
     parser.add_argument("--sigma0", type=float, default=CMA_SIGMA0, help="Initial CMA-ES step size in normalized [0, 1] space")
-    parser.add_argument("--active-genes", type=str, default="all", help="Gene subset to evolve: 'all', 'quick' (13 speed, steering and contact genes), 'flow' (16 track-flow + cornering genes), 'shield', or comma-separated list")
+    parser.add_argument("--active-genes", type=str, default="all", help="Gene subset to evolve: 'all', a name in GENE_SETS ('race', 'quick', 'flow', 'shield'), or comma-separated list")
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to store checkpoint, history CSV, and best_planner_genome.json")
     parser.add_argument("--scenarios", type=str, default=None, help="Comma-separated GA_SCENARIOS names (default: all with a weight)")
     parser.add_argument("--max-minutes", type=float, default=None, help="Stop the search after this many minutes; the final check runs afterwards")
@@ -1018,14 +1047,8 @@ if __name__ == "__main__":
 
     active_gene_list = None
     if args.active_genes and args.active_genes.lower() != "all":
-        if args.active_genes.lower() == "flow":
-            active_gene_list = list(FLOW_FOCUSED_GENES)
-        elif args.active_genes.lower() == "quick":
-            active_gene_list = list(QUICK_GENES)
-        elif args.active_genes.lower() == "shield":
-            active_gene_list = list(SHIELD_FOCUSED_GENES)
-        else:
-            active_gene_list = [g.strip() for g in args.active_genes.split(",") if g.strip()]
+        active_gene_list = list(GENE_SETS.get(args.active_genes.lower()) or
+                                [g.strip() for g in args.active_genes.split(",") if g.strip()])
 
     run_genetic_algorithm(
         planner_name=args.planner,

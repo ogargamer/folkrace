@@ -44,6 +44,7 @@ try:
     from .traction_estimator import OnlineTractionEstimator
     from .known_track import KnownTrack, guide_params, line_params
     from .robot_ahead import LapRobot, MovingThingTest
+    from .race_telemetry import race_drawing, race_state
 except ImportError:
     from pose_tracker import PoseTracker, wrap_to_pi
     from cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
@@ -58,6 +59,7 @@ except ImportError:
     from traction_estimator import OnlineTractionEstimator
     from known_track import KnownTrack, guide_params, line_params
     from robot_ahead import LapRobot, MovingThingTest
+    from race_telemetry import race_drawing, race_state
 
 try:
     from .planner_config import (
@@ -65,6 +67,7 @@ try:
         KNOWN_LINE_PAUSE_S,
         LINE_GUIDE,
         KNOWN_ROBOT_MOVES,
+        MOVING_MAX_BRAKE_S,
         MOVING_MIN_SPEED_MPS,
         MOVING_STOP_GAP_M,
         GRID_X_MIN,
@@ -77,6 +80,7 @@ try:
         V_MAX_CRUISE,
         MAX_STEERING_RAD,
         SERVO_MAX_SPEED_RAD_S,
+        RECOVERY_REVERSE_DIST_M,
         RECOVERY_REVERSE_SPEED_MPS,
         RECOVERY_CORRECTIVE_180_SPEED_MPS,
         RECOVERY_STEER_ANGLE_RAD,
@@ -152,6 +156,7 @@ except ImportError:
         KNOWN_LINE_PAUSE_S,
         LINE_GUIDE,
         KNOWN_ROBOT_MOVES,
+        MOVING_MAX_BRAKE_S,
         MOVING_MIN_SPEED_MPS,
         MOVING_STOP_GAP_M,
         GRID_X_MIN,
@@ -164,6 +169,7 @@ except ImportError:
         V_MAX_CRUISE,
         MAX_STEERING_RAD,
         SERVO_MAX_SPEED_RAD_S,
+        RECOVERY_REVERSE_DIST_M,
         RECOVERY_REVERSE_SPEED_MPS,
         RECOVERY_CORRECTIVE_180_SPEED_MPS,
         RECOVERY_STEER_ANGLE_RAD,
@@ -302,6 +308,8 @@ class AutonomousBrain:
         self.brake_for_moving = bool(BRAKE_FOR_MOVING)
         self.known_robot_moves = bool(KNOWN_ROBOT_MOVES)
         self._line_wait_s = 0.0
+        self.line_use = ""              # what the known line did in this step: GUIDES, DRIVES or nothing
+        self.braking_for_robot = False  # this step braked for a moving thing instead of reversing
         self.traction_estimator = OnlineTractionEstimator(
             enabled=TRACTION_EST_ENABLED,
             shadow_mode=TRACTION_EST_SHADOW_MODE,
@@ -342,6 +350,10 @@ class AutonomousBrain:
         self._post_recovery_grace_s = 0.0
         self._gap_side_mem = 0.0  # +1 = planner's gap was left, -1 = right
         self.wall_turn_room_m = WALL_TURN_ROOM_M
+        self.wall_turn_radius_m = WALL_TURN_RADIUS_M
+        self.moving_stop_gap_m = MOVING_STOP_GAP_M
+        self.moving_min_speed = MOVING_MIN_SPEED_MPS
+        self.time_limited = True  # False: solve in full however slow the PC is (the GA runs many simulators at once)
         self.contact_push_s = 0.0  # how long to keep driving into something before reversing
         self._push_time_s = 0.0
         self._firm_braking = False
@@ -424,6 +436,10 @@ class AutonomousBrain:
         self.v_cruise_min = float(genes.get("v_cruise_min", V_MIN_CRUISE))
         self.v_cruise_max = float(genes.get("v_cruise_max", V_MAX_CRUISE))
         self.wall_turn_room_m = float(genes.get("wall_turn_room_m", WALL_TURN_ROOM_M))
+        self.wall_turn_radius_m = float(genes.get("wall_turn_radius_m", WALL_TURN_RADIUS_M))
+        self.moving_stop_gap_m = float(genes.get("moving_stop_gap_m", MOVING_STOP_GAP_M))
+        self.moving_min_speed = float(genes.get("moving_min_speed_mps", MOVING_MIN_SPEED_MPS))
+        self.moving_test.max_brake_s = float(genes.get("moving_max_brake_s", MOVING_MAX_BRAKE_S))
         # A genome may lock less than the chassis limit, so it can be swapped without a rebuild
         self.max_steer_rad = max(0.30, min(MAX_STEERING_RAD, float(genes.get("max_steering_rad", MAX_STEERING_RAD))))
         self.contact_push_s = float(genes.get("contact_push_s", 0.0))
@@ -561,6 +577,7 @@ class AutonomousBrain:
             brake_decel_max=BRAKE_DECEL_MAX,
             accel_fwd_max=ACCEL_FWD_MAX,
             arc_lookahead_m=float(genes.get("recovery_arc_lookahead_m", RECOVERY_ARC_LOOKAHEAD_M)),
+            reverse_dist_m=float(genes.get("recovery_reverse_dist_m", RECOVERY_REVERSE_DIST_M)),
             mu_friction=self.mu_val,
         )
 
@@ -623,7 +640,7 @@ class AutonomousBrain:
         d_free = f_tof + ahead_w * max(0.0, math.hypot(xg, yg) - f_tof)
 
         v = max(0.0, v)
-        r_turn = max(R_MIN_TURN, WALL_TURN_RADIUS_M)
+        r_turn = max(R_MIN_TURN, self.wall_turn_radius_m)
         v_turn = max(self.v_cruise_min, math.sqrt(0.90 * self.mu_val * GRAVITY_G * r_turn))
         room = max(0.0, d_free - self.wall_turn_room_m - v * WALL_BRAKE_LAG_S)
         need = (v * v - v_turn * v_turn) / (2.0 * max(0.05, room))
@@ -903,6 +920,7 @@ class AutonomousBrain:
                 self.planner.set_guide(None)
                 plan_res = self._known_line(v_3, steer_3, (dx_3, dy_3, delta_yaw_3), dt)
         on_line = guided or plan_res is not None
+        self.line_use = "GUIDES" if guided else "DRIVES" if on_line else ""
         plan_res = plan_res or self.planner.plan(
             xg=xg,
             yg=yg,
@@ -915,7 +933,7 @@ class AutonomousBrain:
             x0=dx_3,
             y0=dy_3,
             psi0=delta_yaw_3,
-            t_frame_start=t_start,
+            t_frame_start=t_start if self.time_limited else None,
             pitch_rad=pitch_rad,
             full_telemetry=full_telemetry,
         )
@@ -1076,6 +1094,7 @@ class AutonomousBrain:
         )
 
         wants_reverse = shield_reverse or is_wall_contact or is_stall
+        self.braking_for_robot = False
         if (
             self.brake_for_moving and (wants_reverse or raw_shield_reverse) and not is_vel_stall
             and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE
@@ -1083,8 +1102,9 @@ class AutonomousBrain:
         ):
             # A robot, not a wall: it drives on, so stay behind it instead of reversing
             wants_reverse = False
-            stop_v = math.sqrt(2.0 * WALL_BRAKE_DECEL * max(0.0, f_tof - MOVING_STOP_GAP_M))
-            raw_target_speed = max(MOVING_MIN_SPEED_MPS, min(max(0.0, v_est), stop_v))
+            self.braking_for_robot = True
+            stop_v = math.sqrt(2.0 * WALL_BRAKE_DECEL * max(0.0, f_tof - self.moving_stop_gap_m))
+            raw_target_speed = max(self.moving_min_speed, min(max(0.0, v_est), stop_v))
         if self.contact_push_s > 0.0:
             if wants_reverse and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
                 # A light robot gives way when pushed, a wall stops the car: push on only while it still moves
@@ -1425,6 +1445,8 @@ class AutonomousBrain:
                 "roll_deg": float(ramp_res["roll_deg"]),
                 "track_flow": self.track_flow.get_telemetry_dict(),
                 "opponents": self.opponent_detector.get_telemetry(),
+                "race": race_state(self),
+                "race_drawing": race_drawing(self),
                 "mu_est": float(trac_res["mu_est"]),
                 "mu_obs": float(trac_res["mu_obs"]),
                 "effective_mu": round(float(self.mu_val), 4),
@@ -1445,6 +1467,7 @@ class AutonomousBrain:
                 "steer_deg": round(math.degrees(self.active_steer), 1),
                 "steer_actual_deg": round(math.degrees(steer_actual_rad), 1),
                 "f_tof": round(float(f_tof), 3),
+                "gap": [round(float(xg), 3), round(float(yg), 3), round(float(width), 3)],
                 "plan_ms": round(float(t_plan_ms), 2),
                 "map_ms": round(float(t_map_ms), 2),
                 "scout_ms": round(float(t_scout_ms), 2),
@@ -1470,6 +1493,8 @@ class AutonomousBrain:
                 "roll_deg": float(ramp_res["roll_deg"]),
                 "track_flow_locked": bool(flow_q.locked),
                 "track_flow_conf": round(float(flow_q.confidence), 3),
+                "opponents": self.opponent_detector.get_telemetry(),
+                "race": race_state(self),
                 "mu_est": float(trac_res["mu_est"]),
                 "mu_obs": float(trac_res["mu_obs"]),
                 "effective_mu": round(float(self.mu_val), 4),

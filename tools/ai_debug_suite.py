@@ -216,6 +216,9 @@ def _cmd_query(args):
         wrong_way_only=args.wrong_way,
         on_ramp_only=args.on_ramp,
         link_drop_only=args.link_drop,
+        robot_only=args.robot,
+        robot_brake_only=args.robot_brake,
+        known_line_only=args.known_line,
         min_v=args.min_v,
         max_v=args.max_v,
         max_tof=args.max_tof,
@@ -233,7 +236,7 @@ def _cmd_query(args):
     if not rows:
         print("(no matching frames)")
         return
-    header = "  fid |  sim_t | mode                    | status                 |  v_cmd / real | str c /  a | f_tof |  slip | plan_ms | shield      | flags"
+    header = "  fid |  sim_t | mode                    | status                 |  v_cmd / real | str c /  a | f_tof |  slip | plan_ms | shield      | robot      | flags"
     print(header)
     print("-" * len(header))
     for r in rows:
@@ -241,7 +244,7 @@ def _cmd_query(args):
         print(
             f"{r['frame_id']:5d} | {r['sim_time']:6.2f} | {r['mode']:<23} | {r['status']:<22} | "
             f"{r['v_cmd']:5.2f} /{r['v_real']:5.2f} | {r['steer_cmd_deg']:5.1f} /{r['steer_actual_deg']:5.1f} | "
-            f"{r['f_tof_min']:5.2f} | {r['slip_ratio']:5.2f} | {r['plan_ms']:7.2f} | {r['shield']:<11} | {fl}"
+            f"{r['f_tof_min']:5.2f} | {r['slip_ratio']:5.2f} | {r['plan_ms']:7.2f} | {r['shield']:<11} | {r['robot']:<10} | {fl}"
         )
 
 
@@ -373,6 +376,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--wrong-way", action="store_true", help="Only wrong-way frames")
     p_q.add_argument("--on-ramp", action="store_true", help="Only is_on_ramp frames")
     p_q.add_argument("--link-drop", action="store_true", help="Only frames with offline MCU/STM32/IMU")
+    p_q.add_argument("--robot", action="store_true", help="Only frames with a sure robot ahead")
+    p_q.add_argument("--robot-brake", action="store_true", help="Only frames braking for a moving robot instead of reversing")
+    p_q.add_argument("--known-line", action="store_true", help="Only frames on the known racing line")
     p_q.add_argument("--min-v", type=float, default=None, help="Min v_real (m/s)")
     p_q.add_argument("--max-v", type=float, default=None, help="Max v_real (m/s)")
     p_q.add_argument("--max-tof", type=float, default=None, help="Max f_tof_min (m)")

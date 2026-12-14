@@ -46,6 +46,9 @@ from PyQt5.QtWidgets import (
 )
 
 
+from brain.race_telemetry import race_line
+
+
 def wrap_to_pi(angle_rad: float) -> float:
     """Wraps an angle in radians into [-pi, pi]."""
     return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
@@ -309,6 +312,14 @@ class PlannerCostmapCanvas(QtWidgets.QWidget):
         self.show_backup_curves = True
         self.show_trail = True
         self.show_sightlines = True
+        self.show_robots = True
+        self.show_known_track = True
+        self.show_learned_walls = True
+
+        # Other robots, learned walls and known track (brain/race_telemetry.py)
+        self.opponents: List[dict] = []
+        self.race: dict = {}
+        self.race_drawing: dict = {}
 
     def reload_config(self, force: bool = False) -> bool:
         """Loads recovery arc kinematics and parameters from active_preview_config.json or best_planner_genome.json."""
@@ -386,7 +397,13 @@ class PlannerCostmapCanvas(QtWidgets.QWidget):
         is_wrong_way: bool = False,
         target_yaw: float = 0.0,
         pose: Optional[List[float]] = None,
+        opponents: Optional[List[dict]] = None,
+        race: Optional[dict] = None,
+        race_drawing: Optional[dict] = None,
     ):
+        self.opponents = opponents or []
+        self.race = race or {}
+        self.race_drawing = race_drawing or {}
         if prob_map is not None:
             self.prob_map = prob_map
         if hazard_mask is not None:
@@ -439,6 +456,67 @@ class PlannerCostmapCanvas(QtWidgets.QWidget):
         px = u * w
         py = (1.0 - v) * h
         return QPointF(px, py)
+
+    def _draw_points(self, painter: QPainter, points: List[Optional[List[float]]]):
+        """Line through points in the car frame; None = a gap in it."""
+        path, down = QtGui.QPainterPath(), False
+        for p in points:
+            if p is None:
+                down = False
+                continue
+            at = self.world_to_screen(p[0], p[1])
+            if down:
+                path.lineTo(at)
+            else:
+                path.moveTo(at)
+            down = True
+        painter.drawPath(path)
+
+    def _draw_track_knowledge(self, painter: QPainter):
+        """Walls learned in earlier laps, and the map and racing line known before the race."""
+        painter.setBrush(Qt.NoBrush)
+        if self.show_learned_walls:
+            painter.setPen(QPen(QColor(176, 130, 255, 230), 2.5, Qt.DotLine, Qt.RoundCap))
+            for side in self.race_drawing.get("learned_walls") or []:
+                self._draw_points(painter, side)
+        if self.show_known_track:
+            painter.setPen(QPen(QColor(170, 255, 60, 115), 2.0))
+            for side in self.race_drawing.get("known_walls") or []:
+                self._draw_points(painter, side)
+            painter.setBrush(QBrush(QColor(170, 255, 60, 64)))
+            for x, y, rad in self.race_drawing.get("known_pillars") or []:
+                at = self.world_to_screen(x, y)
+                r_px = self.world_to_screen(x + rad, y).x() - at.x()
+                painter.drawEllipse(at, r_px, r_px)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(170, 255, 60, 240), 2.2, Qt.DashLine))
+            self._draw_points(painter, self.race_drawing.get("known_line") or [])
+
+    def _draw_robots(self, painter: QPainter):
+        painter.setFont(QFont("Consolas", 8, QFont.Bold))
+        for o in self.opponents:
+            if not o["sure"]:
+                pen = QPen(QColor(200, 170, 190, 190), 1.3, Qt.DashLine)
+            else:
+                pen = QPen(QColor(255, 80, 60) if o["oncoming"] else QColor(255, 70, 200), 2.5)
+            at = self.world_to_screen(o["x"], o["y"])
+            r_px = self.world_to_screen(o["x"] + 0.09, o["y"]).x() - at.x()  # drawn size only, it is not measured
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(at, r_px, r_px)
+            painter.setBrush(QBrush(pen.color()))
+            painter.drawEllipse(at, 2.0, 2.0)
+            if o["sure"]:
+                painter.drawText(QPointF(at.x() + 14, at.y() - 12), f"{o['dist']:.2f}m {o['speed']:.1f}m/s")
+        spot = self.race_drawing.get("lap_robot_at")
+        if spot:  # where the map says the followed robot is, also when out of sight
+            at = self.world_to_screen(spot[0], spot[1])
+            painter.setPen(QPen(QColor(170, 255, 60, 240), 2.0))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPolygon(QtGui.QPolygonF([
+                QPointF(at.x() - 7, at.y()), QPointF(at.x(), at.y() - 7),
+                QPointF(at.x() + 7, at.y()), QPointF(at.x(), at.y() + 7),
+            ]))
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -625,6 +703,9 @@ class PlannerCostmapCanvas(QtWidgets.QWidget):
                         p1 = self.world_to_screen(line[i][0], line[i][1])
                         p2 = self.world_to_screen(line[i + 1][0], line[i + 1][1])
                         painter.drawLine(p1, p2)
+
+        # 6b. Learned walls, known track and racing line
+        self._draw_track_knowledge(painter)
 
         # 7. Best / Winning Trajectory Line (Bright Gold Solid Line with Step Dots)
         if self.show_best and self.best_line and len(self.best_line) > 1:
@@ -971,6 +1052,18 @@ class PlannerCostmapCanvas(QtWidgets.QWidget):
             painter.setBrush(QBrush(QColor(255, 50, 50)))
             painter.drawEllipse(p0, 3.5, 3.5)
 
+        # 13b. Other robots, and a banner while the car brakes for one instead of reversing
+        if self.show_robots:
+            self._draw_robots(painter)
+            if self.race.get("braking"):
+                painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
+                banner_rect = QRectF(14, 44, 360, 26)
+                painter.setPen(QPen(QColor(255, 70, 200), 1.5))
+                painter.setBrush(QBrush(QColor(45, 12, 36, 225)))
+                painter.drawRoundedRect(banner_rect, 5, 5)
+                painter.setPen(QPen(QColor(255, 140, 220)))
+                painter.drawText(banner_rect, Qt.AlignCenter, "ROBOT AHEAD: BRAKING INSTEAD OF REVERSING")
+
         # 14. Wrong-Way Alert Banner
         if self.is_wrong_way or "180" in str(self.recovery_state):
             painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
@@ -991,6 +1084,12 @@ class PlannerCostmapCanvas(QtWidgets.QWidget):
             ("Trail", QColor(0, 220, 255, 200), QColor(10, 20, 30)),
             ("LOS Ray", QColor(0, 255, 180, 220), QColor(10, 20, 20)),
         ]
+        if self.opponents:
+            legend_items.append(("Robot", QColor(255, 70, 200, 220), QColor(30, 5, 20)))
+        if self.race_drawing.get("known_line"):
+            legend_items.append(("Known", QColor(170, 255, 60, 220), QColor(15, 25, 5)))
+        if self.race_drawing.get("learned_walls"):
+            legend_items.append(("Learned", QColor(176, 130, 255, 220), QColor(15, 5, 30)))
         lx = 14
         ly = self.height() - 26
         for name, bg_col, fg_col in legend_items:
@@ -1373,6 +1472,12 @@ class ComprehensivePlannerGUI(QMainWindow):
         self.lbl_recovery = QLabel("Recovery Mode: NORMAL | Arcs: Clear")
         self.lbl_recovery.setFont(QFont("Consolas", 9))
         self.lbl_recovery.setStyleSheet("color: #ce93d8;")
+        self.lbl_race = QLabel("Other robots and track: --")
+        self.lbl_race.setFont(QFont("Consolas", 9))
+        self.lbl_race.setWordWrap(True)
+        self.lbl_race.setStyleSheet("color: #ff8adc;")
+        self.lbl_flow = QLabel("Track flow: --")
+        self.lbl_flow.setFont(QFont("Consolas", 9))
         self.lbl_dist = QLabel("Distance Traveled: 0.00 m | Lap: 0")
         self.lbl_dist.setFont(QFont("Consolas", 10, QFont.Bold))
         self.lbl_dist.setStyleSheet("color: #ffd54f;")
@@ -1382,6 +1487,8 @@ class ComprehensivePlannerGUI(QMainWindow):
         telem_layout.addWidget(self.lbl_gap)
         telem_layout.addWidget(self.lbl_perf)
         telem_layout.addWidget(self.lbl_recovery)
+        telem_layout.addWidget(self.lbl_race)
+        telem_layout.addWidget(self.lbl_flow)
         telem_layout.addWidget(self.lbl_dist)
         panel_layout.addWidget(self.telemetry_group)
 
@@ -1460,6 +1567,21 @@ class ComprehensivePlannerGUI(QMainWindow):
         self.chk_sightlines.setChecked(True)
         self.chk_sightlines.toggled.connect(lambda v: setattr(self.canvas, "show_sightlines", v) or self.canvas.update())
         disp_layout.addWidget(self.chk_sightlines, 6, 1)
+
+        self.chk_robots = QCheckBox("Other Robots (Magenta)")
+        self.chk_robots.setChecked(True)
+        self.chk_robots.toggled.connect(lambda v: setattr(self.canvas, "show_robots", v) or self.canvas.update())
+        disp_layout.addWidget(self.chk_robots, 7, 0)
+
+        self.chk_known_track = QCheckBox("Known Track && Line (Lime)")
+        self.chk_known_track.setChecked(True)
+        self.chk_known_track.toggled.connect(lambda v: setattr(self.canvas, "show_known_track", v) or self.canvas.update())
+        disp_layout.addWidget(self.chk_known_track, 7, 1)
+
+        self.chk_learned_walls = QCheckBox("Learned Walls (Violet)")
+        self.chk_learned_walls.setChecked(True)
+        self.chk_learned_walls.toggled.connect(lambda v: setattr(self.canvas, "show_learned_walls", v) or self.canvas.update())
+        disp_layout.addWidget(self.chk_learned_walls, 8, 0)
 
         panel_layout.addWidget(disp_group)
 
@@ -1956,7 +2078,18 @@ class ComprehensivePlannerGUI(QMainWindow):
                 is_wrong_way=is_wrong_way,
                 target_yaw=target_yaw,
                 pose=pose,
+                opponents=pkt.get("opponents"),
+                race=pkt.get("race"),
+                race_drawing=pkt.get("race_drawing"),
             )
+            if pkt.get("race"):
+                self.lbl_race.setText(race_line(pkt.get("opponents") or [], pkt["race"]))
+            flow = pkt.get("track_flow")
+            if flow:
+                self.lbl_flow.setText(
+                    f"Track flow: locked, lap {flow['lap_len_m']:.1f} m, {flow['laps']} laps, {flow['conf'] * 100:.0f}% sure"
+                    if flow["locked"] else "Track flow: learning the lap"
+                )
 
             self.lbl_mode_badge.setText(f"Mode: {mode} | Sim Time: {sim_time:.1f}s")
             self.lbl_dyn.setText(f"Speed: {v_est:.2f} m/s (tgt: {v_tgt:.2f}) | Steer: {steer:+5.1f}°")

@@ -163,6 +163,42 @@ _LOG_ERR_RE = re.compile(
 )
 
 
+# Key of race_summary() -> event type, label when it starts, label when it ends
+_RACE_EVENTS = {
+    "robot_sure": ("OPPONENT", "ROBOT_AHEAD", "ROBOT_GONE"),
+    "braking": ("ROBOT_BRAKE", "BRAKE_FOR_ROBOT_ON", "BRAKE_FOR_ROBOT_OFF"),
+    "walls_trusted": ("LEARNED_WALLS", "LEARNED_WALLS_ON", "LEARNED_WALLS_OFF"),
+    "map_good": ("KNOWN_TRACK", "MAP_PLACE_FOUND", "MAP_PLACE_LOST"),
+    "on_line": ("KNOWN_LINE", "KNOWN_LINE_ON", "KNOWN_LINE_OFF"),
+}
+
+
+def race_summary(telem: Dict[str, Any]) -> Dict[str, Any]:
+    """The other robots, learned walls and known track of one frame as plain values; recordings without them give
+    False / None / 0."""
+    race = telem.get("race") or {}
+    walls, track, robot = race.get("walls") or {}, race.get("map") or {}, race.get("lap_robot") or {}
+    robots = telem.get("opponents") or []
+    nearest = min(robots, key=lambda o: o["dist"]) if robots else {}
+    return {
+        "robots": len(robots),
+        "robot_sure": any(o["sure"] for o in robots),
+        "robot_dist": nearest.get("dist"),
+        "robot_closing": nearest.get("closing"),
+        "robot_speed": nearest.get("speed"),
+        "braking": bool(race.get("braking")),
+        "moving": race.get("moving_s", 0.0) > 0.0,
+        "walls_trusted": bool(walls.get("trusted")),
+        "has_map": bool(track),
+        "map_good": bool(track.get("good")),
+        "map_fit": track.get("fit"),
+        "line": track.get("line", ""),
+        "on_line": track.get("line", "") in ("GUIDES", "DRIVES"),
+        "lap_robot_gap": robot.get("gap"),
+        "lap_robot_speed": robot.get("speed"),
+    }
+
+
 def _classify_log_severity(msg: str) -> str:
     """Classifies an MCU/system log line without false-matching 'Yaw Error' or 'Err: 0'."""
     upper_msg = msg.upper()
@@ -292,6 +328,7 @@ class TelemetryFlightRecorder:
         self._prev_wrong_way: int = 0
         self._prev_on_ramp: int = 0
         self._prev_link_state: Optional[Tuple[bool, bool, bool, bool, bool]] = None
+        self._prev_race: Optional[Dict[str, Any]] = None
         self._seen_mcu_logs: deque = deque(maxlen=200)
 
         # Capture provenance & config once at session start
@@ -667,6 +704,16 @@ class TelemetryFlightRecorder:
                 }),
             ))
         self._prev_link_state = link_state
+
+        now = race_summary(telem)
+        before = self._prev_race or race_summary({})
+        for key, (event_type, on_label, off_label) in _RACE_EVENTS.items():
+            if now[key] != before[key]:
+                ev_rows.append((
+                    frame_id, ts, sim_time, event_type, "INFO", on_label if now[key] else off_label,
+                    json.dumps({"opponents": telem.get("opponents") or [], "race": telem.get("race") or {}}),
+                ))
+        self._prev_race = now
 
         raw_logs: List[str] = []
         mcu_log = telem.get("mcu_log")

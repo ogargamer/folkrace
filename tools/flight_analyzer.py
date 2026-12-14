@@ -46,6 +46,7 @@ from debug_recorder import (  # noqa: E402
     _extract_f_tof_min,
     _open_sqlite_ro,
     add_label,
+    race_summary,
 )
 from flog_logger import get_flog_frame_count  # noqa: E402
 
@@ -550,6 +551,7 @@ class FlightSession:
                 "corridor_right": payload.get("corridor_right") if isinstance(payload.get("corridor_right"), list) else [],
                 "targets": payload.get("targets") if isinstance(payload.get("targets"), list) else [],
                 "payload": payload,
+                **race_summary(payload),
             }
             self.frame_index_by_id[fid] = len(self.frames)
             self.frames.append(frame_entry)
@@ -1103,6 +1105,7 @@ class FlightSession:
             ("SHIELD_EVADE", "WARN"),
             ("LATENCY_SPIKE", "WARN"),
             ("SEVERE_SLIP", "INFO"),
+            ("ROBOT_BRAKE", "INFO"),
         ]
 
         cat_indices: Dict[str, List[int]] = {c: [] for c, _ in cat_defs}
@@ -1133,6 +1136,8 @@ class FlightSession:
                 cat_indices["SHIELD_EVADE"].append(idx)
             if f["plan_ms"] > 16.6 or f["step_ms"] > 16.6:
                 cat_indices["LATENCY_SPIKE"].append(idx)
+            if f["braking"]:
+                cat_indices["ROBOT_BRAKE"].append(idx)
 
             slip_u = f["slip_state"].upper()
             is_state_slip = any(k in slip_u for k in ("OVERSTEER", "UNDERSTEER", "SPIN"))
@@ -1232,6 +1237,28 @@ class FlightSession:
             ep["episode_id"] = f"EP{idx:02d}"
         return episodes
 
+    def _race_kpis(self) -> Dict[str, Any]:
+        """Other robots, learned walls and the known track while the robot drove."""
+        rows = [f for f in self.frames if f["is_driving"] == 1] or self.frames
+
+        def share(key: str) -> float:
+            return round(100.0 * sum(1 for f in rows if f[key]) / max(1, len(rows)), 1)
+
+        sure = [f for f in rows if f["robot_sure"]]
+        dists = [f["robot_dist"] for f in sure if f["robot_dist"] is not None]
+        return {
+            "robot_pct": share("robot_sure"),
+            "robot_sightings": len(self._find_runs(np.array([f["robot_sure"] for f in self.frames]), min_len=1)),
+            "robot_min_dist_m": round(min(dists), 2) if dists else None,
+            "brake_for_robot_times": len(self._find_runs(np.array([f["braking"] for f in self.frames]), min_len=1)),
+            "learned_walls_pct": share("walls_trusted"),
+            "has_map": any(f["has_map"] for f in rows),
+            "map_good_pct": share("map_good"),
+            "on_line_pct": share("on_line"),
+            "path_scout": next((f["payload"]["race"]["path_scout"] for f in rows
+                                if (f["payload"].get("race") or {}).get("path_scout") is not None), None),
+        }
+
     def _compute_kpis(self) -> Dict[str, Any]:
         cont = self._compute_continuity_and_distance()
         if self.n_frames == 0:
@@ -1293,6 +1320,7 @@ class FlightSession:
             "f_tof_min": _percentile_summary(self.f_tof_min[act_sl]),
             "shield_pct": round(float(np.mean(self.shield_active[drv_sl]) * 100.0), 1),
             "wrong_way_frames": int(np.sum(self.is_wrong_way)),
+            "race": self._race_kpis(),
             "modes": dict(sorted(mode_counts.items(), key=lambda x: -x[1])),
             "statuses": dict(sorted(status_counts.items(), key=lambda x: -x[1])),
             "tof_channels": tof_channels,
@@ -1374,6 +1402,7 @@ class FlightSession:
                 "plan_ms": round(f["plan_ms"], 2),
                 "shield": sh_str,
                 "gap": gap_str,
+                "robot": _robot_short(f),
                 "reasons": f["anomaly_reasons"],
             })
         return rows
@@ -1494,6 +1523,8 @@ class FlightSession:
                 "is_on_ramp": f["is_on_ramp"],
                 "is_wrong_way": f["is_wrong_way"],
             },
+            "opponents": p.get("opponents") or [],
+            "race": p.get("race") or {},
             "f_tof_min": round(f["f_tof_min"], 3),
             "anomaly_reasons": f["anomaly_reasons"],
             "tof_channels": tof_table,
@@ -1515,6 +1546,9 @@ class FlightSession:
         wrong_way_only: bool = False,
         on_ramp_only: bool = False,
         link_drop_only: bool = False,
+        robot_only: bool = False,
+        robot_brake_only: bool = False,
+        known_line_only: bool = False,
         min_v: Optional[float] = None,
         max_v: Optional[float] = None,
         max_tof: Optional[float] = None,
@@ -1550,6 +1584,12 @@ class FlightSession:
                 continue
             if on_ramp_only and not f["is_on_ramp"]:
                 continue
+            if robot_only and not f["robot_sure"]:
+                continue
+            if robot_brake_only and not f["braking"]:
+                continue
+            if known_line_only and not f["on_line"]:
+                continue
             if link_drop_only and not (
                 not f["mcu_main_connected"]
                 or not f["mcu_tof_connected"]
@@ -1584,6 +1624,7 @@ class FlightSession:
                 "slip_ratio": round(f["slip_ratio"], 2),
                 "plan_ms": round(f["plan_ms"], 2),
                 "shield": f["shield_chosen"] or ("ON" if f["shield_active"] else "-"),
+                "robot": _robot_short(f),
                 "reasons": f["anomaly_reasons"],
             })
             if len(matches) >= limit:
@@ -1627,6 +1668,8 @@ class FlightSession:
             "anomaly_flags", "shield_active", "is_on_ramp", "is_wrong_way",
             "mcu_main_connected", "mcu_tof_connected", "stm32_front", "stm32_rear",
             "imu_online", "override_active",
+            "robots", "robot_sure", "robot_dist", "robot_closing", "robot_speed", "braking", "moving",
+            "walls_trusted", "has_map", "map_good", "map_fit", "line", "lap_robot_gap", "lap_robot_speed",
         ]
 
         if "csv" in req_formats:
@@ -1701,6 +1744,13 @@ class FlightSession:
                 shield_active=self.shield_active,
                 is_on_ramp=self.is_on_ramp,
                 is_wrong_way=self.is_wrong_way,
+                robots=np.array([f["robots"] for f in self.frames], dtype=np.int8),
+                robot_sure=np.array([f["robot_sure"] for f in self.frames]),
+                robot_dist=np.array([f["robot_dist"] for f in self.frames], dtype=np.float64),
+                robot_speed=np.array([f["robot_speed"] for f in self.frames], dtype=np.float64),
+                braking_for_robot=np.array([f["braking"] for f in self.frames]),
+                walls_trusted=np.array([f["walls_trusted"] for f in self.frames]),
+                on_known_line=np.array([f["on_line"] for f in self.frames]),
                 tof_ranges=self.tof_ranges,
                 tof_ranges_raw=self.tof_ranges_raw,
                 best_line=best_arr,
@@ -1732,6 +1782,13 @@ class FlightSession:
         return outputs
 
 
+def _robot_short(frame: Dict[str, Any]) -> str:
+    """Nearest robot for the tables: distance, "?" = not sure yet, "BRK" = braking for it."""
+    if frame["robot_dist"] is None:
+        return "BRK" if frame["braking"] else "-"
+    return f"{frame['robot_dist']:.2f}m{'' if frame['robot_sure'] else '?'}{' BRK' if frame['braking'] else ''}"
+
+
 def render_ascii_radar(
     frame: Dict[str, Any],
     width: int = 49,
@@ -1740,7 +1797,8 @@ def render_ascii_radar(
     """
     Renders a 2D car-frame top-down ASCII radar (+Y up/forward, +X right).
     Bounds: x in [-1.25, +1.25] m, y in [0.0, 2.20] m.
-    Legend: A=car (0,0), #=ToF hit, <=corridor_left, >=corridor_right, *=best_line, G=gap/target, !=shield.
+    Legend: A=car (0,0), #=ToF hit, <=corridor_left, >=corridor_right, *=best_line, G=gap/target, !=shield,
+    R=robot, r=robot not sure yet, w=known or learned wall, o=known pillar, L=known racing line.
     """
     x_min, x_max = -1.25, 1.25
     y_min, y_max = 0.0, 2.20
@@ -1763,6 +1821,16 @@ def render_ascii_radar(
     for r in range(height):
         grid[r][mid_col] = ":"
 
+    # What the robot knows about the track, under everything seen now
+    payload = frame.get("payload") if isinstance(frame.get("payload"), dict) else {}
+    drawing = payload.get("race_drawing") or {}
+    for pts, ch in (*((w, "w") for w in drawing.get("learned_walls") or []),
+                    *((w, "w") for w in drawing.get("known_walls") or []),
+                    (drawing.get("known_pillars") or [], "o"), (drawing.get("known_line") or [], "L")):
+        for pt in pts:
+            if pt is not None:
+                _plot(_safe_float(pt[0]), _safe_float(pt[1]), ch)
+
     # Corridor boundaries
     for pt in frame.get("corridor_left") or []:
         if isinstance(pt, (list, tuple)) and len(pt) >= 2:
@@ -1777,7 +1845,6 @@ def render_ascii_radar(
             _plot(_safe_float(pt[0]), _safe_float(pt[1]), "*")
 
     # Active shield trajectory if engaged
-    payload = frame.get("payload") if isinstance(frame.get("payload"), dict) else {}
     shield = payload.get("shield") if isinstance(payload.get("shield"), dict) else {}
     if shield.get("active"):
         chosen_name = shield.get("chosen_name")
@@ -1804,6 +1871,9 @@ def render_ascii_radar(
             hy = my + d * math.sin(hdg)
             _plot(hx, hy, "#")
 
+    for o in payload.get("opponents") or []:
+        _plot(_safe_float(o["x"]), _safe_float(o["y"]), "R" if o["sure"] else "r")
+
     # Vehicle origin
     _plot(0.0, 0.0, "A")
 
@@ -1816,7 +1886,8 @@ def render_ascii_radar(
         suffix = f" {y_val:.1f}m" if r in (0, height // 2, height - 1) else ""
         lines.append("|" + "".join(row_chars) + "|" + suffix)
     lines.append("+" + "-" * width + "+")
-    lines.append("Legend: A=robot  #=ToF hit  <=left_wall  >=right_wall  *=best_line  G=target/gap  !=shield")
+    lines.append("Legend: A=robot  #=ToF hit  <=left_wall  >=right_wall  *=best_line  G=target/gap  !=shield"
+                 "  R=robot (r=not sure)  w=known wall  o=pillar  L=known line")
     return "\n".join(lines)
 
 
@@ -1847,6 +1918,9 @@ def compare_sessions(db_a: str | Path, db_b: str | Path) -> Dict[str, Any]:
         ("Plan Time p95 (ms)", ka.get("timing_ms", {}).get("plan_ms", {}).get("p95", 0.0), kb.get("timing_ms", {}).get("plan_ms", {}).get("p95", 0.0)),
         ("Shield Active (%)", ka.get("shield_pct", 0.0), kb.get("shield_pct", 0.0)),
         ("On-Ramp (%)", ka.get("imu", {}).get("is_on_ramp_pct", 0.0), kb.get("imu", {}).get("is_on_ramp_pct", 0.0)),
+        ("Robot Ahead (%)", ka.get("race", {}).get("robot_pct", 0.0), kb.get("race", {}).get("robot_pct", 0.0)),
+        ("Brakes For Robot", ka.get("race", {}).get("brake_for_robot_times", 0), kb.get("race", {}).get("brake_for_robot_times", 0)),
+        ("On Known Line (%)", ka.get("race", {}).get("on_line_pct", 0.0), kb.get("race", {}).get("on_line_pct", 0.0)),
         ("Emergency Eps / min", _rate_per_min(eps_a, "EMERGENCY_RECOVERY", ca["driving_seconds"]), _rate_per_min(eps_b, "EMERGENCY_RECOVERY", cb["driving_seconds"])),
         ("Shield Eps / min", _rate_per_min(eps_a, "SHIELD_EVADE", ca["driving_seconds"]), _rate_per_min(eps_b, "SHIELD_EVADE", cb["driving_seconds"])),
         ("Stall Eps / min", _rate_per_min(eps_a, "STALL", ca["driving_seconds"]), _rate_per_min(eps_b, "STALL", cb["driving_seconds"])),
@@ -1950,6 +2024,12 @@ def format_digest_markdown(digest: Dict[str, Any]) -> str:
         tm = k["timing_ms"]
         lines.append(f"| Timing (ms) | plan / step / map / scout | plan={tm['plan_ms']['mean']}/{tm['plan_ms']['p95']}/{tm['plan_ms']['max']}, step={tm['step_ms']['mean']}/{tm['step_ms']['p95']}/{tm['step_ms']['max']}, map={tm['map_ms']['mean']}, scout={tm['scout_ms']['mean']} |")
         lines.append(f"| Safety | f_tof_min / shield / wrong_way | tof_min={k['f_tof_min']['min']} (p95={k['f_tof_min']['p95']}), shield={k['shield_pct']}%, wrong_way={k['wrong_way_frames']}f |")
+        ra = k["race"]
+        near = "-" if ra["robot_min_dist_m"] is None else f"{ra['robot_min_dist_m']}m"
+        lines.append(f"| Other robots | seen / nearest / braked for | {ra['robot_pct']}% of driving ({ra['robot_sightings']}x), nearest={near}, braked instead of reversing {ra['brake_for_robot_times']}x |")
+        scout = {None: "unknown", True: "path scout", False: "ray scout"}[ra["path_scout"]]
+        known = f"own place on the map {ra['map_good_pct']}%, on the known line {ra['on_line_pct']}%" if ra["has_map"] else "no map"
+        lines.append(f"| Track knowledge | learned walls / map / scout | learned walls used {ra['learned_walls_pct']}%, {known}, {scout} |")
     top_modes = ", ".join(f"{m}:{cnt}" for m, cnt in list(k.get("modes", {}).items())[:8])
     top_status = ", ".join(f"{st}:{cnt}" for st, cnt in list(k.get("statuses", {}).items())[:6])
     lines.append(f"| Modes | distribution | {top_modes} |")
@@ -2047,7 +2127,7 @@ def format_episodes_markdown(episodes: List[Dict[str, Any]], db_name: str) -> st
 def format_window_table(rows: List[Dict[str, Any]]) -> str:
     if not rows:
         return "(no frames in range)"
-    header = "  fid |  sim_t | mode                    | v_cmd / real | str c /  a | f_tof |  slip | plan_ms | shield        | gap     | flags"
+    header = "  fid |  sim_t | mode                    | v_cmd / real | str c /  a | f_tof |  slip | plan_ms | shield        | gap     | robot      | flags"
     sep = "-" * len(header)
     out = [header, sep]
     for r in rows:
@@ -2056,7 +2136,7 @@ def format_window_table(rows: List[Dict[str, Any]]) -> str:
             f"{r['frame_id']:5d} | {r['sim_time']:6.2f} | {r['mode']:<23} | "
             f"{r['v_cmd']:5.2f} /{r['v_real']:5.2f} | {r['steer_cmd_deg']:5.1f} /{r['steer_actual_deg']:5.1f} | "
             f"{r['f_tof_min']:5.2f} | {r['slip_ratio']:5.2f} | {r['plan_ms']:7.2f} | "
-            f"{r['shield']:<13} | {r['gap']:<7} | {fl}"
+            f"{r['shield']:<13} | {r['gap']:<7} | {r['robot']:<10} | {fl}"
         )
     return "\n".join(out)
 
@@ -2091,6 +2171,33 @@ def _mcu_status_line(payload: Dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
+def _race_lines(opponents: List[Dict[str, Any]], race: Dict[str, Any]) -> List[str]:
+    """Other robots, learned walls and known track of one frame."""
+    lines = []
+    for o in opponents:
+        kind = "sure" if o["sure"] else "not sure"
+        kind += ", oncoming" if o["oncoming"] else ""
+        kind += ", followed" if o["followed"] else ""
+        lines.append(f"- **Robot {o['id']}** ({kind}): x={o['x']} y={o['y']} dist={o['dist']}m closing={o['closing']} "
+                     f"speed={o['speed']} m/s age={o['age']}s")
+    if not race:
+        return lines
+    walls, track, robot = race.get("walls"), race.get("map"), race.get("lap_robot")
+    lines.append(f"- **Braking for a robot**: {race['braking']} (proof that it moves holds {race['moving_s']}s, "
+                 f"reversing put off for {race['braked_s']}s)")
+    if walls:
+        state = "used" if walls["trusted"] else "own place known" if walls["located"] else "not known yet"
+        lines.append(f"- **Learned walls**: {state}, seen in {walls['laps']} laps here")
+    if track:
+        lines.append(f"- **Known track**: place={track['place']}/{track['places']} good={track['good']} fit={track['fit']} "
+                     f"pose={track['pose']} wheel_scale={track['wheel_scale']} strikes={track['strikes']} "
+                     f"searches={track['searches']} | line={track['line'] or 'not used'}")
+    if robot:
+        lines.append(f"- **Robot on the map**: {robot['gap']}m ahead, {robot['side']}m left of the middle, "
+                     f"{robot['speed']} m/s, last seen {robot['unseen_s']}s ago")
+    return lines
+
+
 def format_frame_markdown(info: Dict[str, Any]) -> str:
     m = info["motion"]
     w = info["wheels"]
@@ -2121,6 +2228,7 @@ def format_frame_markdown(info: Dict[str, Any]) -> str:
     if pl["corridor_samples"]:
         cs = ", ".join(f"{c['zone']}(w={c['width_m']}m)" for c in pl["corridor_samples"])
         lines.append(f"- **Corridor**: {cs} | best_line_pts={pl['best_line_len']}")
+    lines += _race_lines(info["opponents"], info["race"])
     if info["mcu_status"]:
         lines.append(f"- **MCU status**: {info['mcu_status']}")
     if info["mcu_msg"] or info["mcu_log"]:

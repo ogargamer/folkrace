@@ -837,7 +837,10 @@ def build_live_binary_packet(pkt: Dict[str, Any]) -> bytes:
         "last_action": pkt.get("last_action") or "",
         "last_cmd_sent": pkt.get("last_cmd_sent") or "",
     }
-    for tk in ("tof_target0_mm", "tof_target1_mm", "tof_target0_status", "tof_target1_status", "stm32_telem"):
+    for tk in (
+        "tof_target0_mm", "tof_target1_mm", "tof_target0_status", "tof_target1_status", "stm32_telem",
+        "opponents", "race", "race_drawing", "track_flow", "mu_est", "effective_mu",
+    ):
         if tk in pkt:
             meta[tk] = pkt[tk]
     meta_bytes = json.dumps(meta).encode("utf-8")

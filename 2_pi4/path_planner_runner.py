@@ -59,6 +59,7 @@ from flog_logger import (
     encode_recovery_state_id,
     encode_slip_state_id,
 )
+from brain.race_telemetry import empty_race_state
 from brain.planner_config import (
     GRID_X_MIN,
     GRID_X_MAX,
@@ -128,6 +129,9 @@ def stopped_telemetry(mode: str, status: str, recovery_state: str, steer_cmd_deg
         "corridor_right": [],
         "targets": [],
         "shield": {},
+        "opponents": [],
+        "race": empty_race_state(),
+        "race_drawing": {},
     }
 
 
@@ -794,6 +798,12 @@ def run_path_planner():
                         slip_diff_err=active_mcu.get("slip_diff_err") if has_chassis else None,
                         slip_axle_disc=active_mcu.get("slip_axle_disc") if has_chassis else None,
                         slip_accel_mismatch=active_mcu.get("slip_accel_mismatch") if has_chassis else None,
+                        race=brain_telem.get("race"),
+                        opponents=brain_telem.get("opponents"),
+                        gap=brain_telem.get("gap"),
+                        # the full telemetry has the whole track flow, the lean one only these two
+                        track_flow_locked=bool(brain_telem.get("track_flow_locked", (brain_telem.get("track_flow") or {}).get("locked", False))),
+                        track_flow_conf=float(brain_telem.get("track_flow_conf", (brain_telem.get("track_flow") or {}).get("conf", 0.0))),
                     )
                     flog_logger.record_frame_bytes(flog_bytes)
                 except Exception as e:

@@ -15,6 +15,12 @@ import json
 from typing import Dict, List, Tuple, Any, Optional
 import numpy as np
 
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
+
+from brain import planner_config as cfg
+
 # ==============================================================================
 # 1. GA OPTIMIZER & WORKER POOL HYPERPARAMETERS
 # ==============================================================================
@@ -81,16 +87,35 @@ MOVING_OBSTACLE_NAMES: List[str] = [
 #   weight:        share of the weighted average (0 = check only, never trained on)
 #   reverse_lap:   we drive the lap the other way round
 #   opponent_dirs: +1 = along the normal lap direction, -1 = against it
-#   start_slots:   which world-file start pose each opponent takes
+#   start_slots:   which world-file start pose each opponent takes (unused when the races vary, see race_start)
+#   known_map:     we know the map and racing line of the world, like the champion drive. Without it we drive like the
+#                  car does today, and like the champion does whenever it loses its place on the map.
 GA_SCENARIOS: Dict[str, Dict[str, Any]] = {
-    "forward":      {"weight": 0.55, "reverse_lap": False, "opponent_dirs": [1, 1, 1], "start_slots": [0, 1, 2]},
+    "forward_map":  {"weight": 0.35, "reverse_lap": False, "opponent_dirs": [1, 1, 1], "start_slots": [0, 1, 2], "known_map": True},
+    "forward":      {"weight": 0.20, "reverse_lap": False, "opponent_dirs": [1, 1, 1], "start_slots": [0, 1, 2]},
     "reverse_lap":  {"weight": 0.37, "reverse_lap": True, "opponent_dirs": [-1, -1, -1], "start_slots": [2, 1, 0]},
     "one_oncoming": {"weight": 0.08, "reverse_lap": False, "opponent_dirs": [1, -1, 1], "start_slots": [0, 1, 2]},
     "all_oncoming": {"weight": 0.00, "reverse_lap": False, "opponent_dirs": [-1, -1, -1], "start_slots": [0, 1, 2]},
 }
+GA_FORWARD_SCENARIOS: List[str] = ["forward_map", "forward"]  # all robots going the right way
 GA_TRAINING_SCENARIOS: List[str] = [name for name, sc in GA_SCENARIOS.items() if sc["weight"] > 0.0]
 SCENARIO_MIN_SHARE: float = 0.15  # Share of the score that comes from the worst main scenario
 SCENARIO_MAIN_WEIGHT: float = 0.20  # Lighter scenarios (head-on traffic is rare) never count as the worst one
+
+# Every generation drives another race, the same one for all its candidates: otherwise the search learns one race by heart
+VARY_RACES: bool = True
+START_SIDE_M, START_AHEAD_M, START_TURN_DEG = 0.15, 0.10, 8.0  # how badly we can be placed on the start
+CHECK_RACE_SEED: int = 10001  # the final check drives races the search has not seen
+
+
+def race_start(seed: int) -> Dict[str, Any]:
+    """Sensor noise, our place at the start and where the others start (rivals_ahead). The same seed gives the same race."""
+    rng = np.random.default_rng([seed, 77])
+    return {
+        "noise_seed": int(seed),
+        "start_offset": [float(rng.uniform(-a, a)) for a in (START_SIDE_M, START_AHEAD_M, START_TURN_DEG)],
+        "rivals_seed": int(seed),
+    }
 
 
 # ==============================================================================
@@ -222,6 +247,24 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     # Contact
     ("contact_push_s",            0.00,   0.40,  float,  0.00,   "Time (s) to keep driving into something while still moving, before reversing"),
     ("wall_turn_room_m",          0.15,   0.45,  float,  0.40,   "Room (m) left in front of a wall or robot when braking for it"),
+    ("wall_turn_radius_m",        0.20,   0.60,  float,  cfg.WALL_TURN_RADIUS_M, "Turn radius (m) the speed in front of a wall is planned for"),
+    ("recovery_reverse_dist_m",   0.15,   0.40,  float,  cfg.RECOVERY_REVERSE_DIST_M, "How far (m) one reverse goes; the car sees nothing behind it"),
+    # Robots ahead: brake instead of reversing (brain/robot_ahead.py)
+    ("moving_stop_gap_m",         0.00,   0.30,  float,  cfg.MOVING_STOP_GAP_M, "Room (m) left to a moving robot when braking for it"),
+    ("moving_min_speed_mps",      0.00,   1.20,  float,  cfg.MOVING_MIN_SPEED_MPS, "Never slower (m/s) than this behind a moving robot"),
+    ("moving_max_brake_s",        0.30,   2.00,  float,  cfg.MOVING_MAX_BRAKE_S, "Brake this long (s) for a moving robot before reversing after all"),
+    # Known racing line (only acts with a map). Not searched: line_wheelbase_m and line_understeer are measured,
+    # line_grip is set so high that it never limits, the line_converge_*, line_steer_lead_s and line_clear_m belong
+    # to the old follower (line_guide = 0), and so do known_robot_moves and the LAP_ROBOT_* parameters.
+    ("line_speed_scale",          0.90,   1.35,  float,  cfg.LINE_SPEED_SCALE, "On the speeds of the racing line"),
+    ("line_lat_accel",            6.00,  12.00,  float,  cfg.LINE_LAT_ACCEL, "Cornering (m/s^2) allowed in turns tighter than the line's"),
+    ("line_speed_lead_s",        -0.20,   0.10,  float,  cfg.LINE_SPEED_LEAD_S, "The line's speed is taken this much (s) further ahead"),
+    ("line_speed_tau_s",          0.00,   0.25,  float,  cfg.LINE_SPEED_TAU_S, "How strongly (s) the line's acceleration is asked for in advance"),
+    ("line_cte_gain",             2.00,  30.00,  float,  cfg.LINE_CTE_GAIN, "On q_cte: how hard it keeps to the line"),
+    ("line_heading_gain",         0.50,  10.00,  float,  cfg.LINE_HEADING_GAIN, "On q_heading while there is a line"),
+    ("line_margin_m",             0.00,   0.08,  float,  cfg.LINE_MARGIN_M, "The target stays this far (m) inside the free corridor"),
+    ("line_blocked_speed",        0.40,   1.00,  float,  cfg.LINE_BLOCKED_SPEED, "Share of the line's speed where something stands on the line"),
+    ("line_costmap_m",            0.30,   1.20,  float,  cfg.LINE_COSTMAP_M, "How far ahead (m) something on the line slows us"),
 ]
 
 

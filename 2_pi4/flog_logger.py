@@ -9,8 +9,8 @@
       git_commit, upload snapshot, vehicle_config.json, best_planner_genome.json, planner_config).
     - Fixed-size binary frame (FRAME_SIZE; older format versions are still readable):
       2-byte sync word (0xFA 0xCE), raw ToF + chassis telemetry + Pi 4 planner outputs
-      + the three raw slip_ratio inputs + both ToF targets per zone + STM32 / ToF / ESP32 status,
-      ending with CRC16-CCITT.
+      + the three raw slip_ratio inputs + both ToF targets per zone + STM32 / ToF / ESP32 status
+      + other robots, learned walls and known track, ending with CRC16-CCITT.
     - Event records (ESP32 messages, link and failsafe events) are the same size as a frame,
       with their own sync word (0xFA 0xCF), and sit between the frames.
     - Non-blocking Core 1 ingestion into a bounded queue; Core 2/3 background
@@ -40,8 +40,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATA_DIR = os.path.join(BASE_DIR, "data", "recordings")
 
 FLOG_MAGIC = b"FLOG"
-FLOG_VERSION = 3          # version written by this logger
-FLOG_SUPPORTED_VERSIONS = (1, 2, 3)
+FLOG_VERSION = 4          # version written by this logger
+FLOG_SUPPORTED_VERSIONS = (1, 2, 3, 4)
 FRAME_SYNC = b"\xFA\xCE"
 EVENT_SYNC = b"\xFA\xCF"  # text event record (v3+)
 
@@ -68,17 +68,30 @@ HEADER_PREFIX_SIZE = HEADER_PREFIX_STRUCT.size  # 22 bytes
 #   [v3+] status_bits(H): see FlogStatus
 #   [v3+] chassis_age_ms(H), tof_age_ms(4H, sensors 1-4): age of the data this frame's step used; 65535 = n/a
 #   [v3+] pi_temp_c_x10(h), pi_throttled(I): Raspberry Pi firmware throttle flags; INT16_MIN / all ones = n/a
+#   [v4+] race block, RACE_STRUCT (brain/race_telemetry.py; scaled in _pack_race):
+#         race_bits(H): see FlogRace; moving_ms(H), braked_ms(H); wall_laps(B), flow_conf_pct(B)
+#         map: fit_pct(B), strikes(B), searches(B), place(H), places(H), x_mm(h), y_mm(h), yaw_x1e4(h), wheel_scale_x1e4(H)
+#         followed robot on the map: gap_cm(h), side_cm(h), speed_cm_s(h), unseen_ms(H)
+#         gap target: x_mm(h), y_mm(h), width_mm(H)
+#         opponents: count(B), then FLOG_MAX_OPPONENTS times (nearest first)
+#         x_mm(h), y_mm(h), dist_mm(H), closing_cm_s(h), speed_cm_s(h), id(H), age_x10(B), bits(B): see FlogOpponent
 #   crc16(H)
 FRAME_FORMAT_V1 = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3fH"
 FRAME_FORMAT_V2 = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3f3hH"
-FRAME_FORMAT = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3f3h16H16H16BhhHH4HhIH"
+FRAME_FORMAT_V3 = "<2sIIff16H16B8f4h4hHBhH3f3Bb2B4H3f3h16H16H16BhhHH4HhIH"
+FLOG_MAX_OPPONENTS = 3
+RACE_FORMAT = "<HHHBBBBBHHhhhHhhhHhhHB" + "hhHhhHBB" * FLOG_MAX_OPPONENTS
+FRAME_FORMAT = FRAME_FORMAT_V3[:-1] + RACE_FORMAT[1:] + "H"
 FRAME_STRUCT_V1 = struct.Struct(FRAME_FORMAT_V1)
 FRAME_STRUCT_V2 = struct.Struct(FRAME_FORMAT_V2)
+FRAME_STRUCT_V3 = struct.Struct(FRAME_FORMAT_V3)
 FRAME_STRUCT = struct.Struct(FRAME_FORMAT)
-FRAME_STRUCT_BY_VERSION = {1: FRAME_STRUCT_V1, 2: FRAME_STRUCT_V2, 3: FRAME_STRUCT}
-FRAME_BODY_STRUCT = struct.Struct(FRAME_FORMAT[:-1])
+FRAME_STRUCT_BY_VERSION = {1: FRAME_STRUCT_V1, 2: FRAME_STRUCT_V2, 3: FRAME_STRUCT_V3, 4: FRAME_STRUCT}
+FRAME_BODY_STRUCT = struct.Struct(FRAME_FORMAT_V3[:-1])  # everything before the race block
+RACE_STRUCT = struct.Struct(RACE_FORMAT)
 FRAME_SIZE_V1 = FRAME_STRUCT_V1.size
 FRAME_SIZE_V2 = FRAME_STRUCT_V2.size
+FRAME_SIZE_V3 = FRAME_STRUCT_V3.size
 FRAME_SIZE = FRAME_STRUCT.size        # current version
 FRAME_SIZE_BY_VERSION = {v: s.size for v, s in FRAME_STRUCT_BY_VERSION.items()}
 SLIP_TERM_NA = -32768                  # int16 sentinel: terms not reported (older ESP32 firmware)
@@ -102,6 +115,32 @@ class FlogStatus:
     TOF_FRONT_STALE = 1 << 4
     ESTOP_LATCHED = 1 << 5   # ESP32_Main
     DRIVE_STOPPED = 1 << 6   # ESP32_Main
+
+
+class FlogRace:
+    """race_bits of a v4+ frame."""
+    HAS_RACE = 1 << 0         # the brain ran in this frame: the race block says something
+    BRAKING_FOR_ROBOT = 1 << 1
+    PATH_SCOUT = 1 << 2
+    FLOW_LOCKED = 1 << 3
+    WALLS_LOCATED = 1 << 4    # learned walls: own place in them known ...
+    WALLS_TRUSTED = 1 << 5    # ... and in use
+    LAP_ROBOT = 1 << 6
+    MAP = 1 << 7              # the robot drives with a map
+    MAP_LOCATED = 1 << 8
+    MAP_GOOD = 1 << 9
+    MAP_TRUE_PLACE = 1 << 10  # Webots only
+    LINE_SHIFT = 11           # 3 bits: index into LINE_STATES
+
+
+LINE_STATES = ("", "GUIDES", "DRIVES", "BLOCKED", "SHIELD")
+
+
+class FlogOpponent:
+    """bits of one opponent in a v4+ frame."""
+    ONCOMING = 1 << 0
+    SURE = 1 << 1
+    FOLLOWED = 1 << 2
 
 
 class FlogFlag:
@@ -157,6 +196,8 @@ MODE_TO_ID: Dict[str, int] = {
     "RAMP_PIVOT_180_FORWARD": 29,
     "RAMP_PIVOT_180_REVERSE": 30,
     "RAMP_ESCAPE_WIGGLE_ESCAPE": 31,
+    "KNOWN_LINE": 32,
+    "RAMP_KNOWN_LINE": 33,
     "UNKNOWN": 255,
 }
 ID_TO_MODE: Dict[int, str] = {v: k for k, v in MODE_TO_ID.items()}
@@ -425,6 +466,108 @@ def _age_ms(age_s: Optional[float]) -> int:
     return AGE_NA if age_s is None else _clamp_int(age_s * 1000.0, 0, AGE_NA - 1)
 
 
+def _pack_race(
+    race: Optional[Dict[str, Any]],
+    opponents: Optional[Sequence[Dict[str, Any]]],
+    gap: Optional[Sequence[float]],
+    flow_locked: bool,
+    flow_conf: float,
+) -> bytes:
+    """The race block: race_state() of brain/race_telemetry.py, the opponents and the gap target."""
+    def i16(value: float, scale: float) -> int:
+        return _clamp_int(value * scale, -32767, 32767)
+
+    def u16(value: float, scale: float) -> int:
+        return _clamp_int(value * scale, 0, 65535)
+
+    race = race or {}
+    walls, track, robot = race.get("walls"), race.get("map"), race.get("lap_robot")
+    bits = 0
+    if walls is not None:  # only frames of a running brain have it
+        bits |= FlogRace.HAS_RACE
+        bits |= FlogRace.WALLS_LOCATED if walls["located"] else 0
+        bits |= FlogRace.WALLS_TRUSTED if walls["trusted"] else 0
+    if race.get("braking"):
+        bits |= FlogRace.BRAKING_FOR_ROBOT
+    if race.get("path_scout"):
+        bits |= FlogRace.PATH_SCOUT
+    if flow_locked:
+        bits |= FlogRace.FLOW_LOCKED
+    map_vals = (0,) * 9
+    if track is not None:
+        bits |= FlogRace.MAP
+        bits |= FlogRace.MAP_LOCATED if track["located"] else 0
+        bits |= FlogRace.MAP_GOOD if track["good"] else 0
+        bits |= FlogRace.MAP_TRUE_PLACE if track["true_place"] else 0
+        bits |= LINE_STATES.index(track["line"]) << FlogRace.LINE_SHIFT
+        x, y, yaw = track["pose"]
+        map_vals = (
+            _clamp_int(track["fit"] * 100.0, 0, 255), _clamp_int(track["strikes"], 0, 255),
+            _clamp_int(track["searches"], 0, 255), u16(track["place"], 1.0), u16(track["places"], 1.0),
+            i16(x, 1000.0), i16(y, 1000.0), i16(math.remainder(yaw, 2.0 * math.pi), 10000.0),
+            u16(track["wheel_scale"], 10000.0),
+        )
+    robot_vals = (0,) * 4
+    if robot is not None:
+        bits |= FlogRace.LAP_ROBOT
+        robot_vals = (i16(robot["gap"], 100.0), i16(robot["side"], 100.0), i16(robot["speed"], 100.0),
+                      u16(robot["unseen_s"], 1000.0))
+    gx, gy, gw = gap if gap is not None and len(gap) >= 3 else (0.0, 0.0, 0.0)
+    near = sorted(opponents or (), key=lambda o: o["dist"])[:FLOG_MAX_OPPONENTS]
+    opp_vals: List[int] = []
+    for o in near:
+        opp_vals += (
+            i16(o["x"], 1000.0), i16(o["y"], 1000.0), u16(o["dist"], 1000.0), i16(o["closing"], 100.0),
+            i16(o["speed"], 100.0), int(o["id"]) & 0xFFFF, _clamp_int(o["age"] * 10.0, 0, 255),
+            (FlogOpponent.ONCOMING if o["oncoming"] else 0) | (FlogOpponent.SURE if o["sure"] else 0)
+            | (FlogOpponent.FOLLOWED if o["followed"] else 0),
+        )
+    opp_vals += (0,) * (8 * (FLOG_MAX_OPPONENTS - len(near)))
+    return RACE_STRUCT.pack(
+        bits, u16(race.get("moving_s", 0.0), 1000.0), u16(race.get("braked_s", 0.0), 1000.0),
+        _clamp_int(walls["laps"], 0, 255) if walls else 0, _clamp_int(flow_conf * 100.0, 0, 255),
+        *map_vals, *robot_vals,
+        i16(gx, 1000.0), i16(gy, 1000.0), u16(gw, 1000.0), len(near), *opp_vals,
+    )
+
+
+def _unpack_race(vals: Sequence[int]) -> Dict[str, Any]:
+    """Back to the names and units of the brain's telemetry."""
+    bits = vals[0]
+    ran = bool(bits & FlogRace.HAS_RACE)
+    race: Dict[str, Any] = {
+        "braking": bool(bits & FlogRace.BRAKING_FOR_ROBOT), "moving_s": vals[1] / 1000.0, "braked_s": vals[2] / 1000.0,
+        "path_scout": bool(bits & FlogRace.PATH_SCOUT) if ran else None,
+        "walls": {"located": bool(bits & FlogRace.WALLS_LOCATED), "trusted": bool(bits & FlogRace.WALLS_TRUSTED),
+                  "laps": vals[3]} if ran else None,
+        "lap_robot": None, "map": None,
+    }
+    if bits & FlogRace.MAP:
+        line = (bits >> FlogRace.LINE_SHIFT) & 7
+        race["map"] = {
+            "located": bool(bits & FlogRace.MAP_LOCATED), "good": bool(bits & FlogRace.MAP_GOOD),
+            "fit": vals[5] / 100.0, "strikes": vals[6], "searches": vals[7], "place": vals[8], "places": vals[9],
+            "pose": [vals[10] / 1000.0, vals[11] / 1000.0, vals[12] / 10000.0], "wheel_scale": vals[13] / 10000.0,
+            "line": LINE_STATES[line] if line < len(LINE_STATES) else "",
+            "true_place": bool(bits & FlogRace.MAP_TRUE_PLACE),
+        }
+    if bits & FlogRace.LAP_ROBOT:
+        race["lap_robot"] = {"gap": vals[14] / 100.0, "side": vals[15] / 100.0, "speed": vals[16] / 100.0,
+                             "unseen_s": vals[17] / 1000.0}
+    opponents = []
+    for k in range(min(vals[21], FLOG_MAX_OPPONENTS)):
+        x, y, dist, closing, speed, track_id, age, obits = vals[22 + 8 * k:30 + 8 * k]
+        opponents.append({
+            "x": x / 1000.0, "y": y / 1000.0, "dist": dist / 1000.0, "closing": closing / 100.0, "speed": speed / 100.0,
+            "oncoming": bool(obits & FlogOpponent.ONCOMING), "id": track_id, "age": age / 10.0,
+            "sure": bool(obits & FlogOpponent.SURE), "followed": bool(obits & FlogOpponent.FOLLOWED),
+        })
+    return {
+        "race": race, "opponents": opponents, "gap": [vals[18] / 1000.0, vals[19] / 1000.0, vals[20] / 1000.0],
+        "track_flow_locked": bool(bits & FlogRace.FLOW_LOCKED), "track_flow_conf": vals[4] / 100.0,
+    }
+
+
 def encode_state(obj: Any, skip_prefix: str = "") -> Dict[str, Any]:
     """An object's plain attributes and numpy arrays as JSON-safe values (header brain_state)."""
     import numpy as np
@@ -510,6 +653,11 @@ def pack_flog_frame(
     tof_age_s: Optional[Sequence[Optional[float]]] = None,
     pi_temp_c: Optional[float] = None,
     pi_throttled: Optional[int] = None,
+    race: Optional[Dict[str, Any]] = None,
+    opponents: Optional[Sequence[Dict[str, Any]]] = None,
+    gap: Optional[Sequence[float]] = None,
+    track_flow_locked: bool = False,
+    track_flow_conf: float = 0.0,
 ) -> bytes:
     """Packs a single fixed-size binary frame (FLOG_VERSION) with zero JSON/numpy allocations."""
     ts_ticks = _clamp_int(ts_offset_s * 10000.0, 0, 0xFFFFFFFF)
@@ -601,7 +749,7 @@ def pack_flog_frame(
         *(_age_ms(tof_age_s[i] if tof_age_s is not None and i < len(tof_age_s) else None) for i in range(4)),
         PI_TEMP_NA if pi_temp_c is None else _clamp_int(pi_temp_c * 10.0, -32767, 32767),
         PI_THROTTLED_NA if pi_throttled is None else int(pi_throttled) & 0x7FFFFFFF,
-    )
+    ) + _pack_race(race, opponents, gap, track_flow_locked, track_flow_conf)
     return body + struct.pack("<H", crc16_ccitt(body))
 
 
@@ -618,8 +766,8 @@ def pack_flog_event(*, step_counter: int, ts_offset_s: float, text: str) -> byte
 
 
 def unpack_flog_event(raw: bytes, session_start_timestamp: float = 0.0) -> Optional[Dict[str, Any]]:
-    """Unpacks and CRC-verifies one event record."""
-    if len(raw) != FRAME_SIZE or raw[:2] != EVENT_SYNC:
+    """Unpacks and CRC-verifies one event record (as long as a frame of its file's version)."""
+    if len(raw) < FRAME_SIZE_V3 or raw[:2] != EVENT_SYNC:
         return None
     if crc16_ccitt(raw[:-2]) != struct.unpack_from("<H", raw, len(raw) - 2)[0]:
         return None
@@ -629,7 +777,7 @@ def unpack_flog_event(raw: bytes, session_start_timestamp: float = 0.0) -> Optio
         "step_counter": int(step_counter),
         "ts_offset_s": ticks / 10000.0,
         "timestamp": float(session_start_timestamp) + ticks / 10000.0,
-        "text": raw[head:head + min(length, EVENT_TEXT_MAX)].decode("ascii", "replace"),
+        "text": raw[head:head + min(length, len(raw) - head - 2)].decode("ascii", "replace"),
     }
 
 
@@ -715,6 +863,11 @@ def unpack_flog_frame(
         temp, throttled = unpacked[132:134]
         status["pi_temp_c"] = None if temp == PI_TEMP_NA else temp / 10.0
         status["pi_throttled"] = None if throttled == PI_THROTTLED_NA else throttled
+    race: Dict[str, Any] = {
+        "race": None, "opponents": None, "gap": None, "track_flow_locked": None, "track_flow_conf": None,
+    }
+    if version >= 4:
+        race = _unpack_race(unpacked[134:-1])
 
     flags_dict = {
         # Older files set this bit throughout every autonomous run, so it says nothing there
@@ -782,6 +935,7 @@ def unpack_flog_frame(
         **slip_terms,
         **targets,
         **status,
+        **race,
     }
 
 

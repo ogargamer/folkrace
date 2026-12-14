@@ -245,10 +245,12 @@ class HeadlessWebotsWorker:
         scenarios: Optional[List[str]] = None,
         line_up_seed: Optional[int] = None,
         trial: Optional[Dict[str, Any]] = None,
+        race_seed: Optional[int] = None,
     ) -> Tuple[float, Dict[str, Any]]:
         """Sends candidate genome to Webots supervisor and receives 20s run metrics.
 
         trial: extra settings of a single run, see _run_single_trial in tof_path_planner.py.
+        race_seed: which race the scenarios drive (race_start in ga_planner_config.py). None = the world file's.
         """
         fallback_metrics = {
             "distance_m": 0.0,
@@ -282,6 +284,7 @@ class HeadlessWebotsWorker:
                     "scenarios": scenarios,
                     "line_up_seed": line_up_seed,
                     "trial": trial,
+                    "race_seed": race_seed,
                 }) + "\n"
 
                 s.sendall(req.encode("utf-8"))
@@ -397,8 +400,12 @@ class ParallelWorkerPool:
         duration_s: float = EVALUATION_DURATION_S,
         controller: Optional[any] = None,
         scenarios: Optional[List[str]] = None,
+        race_seeds: Optional[List[int]] = None,
     ) -> List[Tuple[float, Dict[str, Any]]]:
-        """Evaluates an entire generation of candidate genomes in parallel."""
+        """Evaluates an entire generation of candidate genomes in parallel.
+
+        race_seeds: one per genome, see evaluate().
+        """
         ctrl = controller or self.controller
         if ctrl and getattr(ctrl, "abort_requested", False):
             return []
@@ -420,7 +427,8 @@ class ParallelWorkerPool:
             worker = worker_q.get()
             try:
                 fitness, metrics = worker.evaluate(
-                    planner_name, genome.to_dict(), duration_s, scenarios=scenarios or GA_TRAINING_SCENARIOS
+                    planner_name, genome.to_dict(), duration_s, scenarios=scenarios or GA_TRAINING_SCENARIOS,
+                    race_seed=race_seeds[cand_idx] if race_seeds else None,
                 )
                 return (cand_idx, fitness, metrics)
             finally:

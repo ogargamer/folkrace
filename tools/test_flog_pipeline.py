@@ -36,6 +36,7 @@ for p in (str(ROOT_DIR), str(PI4_DIR), str(TOOLS_DIR), str(BRAIN_DIR)):
 from flog_logger import (
     FRAME_SIZE,
     FRAME_SIZE_V2,
+    FRAME_SIZE_V3,
     FRAME_SYNC,
     FlogFlag,
     FlogStatus,
@@ -61,7 +62,7 @@ from flight_analyzer import FlightSession
 
 def test_binary_encode_decode_crc():
     print("\n[Test 1] Binary encode/decode & CRC16 integrity...")
-    assert FRAME_SIZE == 269, f"Expected FRAME_SIZE=269 (v3), got {FRAME_SIZE}"
+    assert FRAME_SIZE_V3 == 269 and FRAME_SIZE == 349, (FRAME_SIZE_V3, FRAME_SIZE)  # v3 files must stay readable
     tofs = [0.45 + 0.05 * i for i in range(16)]
     t0_st = [5] * 16
     flags = (
@@ -534,6 +535,154 @@ def test_new_file_per_start_and_health(tmp_dir: Path):
     print("  -> PASSED")
 
 
+def ring_drive(path: str, seconds: float):
+    """A made-up drive round the ring track of test_known_track.py with its map, behind a slower robot now and then.
+    Yields what one brain step needs, and the brain's own answer is not followed."""
+    import numpy as np
+    from brain import known_track as kt
+    from brain.robot_ahead import _ZONES
+    from test_known_track import ring
+
+    ring(path)
+    world = kt.KnownTrack(path)
+    rng, dt, v = np.random.default_rng(5), 1.0 / 60.0, 1.5
+    x, y, yaw = world.start
+    place = world._nearest_place(x, y, 0, world.n // 2)
+    robot = None
+    for k in range(-30, int(seconds / dt)):
+        speed = v if k >= 0 else 0.0
+        goal = world.mid[(place + 8) % world.n]
+        turn = max(-0.06, min(0.06, kt._wrap(math.atan2(-(goal[0] - x), goal[1] - y) - yaw))) if k >= 0 else 0.0
+        x, y = x - speed * dt * math.sin(yaw + 0.5 * turn), y + speed * dt * math.cos(yaw + 0.5 * turn)
+        yaw = kt._wrap(yaw + turn)
+        place = world._nearest_place(x, y, place, 12)
+        r = np.minimum(world._view(np.array([[x, y, yaw, 1.0]]), place, kt._RAYS)[0][0] + rng.normal(0.0, 0.006, 16), 2.4)
+        if k % 480 == 0 and k > 0:
+            robot = float(place) + 1.1 / world.step_m  # a robot appears ahead
+        if robot is not None:
+            robot += 0.95 * dt / world.step_m
+            at = world.mid[int(robot) % world.n]
+            c, s = math.cos(yaw), math.sin(yaw)
+            ox, oy = c * (at[0] - x) + s * (at[1] - y), -s * (at[0] - x) + c * (at[1] - y)
+            if oy < 0.3:
+                robot = None
+            for z, (x0, y0, dx, dy, _) in enumerate(_ZONES):
+                along, off = (ox - x0) * dx + (oy - y0) * dy, abs((ox - x0) * dy - (oy - y0) * dx)
+                if along > 0.0 and off < 0.08:
+                    r[z] = min(r[z], along - math.sqrt(0.08 ** 2 - off ** 2))
+        yield r.tolist(), speed, turn / dt, yaw, dt
+
+
+def test_robots_and_track_knowledge(tmp_dir: Path):
+    print("\n[Test 1g] Other robots, learned walls and known track: brain -> .flog v4 -> .db -> analyzer, live packet...")
+    import struct
+    from flog_logger import FLOG_MAGIC, HEADER_PREFIX_NO_CRC_STRUCT, LINE_STATES, crc16_ccitt
+    from brain.race_telemetry import empty_race_state, race_line
+    from flight_analyzer import format_digest_markdown, format_frame_markdown, format_window_table
+
+    def frame(**kw) -> bytes:
+        return pack_flog_frame(step_counter=1, ts_offset_s=0.0, sim_time=0.0, dt=1 / 60.0, tof_ranges_m=[1.0] * 16, **kw)
+
+    # Everything comes back as it went in, only the nearest three robots are kept
+    robots = [{"x": -0.4 + 0.2 * i, "y": 1.5 - 0.3 * i, "dist": 1.5 - 0.3 * i, "closing": 0.5, "speed": -0.25, "oncoming": i == 1,
+               "id": 70 + i, "age": 0.4, "sure": i != 2, "followed": i == 3} for i in range(4)]
+    race = {
+        "braking": True, "moving_s": 0.25, "braked_s": 0.4, "path_scout": True,
+        "walls": {"located": True, "trusted": False, "laps": 3},
+        "lap_robot": {"gap": 1.25, "side": -0.2, "speed": 1.1, "unseen_s": 0.05},
+        "map": {"located": True, "good": True, "fit": 0.91, "strikes": 1, "searches": 2, "place": 140, "places": 412,
+                "pose": [-3.21, 4.5, -3.1], "wheel_scale": 1.0312, "line": "GUIDES", "true_place": False},
+    }
+    dec = unpack_flog_frame(frame(race=race, opponents=robots, gap=[-0.12, 1.1, 0.45], track_flow_locked=True,
+                                  track_flow_conf=0.87, mode_id=encode_mode_id("KNOWN_LINE")), 0.0)
+    assert dec["race"] == race, dec["race"]
+    assert dec["opponents"] == [{k: round(v, 3) if isinstance(v, float) else v for k, v in o.items()} for o in robots[:0:-1]]
+    assert dec["gap"] == [-0.12, 1.1, 0.45] and dec["track_flow_locked"] and dec["track_flow_conf"] == 0.87
+    assert dec["mode"] == "KNOWN_LINE"
+    for line in LINE_STATES:
+        race["map"]["line"] = line
+        assert unpack_flog_frame(frame(race=race), 0.0)["race"]["map"]["line"] == line
+    assert unpack_flog_frame(frame(), 0.0)["race"] == empty_race_state()
+    assert "BRAKING FOR ROBOT" in race_line(robots, race) and "no map" in race_line([], empty_race_state())
+
+    # A v3 file, text events included: readable, and the new values are unknown, not zero
+    def v3(record: bytes) -> bytes:
+        body = record[:FRAME_SIZE_V3 - 2]
+        return body + struct.pack("<H", crc16_ccitt(body))
+
+    prefix = HEADER_PREFIX_NO_CRC_STRUCT.pack(FLOG_MAGIC, 3, FRAME_SIZE_V3, 1700000000.0, 2)
+    old = tmp_dir / "legacy_v3.flog"
+    old.write_bytes(prefix + struct.pack("<H", crc16_ccitt(prefix + b"{}")) + b"{}"
+                    + v3(frame()) + v3(pack_flog_event(step_counter=1, ts_offset_s=0.0, text="old event")) + v3(frame()))
+    reader = FlogReader(str(old))
+    frames = list(reader.iter_frames())
+    assert len(frames) == 2 and [e["text"] for e in reader.events] == ["old event"]
+    assert all(frames[0][k] is None for k in ("race", "opponents", "gap", "track_flow_locked"))
+    assert frames[0]["tof_front_stale"] is False
+
+    # A drive with a map and other robots. The log gets what the 60 Hz loop has: the lean telemetry
+    map_path = str(tmp_dir / "ring.json")
+    brain = AutonomousBrain()
+    logger = BinaryFlightLogger(output_dir=str(tmp_dir / "robots"), session_name="robots", flush_interval_s=0.02)
+    logger.start()
+    seconds, sent, packets, drawn = 42.0, [], 0, set()
+    for k, (tofs, v, gyro, yaw, dt) in enumerate(ring_drive(map_path, seconds)):
+        if k == 0:
+            brain.use_known_track(map_path)
+        full = k % 20 == 0
+        v_cmd, steer, tel = brain.step(tofs, v_est=v, steer_actual_rad=0.0, gyro_z_rad_s=gyro, dt=dt, sim_time_s=k * dt,
+                                       full_telemetry=full, imu_yaw_rad=yaw)
+        if full:  # what the web GUI gets
+            packet = build_live_binary_packet(tel)
+            meta = json.loads(packet[-struct.unpack_from("<I", packet, 228)[0]:])
+            assert meta["race"] == tel["race"] and meta["race_drawing"] == tel["race_drawing"] and "track_flow" in meta
+            json.dumps(tel["race_drawing"], allow_nan=False)
+            drawn |= set(tel["race_drawing"])
+            packets += 1
+        if k * dt < seconds - 12.0:
+            continue
+        flow = tel.get("track_flow") or {}
+        sent.append(tel)
+        logger.record_frame_bytes(pack_flog_frame(
+            step_counter=k + 1, ts_offset_s=k * dt, sim_time=k * dt, dt=dt, tof_ranges_m=tofs, v_est=v, yaw_deg=math.degrees(yaw),
+            gyro_z=gyro, v_cmd=v_cmd, steer_cmd_deg=math.degrees(steer), mode_id=encode_mode_id(tel["mode"]),
+            flags=FlogFlag.PLANNER_RUNNING | FlogFlag.BRAIN_STEPPED | FlogFlag.HAS_IMU_YAW | FlogFlag.IMU_ONLINE
+            | FlogFlag.STM32_FRONT | FlogFlag.STM32_REAR | FlogFlag.MCU_MAIN_CONNECTED | FlogFlag.MCU_TOF_CONNECTED,
+            race=tel["race"], opponents=tel["opponents"], gap=tel["gap"],
+            track_flow_locked=tel.get("track_flow_locked", flow.get("locked", False)),
+            track_flow_conf=tel.get("track_flow_conf", flow.get("conf", 0.0)),
+        ))
+    logger.stop()
+    assert {"known_line", "known_walls", "learned_walls", "lap_robot_at"} <= drawn, drawn
+
+    db = tmp_dir / "robots.db"
+    reconstruct_flog_to_db(logger.flog_path, str(db))
+    sess = FlightSession(db)
+    assert len(sess.frames) == len(sent)
+    assert "UNKNOWN" not in {f["mode"] for f in sess.frames}
+    for f, tel in zip(sess.frames, sent):
+        assert f["on_line"] == (tel["race"]["map"]["line"] in ("GUIDES", "DRIVES"))
+        assert f["robot_sure"] == any(o["sure"] for o in tel["opponents"])
+        assert f["walls_trusted"] == tel["race"]["walls"]["trusted"] and f["braking"] == tel["race"]["braking"]
+    kpi = sess.build_digest()["kpis"]["race"]
+    assert kpi["has_map"] and kpi["map_good_pct"] > 80.0 and kpi["robot_pct"] > 0.0 and kpi["learned_walls_pct"] > 0.0, kpi
+    digest = format_digest_markdown(sess.build_digest())
+    assert "| Other robots |" in digest and "| Track knowledge |" in digest
+    near = sess.query_frames(robot_only=True, limit=3)
+    info = sess.inspect_frame(near[0]["frame_id"])
+    text = format_frame_markdown(info)
+    assert "**Robot " in text and "**Known track**" in text and "R" in info["ascii_radar"].split("Legend")[0].split("\n", 1)[1]
+    assert "m" in near[0]["robot"] and "robot" in format_window_table(sess.inspect_window(1, 5)).splitlines()[0]
+    import sqlite3
+    conn = sqlite3.connect(str(db))
+    kinds = {row[0] for row in conn.execute("SELECT DISTINCT event_type FROM events")}
+    conn.close()
+    assert {"OPPONENT", "KNOWN_TRACK", "LEARNED_WALLS"} <= kinds, kinds
+    out = sess.export_bundle(out_dir=str(tmp_dir / "robots_export"), formats=["csv", "npz"])
+    assert "robot_dist" in Path(out["csv"]).read_text(encoding="utf-8").splitlines()[0]
+    print(f"  -> PASSED ({packets} live packets, {kpi})")
+
+
 def test_power_loss_truncation_and_corruption_recovery(tmp_dir: Path):
     print("\n[Test 2] Power-loss mid-frame truncation & mid-stream corruption recovery...")
     log_dir = tmp_dir / "trunc_test"
@@ -569,7 +718,7 @@ def test_power_loss_truncation_and_corruption_recovery(tmp_dir: Path):
     trunc_path.write_bytes(raw_all[:-47])
 
     hdr, frames, stats = read_flog_file(str(trunc_path))
-    assert hdr["format_version"] == 3
+    assert hdr["format_version"] == 4
     assert len(frames) == 24, f"Expected 24 valid frames, got {len(frames)}"
     assert stats["truncated_tail_bytes"] == FRAME_SIZE - 47
     assert frames[-1]["step_counter"] == 24
@@ -982,6 +1131,7 @@ def main():
         test_status_and_events(SCRATCH_DIR)
         test_code_snapshot_and_replay(SCRATCH_DIR)
         test_new_file_per_start_and_health(SCRATCH_DIR)
+        test_robots_and_track_knowledge(SCRATCH_DIR)
         test_power_loss_truncation_and_corruption_recovery(SCRATCH_DIR)
         test_full_reconstruction_and_flight_analyzer(SCRATCH_DIR)
         test_uart_bridge_skips_compensator_on_planner_path()
