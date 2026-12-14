@@ -441,10 +441,12 @@ def run_suite(genes: Dict[str, Any], verbose: bool = True) -> List[Dict[str, Any
     tofs_bf = {n: 0.30 for n in _SNAMES}
     v_bf, st_bf, tel_bf = brain.step(tofs_bf, v_est=2.5, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=1.0/60.0, sim_time_s=1.0, full_telemetry=False)
     bf_ok = ("PIVOT" not in str(tel_bf.get("mode", ""))) and (v_bf < 2.5)
-    # Very close wall at 0.16m at low speed (0.4 m/s): MUST immediately trigger PIVOT_REVERSE
+    # Very close wall at 0.16m at low speed (0.4 m/s): MUST trigger PIVOT_REVERSE as soon as the genome's contact_push_s
+    # is over (0 = in the first frame)
     brain.reset()
     tofs_close = {n: 0.16 for n in _SNAMES}
-    v_cl, st_cl, tel_cl = brain.step(tofs_close, v_est=0.4, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=1.0/60.0, sim_time_s=1.0, full_telemetry=False)
+    for k in range(1 + int(float(genes.get("contact_push_s", 0.0)) * 60.0)):
+        v_cl, st_cl, tel_cl = brain.step(tofs_close, v_est=0.4, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=1.0/60.0, sim_time_s=1.0 + k / 60.0, full_telemetry=False)
     close_ok = ("PIVOT" in str(tel_cl.get("mode", ""))) or (v_cl <= 0.0)
     record(
         "S13_brake_first_vs_close_reverse",

@@ -162,8 +162,13 @@ RACE_GENES: Tuple[str, ...] = (
     "shield_check_horizon_s", "shield_speed_horizon_gain", "shield_skip_s_m", "shield_brake_scale",
     "shield_max_check_dist_m", "shield_rev_dist_m",
 )
+# Only the genes that act while the map is in use; how the robot drives without one stays nearly as it is
+MAP_GENES: Tuple[str, ...] = tuple(g for g in RACE_GENES if g not in (
+    "q_cte", "q_heading", "r_accel", "v_corner_factor", "blind_turn_kappa", "flow_speed_blend", "flow_v_corner_scale",
+    "wall_turn_room_m", "wall_turn_radius_m", "path_w_depth", "path_w_side", "path_w_center", "path_w_last_path",
+))
 GENE_SETS: Dict[str, Tuple[str, ...]] = {
-    "race": RACE_GENES, "quick": QUICK_GENES, "flow": FLOW_FOCUSED_GENES, "shield": SHIELD_FOCUSED_GENES,
+    "race": RACE_GENES, "map": MAP_GENES, "quick": QUICK_GENES, "flow": FLOW_FOCUSED_GENES, "shield": SHIELD_FOCUSED_GENES,
 }
 
 
@@ -310,6 +315,18 @@ class CMAESOptimizerAdapter:
         """Centre of the current search distribution: the estimate least affected by noisy runs."""
         return self._u_to_genome(list(np.clip(self.es.result.xfavorite, 0.0, 1.0)))
 
+    def search_window(self) -> Dict[str, Any]:
+        """Where the search looks now. Per gene: centre, centre -/+ one spread (about two thirds of the candidates),
+        allowed minimum and maximum. `width` is the middle spread as a share of the allowed range."""
+        centre = np.clip(self.es.result.xfavorite, 0.0, 1.0)
+        spread = np.asarray(self.es.stds, dtype=float)
+        genes = {}
+        for i, c, s in zip(self.active_indices, centre, spread):
+            lo, span = float(self.lower[i]), float(self.span_safe[i])
+            u = (c, max(0.0, c - s), min(1.0, c + s), 0.0, 1.0)
+            genes[self.spec_names[i]] = [round(lo + float(v) * span, 5) for v in u]
+        return {"width": round(float(np.median(spread)), 4), "genes": genes}
+
     def tell(self, fitnesses: List[float]):
         """Feeds scalar fitness scores back to CMA-ES (minimizing negative fitness)."""
         if self.last_candidates_u is None or len(self.last_candidates_u) != len(fitnesses):
@@ -401,7 +418,7 @@ class GAController:
         self.abort_requested = False
         self._pool = None  # Active ParallelWorkerPool
         self._preview_worker = None  # Active rendered preview worker
-        self.on_generation_done = None  # callback(gen, planner, metrics, genome, fitnesses, elapsed_s)
+        self.on_generation_done = None  # callback(gen, planner, metrics, genome, fitnesses, elapsed_s, crashes, search_window)
         self.on_status_change = None    # callback(status_str)
 
     def pause(self):
@@ -731,6 +748,7 @@ def run_genetic_algorithm(
                 "Best_Laps",
                 "Crash_Count",
                 "Gen_Time_s",
+                "Search_Width",
             ])
 
     algo_name = "CMA-ES (Covariance Matrix Adaptation)" if is_cma else "GENETIC ALGORITHM"
@@ -868,6 +886,7 @@ def run_genetic_algorithm(
                         }, f, indent=2)
 
                 # Append to History CSV
+                search_window = cma_adapters[p].search_window() if is_cma and cma_adapters[p] is not None else {}
                 with open(hist_csv_file, "a", newline="", encoding="utf-8") as f:
                     writer = csv.writer(f)
                     writer.writerow([
@@ -880,6 +899,7 @@ def run_genetic_algorithm(
                         gen_best_metrics.get("laps_completed", 0),
                         gen_crashes,
                         round(t_p_elapsed, 2),
+                        search_window.get("width", ""),
                     ])
 
                 # Trigger GUI / Listener Callback
@@ -893,6 +913,7 @@ def run_genetic_algorithm(
                             fitnesses,
                             t_p_elapsed,
                             gen_crashes,
+                            search_window,
                         )
                     except Exception as cb_err:
                         print(f"[Optimizer] Callback error: {cb_err}", flush=True)
@@ -979,6 +1000,7 @@ def run_genetic_algorithm(
                         "best_metrics": best_metrics_map[p],
                         "best_genome": best_genomes[p].to_dict() if best_genomes[p] else {},
                         "population": [g.to_dict() for g in populations[p]],
+                        "search_window": search_window,
                         "total_elapsed_s": round(total_elapsed_s, 1),
                         "eval_duration_s": round(current_eval_duration_s, 1),
                     }, f, indent=2)
@@ -1036,7 +1058,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-track2", dest="use_track2", action="store_false", default=USE_TRACK2, help="Train only with all robots going the right way")
     parser.add_argument("--use-track2", dest="use_track2", action="store_true", help="Train on all weighted scenarios (default)")
     parser.add_argument("--sigma0", type=float, default=CMA_SIGMA0, help="Initial CMA-ES step size in normalized [0, 1] space")
-    parser.add_argument("--active-genes", type=str, default="all", help="Gene subset to evolve: 'all', a name in GENE_SETS ('race', 'quick', 'flow', 'shield'), or comma-separated list")
+    parser.add_argument("--active-genes", type=str, default="all", help="Gene subset to evolve: 'all', a name in GENE_SETS ('race', 'map', 'quick', 'flow', 'shield'), or comma-separated list")
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to store checkpoint, history CSV, and best_planner_genome.json")
     parser.add_argument("--scenarios", type=str, default=None, help="Comma-separated GA_SCENARIOS names (default: all with a weight)")
     parser.add_argument("--max-minutes", type=float, default=None, help="Stop the search after this many minutes; the final check runs afterwards")

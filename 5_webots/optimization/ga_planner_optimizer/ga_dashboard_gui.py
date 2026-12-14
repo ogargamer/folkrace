@@ -63,6 +63,7 @@ from PyQt5.QtWidgets import (
     QFrame,
     QProgressBar,
     QSplitter,
+    QStyledItemDelegate,
 )
 
 import matplotlib
@@ -94,7 +95,7 @@ PLANNER_COLORS = {
 
 class GAWorkerThread(QThread):
     """Background execution thread running the parallel GA / CMA-ES optimizer."""
-    gen_completed = pyqtSignal(int, str, dict, dict, list, float, int)
+    gen_completed = pyqtSignal(int, str, dict, dict, list, float, int, dict)
     status_changed = pyqtSignal(str)
     finished_all = pyqtSignal()
 
@@ -128,8 +129,9 @@ class GAWorkerThread(QThread):
         self.controller.on_generation_done = self._on_gen_done
         self.controller.on_status_change = self._on_status_change
 
-    def _on_gen_done(self, gen: int, planner: str, metrics: dict, genome: dict, fits: list, elapsed: float, crashes: int = 0):
-        self.gen_completed.emit(gen, planner, metrics, genome, fits, elapsed, crashes)
+    def _on_gen_done(self, gen: int, planner: str, metrics: dict, genome: dict, fits: list, elapsed: float, crashes: int = 0,
+                     search_window: Optional[dict] = None):
+        self.gen_completed.emit(gen, planner, metrics, genome, fits, elapsed, crashes, search_window or {})
 
     def _on_status_change(self, status: str):
         self.status_changed.emit(status)
@@ -182,6 +184,18 @@ class GAWorkerThread(QThread):
         self.controller.stop_and_save()
 
 
+TREND_GENS = 10      # generations averaged in the progress line
+AT_LIMIT_SHARE = 0.03  # a window centre this near to the end of its allowed range is marked
+
+
+def _lap_length_m() -> Optional[float]:
+    try:
+        with open(os.path.join(CURR_DIR, "data", "track_main_map.json"), "r", encoding="utf-8") as f:
+            return float(json.load(f)["lap_m"])
+    except (OSError, KeyError, ValueError):
+        return None
+
+
 class MatplotlibCanvas(FigureCanvas):
     """Dark-themed multi-curve real-time Matplotlib canvas."""
 
@@ -190,62 +204,84 @@ class MatplotlibCanvas(FigureCanvas):
         super().__init__(self.fig)
         self.setParent(parent)
 
-        self.axs = self.fig.subplots(2, 2)
-        self.fig.tight_layout(pad=3.0)
+        self.axs = self.fig.subplot_mosaic([["fitness", "fitness", "window"], ["distance", "speed", "crashes"]])
+        self.lap_m = _lap_length_m()
         self._setup_dark_axes()
+        self.fig.tight_layout(pad=3.0)
 
     def _setup_dark_axes(self):
-        for ax_row in self.axs:
-            for ax in ax_row:
-                ax.set_facecolor("#1E293B")
-                ax.tick_params(colors="#94A3B8", labelsize=8)
-                for spine in ax.spines.values():
-                    spine.set_color("#334155")
-                ax.grid(True, linestyle=":", alpha=0.3, color="#64748B")
+        for ax in self.axs.values():
+            ax.set_facecolor("#1E293B")
+            ax.tick_params(colors="#94A3B8", labelsize=8)
+            for spine in ax.spines.values():
+                spine.set_color("#334155")
+            ax.grid(True, linestyle=":", alpha=0.3, color="#64748B")
 
     def update_plots(self, data_by_planner: Dict[str, Dict[str, List[Any]]]):
-        for ax_row in self.axs:
-            for ax in ax_row:
-                ax.clear()
+        for ax in self.axs.values():
+            ax.clear()
         self._setup_dark_axes()
 
-        # Titles
-        self.axs[0, 0].set_title("Fitness Score Progression", color="#F8FAFC", fontsize=10, fontweight="bold")
-        self.axs[0, 1].set_title("Distance in 30.0s (m)", color="#F8FAFC", fontsize=10, fontweight="bold")
-        self.axs[1, 0].set_title("Average Velocity (m/s)", color="#F8FAFC", fontsize=10, fontweight="bold")
-        self.axs[1, 1].set_title("Fatal Failure / Crash Count", color="#F8FAFC", fontsize=10, fontweight="bold")
+        for name, title in {
+            "fitness": "Score per Generation (average of all candidates shows progress, best is mostly luck)",
+            "window": "Search Window Width (% of allowed range)",
+            "distance": "Distance of the Best Run (m)",
+            "speed": "Speed of the Best Run (m/s)",
+            "crashes": "Fatal Failure / Crash Count",
+        }.items():
+            self.axs[name].set_title(title, color="#F8FAFC", fontsize=9, fontweight="bold")
 
-        # Reference lines on distance plot
-        self.axs[0, 1].axhline(y=14.109, color="#F59E0B", linestyle="--", alpha=0.7, label="1 Lap (14.1m)")
-        self.axs[0, 1].axhline(y=28.218, color="#EF4444", linestyle=":", alpha=0.7, label="2 Laps (28.2m)")
+        if self.lap_m:
+            self.axs["distance"].axhline(y=self.lap_m, color="#F59E0B", linestyle="--", alpha=0.7, label=f"1 Lap ({self.lap_m:.1f}m)")
+            self.axs["distance"].axhline(y=2 * self.lap_m, color="#EF4444", linestyle=":", alpha=0.7, label=f"2 Laps ({2 * self.lap_m:.1f}m)")
 
         n_planners = len(data_by_planner)
         for i, (p_name, p_data) in enumerate(data_by_planner.items()):
             c_main = PLANNER_COLORS.get(p_name, "#38BDF8")
             gens = p_data["gen"]
-            short_name = p_name.replace("OPTION_", "Opt").replace("_BVP", "-BVP").replace("_SL_MPC", "-MPC").replace("_SEPTIC", "-Septic")
+            short_name = p_name.replace("OPTION_", "Opt").replace("_SL_MPC", "-MPC")
 
-            # 1. Fitness
-            self.axs[0, 0].plot(gens, p_data["best_fit"], "-o", color=c_main, label=f"{short_name}", markersize=4, linewidth=1.8)
+            # Every generation drives another race, so the average is also shown over several generations
+            mean_fit = p_data["mean_fit"]
+            trend = [float(np.mean(mean_fit[max(0, k + 1 - TREND_GENS):k + 1])) for k in range(len(mean_fit))]
+            self.axs["fitness"].plot(gens, p_data["best_fit"], "-", color="#94A3B8", label="Best", linewidth=1.0, alpha=0.8)
+            self.axs["fitness"].plot(gens, mean_fit, "o", color=c_main, label="Average", markersize=4, alpha=0.6)
+            self.axs["fitness"].plot(gens, trend, "-", color="#34D399", label=f"Average of the last {TREND_GENS} generations", linewidth=2.2)
 
-            # 2. Distance
-            self.axs[0, 1].plot(gens, p_data["dist"], "-s", color=c_main, label=f"{short_name}", markersize=4, linewidth=1.8)
+            self.axs["window"].plot(gens, [100.0 * w for w in p_data["width"]], "-o", color=c_main, label=short_name, markersize=4, linewidth=1.8)
+            self.axs["distance"].plot(gens, p_data["dist"], "-s", color=c_main, label=short_name, markersize=4, linewidth=1.8)
+            self.axs["speed"].plot(gens, p_data["speed"], "-^", color=c_main, label=short_name, markersize=4, linewidth=1.8)
 
-            # 3. Speed
-            self.axs[1, 0].plot(gens, p_data["speed"], "-^", color=c_main, label=f"{short_name}", markersize=4, linewidth=1.8)
-
-            # 4. Crashes
             width = 0.25
             offset = (i - (n_planners - 1) / 2.0) * width
-            self.axs[1, 1].bar(np.array(gens) + offset, p_data["crashes"], width=width, color=c_main, alpha=0.8, label=f"{short_name}")
+            self.axs["crashes"].bar(np.array(gens) + offset, p_data["crashes"], width=width, color=c_main, alpha=0.8, label=short_name)
 
-        for ax_row in self.axs:
-            for ax in ax_row:
-                if ax.has_data():
-                    ax.legend(facecolor="#0F172A", edgecolor="#334155", labelcolor="#E2E8F0", fontsize=7)
+        widths = [w for p_data in data_by_planner.values() for w in p_data["width"] if np.isfinite(w)]
+        if widths:
+            self.axs["window"].set_ylim(0.0, 110.0 * max(widths))
+        else:
+            self.axs["window"].text(0.5, 0.5, "Not recorded for this run", transform=self.axs["window"].transAxes,
+                                    ha="center", va="center", color="#94A3B8", fontsize=9)
+        for ax in self.axs.values():
+            if ax.has_data():
+                ax.legend(facecolor="#0F172A", edgecolor="#334155", labelcolor="#E2E8F0", fontsize=7)
 
         self.fig.tight_layout(pad=2.2)
         self.draw()
+
+
+class WindowBarDelegate(QStyledItemDelegate):
+    """Draws one gene's search window (bar) and its centre (line) inside the allowed range (full width)."""
+
+    def paint(self, painter, option, index):
+        shares = index.data(Qt.UserRole)
+        if shares is None:
+            return
+        left, w, mid = option.rect.left() + 6, option.rect.width() - 12, option.rect.center().y()
+        low, centre, high = (left + int(w * s) for s in shares)
+        painter.fillRect(left, mid - 3, w, 6, QColor("#334155"))
+        painter.fillRect(low, mid - 3, max(2, high - low), 6, QColor("#3B82F6"))
+        painter.fillRect(centre - 1, mid - 7, 3, 14, QColor("#F8FAFC"))
 
 
 class GADashboardGUI(QMainWindow):
@@ -603,23 +639,35 @@ class GADashboardGUI(QMainWindow):
         # Bottom Left: Generational History Table
         table_group = QGroupBox("Generational Performance Log (Updates Once Per Gen)")
         table_layout = QVBoxLayout(table_group)
-        self.table = QTableWidget(0, 8)
+        self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels([
-            "Gen", "Planner", "Best Fit", "Mean Fit", "Dist (m)", "Speed (m/s)", "Crashes", "Time (s)"
+            "Gen", "Planner", "Best Fit", "Avg Fit", "Dist (m)", "Speed (m/s)", "Crashes", "Time (s)", "Window"
         ])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
         table_layout.addWidget(self.table)
         bottom_layout.addWidget(table_group, stretch=3)
 
-        # Bottom Right: Champion Genome Parameter Cards
+        # Bottom Right: Search Window per Gene and Champion Genome Parameter Cards
+        right_tabs = QTabWidget()
+        self.window_table = QTableWidget(0, 5)
+        self.window_table.setHorizontalHeaderLabels(["Parameter", "Centre", "Window", "In Allowed Range", "At Limit"])
+        self.window_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.window_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.window_table.verticalHeader().setVisible(False)
+        self.window_table.verticalHeader().setDefaultSectionSize(26)
+        self.window_table.setItemDelegateForColumn(3, WindowBarDelegate(self.window_table))
+        self.window_table.setToolTip("Where the search looks now: about two thirds of the candidates lie in the window. "
+                                     "CMA-ES only. A centre at a limit suggests that the allowed range is too narrow.")
+        right_tabs.addTab(self.window_table, "Search Window")
         params_group = QGroupBox("Live Leaderboard & Champion Parameters (Option 2: SL-MPC)")
         params_layout = QVBoxLayout(params_group)
 
         self.txt_champion = QTextEdit()
         self.txt_champion.setReadOnly(True)
         params_layout.addWidget(self.txt_champion)
-        bottom_layout.addWidget(params_group, stretch=2)
+        right_tabs.addTab(params_group, "Champion")
+        bottom_layout.addWidget(right_tabs, stretch=3)
 
         splitter.addWidget(bottom_frame)
         splitter.setSizes([450, 300])
@@ -739,48 +787,58 @@ class GADashboardGUI(QMainWindow):
         self.chk_track2.setEnabled(True)
         self.algo_combo.setEnabled(True)
 
-    def on_generation_update(self, gen: int, planner: str, metrics: dict, genome: dict, fits: list, elapsed: float, crashes: int = 0):
-        # 1. Update Data Structure
-        if planner not in self.data_by_planner:
-            self.data_by_planner[planner] = {
-                "gen": [],
-                "best_fit": [],
-                "mean_fit": [],
-                "dist": [],
-                "speed": [],
-                "crashes": [],
-            }
+    def _add_generation(self, gen: int, planner: str, crashes: int, time_s: float, **values: float):
+        """One generation into the chart data and the table."""
+        data = self.data_by_planner.setdefault(
+            planner, {k: [] for k in ("gen", "best_fit", "mean_fit", "dist", "speed", "crashes", "width")})
+        for key, value in dict(values, gen=gen, crashes=crashes).items():
+            data[key].append(value)
 
+        row_idx = self.table.rowCount()
+        self.table.insertRow(row_idx)
+        cells = [
+            str(gen), planner.replace("OPTION_", "Opt").replace("_SL_MPC", "-MPC"), f"{values['best_fit']:.1f}",
+            f"{values['mean_fit']:.1f}", f"{values['dist']:.2f}", f"{values['speed']:.2f}", str(crashes), f"{time_s:.1f}",
+            f"{100.0 * values['width']:.1f} %" if np.isfinite(values["width"]) else "-",
+        ]
+        for col, text in enumerate(cells):
+            self.table.setItem(row_idx, col, QTableWidgetItem(text))
+
+    def _show_search_window(self, genes: Dict[str, List[float]]):
+        self.window_table.setRowCount(len(genes))
+        for row, (name, (centre, low, high, lo, hi)) in enumerate(genes.items()):
+            shares = [(v - lo) / (hi - lo) for v in (low, centre, high)]
+            limit = "minimum" if shares[1] < AT_LIMIT_SHARE else "maximum" if shares[1] > 1.0 - AT_LIMIT_SHARE else ""
+            for col, text in ((0, name), (1, f"{centre:.3f}"), (2, f"{low:.3f} - {high:.3f}"), (4, limit)):
+                item = QTableWidgetItem(text)
+                if limit:
+                    item.setForeground(QColor("#FBBF24"))
+                self.window_table.setItem(row, col, item)
+            bar = QTableWidgetItem()
+            bar.setData(Qt.UserRole, shares)
+            bar.setToolTip(f"Allowed: {lo:g} to {hi:g}")
+            self.window_table.setItem(row, 3, bar)
+
+    def on_generation_update(self, gen: int, planner: str, metrics: dict, genome: dict, fits: list, elapsed: float,
+                             crashes: int = 0, search_window: Optional[dict] = None):
+        search_window = search_window or {}
         best_fit = float(max(fits)) if fits else 0.0
         mean_fit = float(np.mean(fits)) if fits else 0.0
         dist_m = float(metrics.get("distance_m", 0.0))
         speed_mps = float(metrics.get("mean_speed_mps", 0.0))
         crashes_count = int(crashes) if crashes > 0 else sum(1 for f in fits if f < -2000.0)
+        width = float(search_window.get("width", np.nan))
 
-        self.data_by_planner[planner]["gen"].append(gen)
-        self.data_by_planner[planner]["best_fit"].append(best_fit)
-        self.data_by_planner[planner]["mean_fit"].append(mean_fit)
-        self.data_by_planner[planner]["dist"].append(dist_m)
-        self.data_by_planner[planner]["speed"].append(speed_mps)
-        self.data_by_planner[planner]["crashes"].append(crashes_count)
-
-        # 2. Update Table
-        row_idx = self.table.rowCount()
-        self.table.insertRow(row_idx)
-        self.table.setItem(row_idx, 0, QTableWidgetItem(str(gen)))
-        self.table.setItem(row_idx, 1, QTableWidgetItem(planner.replace("OPTION_", "Opt").replace("_SL_MPC", "-MPC")))
-        self.table.setItem(row_idx, 2, QTableWidgetItem(f"{best_fit:.1f}"))
-        self.table.setItem(row_idx, 3, QTableWidgetItem(f"{mean_fit:.1f}"))
-        self.table.setItem(row_idx, 4, QTableWidgetItem(f"{dist_m:.2f}"))
-        self.table.setItem(row_idx, 5, QTableWidgetItem(f"{speed_mps:.2f}"))
-        self.table.setItem(row_idx, 6, QTableWidgetItem(str(crashes)))
-        self.table.setItem(row_idx, 7, QTableWidgetItem(f"{elapsed:.1f}"))
+        # 1. Update Data Structure, Table and Search Window
+        self._add_generation(gen, planner, crashes_count, elapsed, best_fit=best_fit, mean_fit=mean_fit,
+                             dist=dist_m, speed=speed_mps, width=width)
         self.table.scrollToBottom()
+        self._show_search_window(search_window.get("genes", {}))
 
-        # 3. Update Plots
+        # 2. Update Plots
         self.canvas.update_plots(self.data_by_planner)
 
-        # 4. Update Champion JSON Card
+        # 3. Update Champion JSON Card
         self.champions[planner] = {
             "gen": gen,
             "best_fit": best_fit,
@@ -802,7 +860,7 @@ class GADashboardGUI(QMainWindow):
         json_str = json.dumps(json_obj, indent=2)
         self.txt_champion.setPlainText(json_str)
 
-        # 5. Update Progress Bar & Overall Stats
+        # 4. Update Progress Bar & Overall Stats
         total_gens = self.gen_spin.value()
         pct = min(100, int((gen / max(1, total_gens)) * 100))
         self.progress_bar.setValue(pct)
@@ -811,8 +869,9 @@ class GADashboardGUI(QMainWindow):
         max_dist_overall = max([max(p["dist"]) for p in self.data_by_planner.values()] or [0.0])
         max_speed_overall = max([max(p["speed"]) for p in self.data_by_planner.values()] or [0.0])
 
+        width_text = f" | Search Width: {100.0 * width:.1f} %" if np.isfinite(width) else ""
         self.lbl_stats.setText(
-            f"Gen: {gen} / {total_gens} | Max Dist: {max_dist_overall:.2f} m | Max Speed: {max_speed_overall:.2f} m/s | Elapsed: {tot_elapsed:.1f}s"
+            f"Gen: {gen} / {total_gens} | Average Fit: {mean_fit:.0f}{width_text} | Max Dist: {max_dist_overall:.2f} m | Max Speed: {max_speed_overall:.2f} m/s | Elapsed: {tot_elapsed:.1f}s"
         )
 
     def _load_initial_champion_previews(self):
@@ -862,45 +921,23 @@ class GADashboardGUI(QMainWindow):
                 return
 
             for row in rows:
-                gen = int(row.get("Generation", 0))
-                planner = row.get("Planner", "OPTION_2_SL_MPC")
-                best_fit = float(row.get("Best_Fitness", 0.0))
-                mean_fit = float(row.get("Mean_Fitness", 0.0))
-                dist_m = float(row.get("Best_Distance_m", 0.0))
-                speed_mps = float(row.get("Best_Speed_mps", 0.0))
-                crashes = int(float(row.get("Crash_Count", 0)))
-                gen_time = float(row.get("Gen_Time_s", 0.0))
-
-                if planner not in self.data_by_planner:
-                    self.data_by_planner[planner] = {
-                        "gen": [],
-                        "best_fit": [],
-                        "mean_fit": [],
-                        "dist": [],
-                        "speed": [],
-                        "crashes": [],
-                    }
-
-                self.data_by_planner[planner]["gen"].append(gen)
-                self.data_by_planner[planner]["best_fit"].append(best_fit)
-                self.data_by_planner[planner]["mean_fit"].append(mean_fit)
-                self.data_by_planner[planner]["dist"].append(dist_m)
-                self.data_by_planner[planner]["speed"].append(speed_mps)
-                self.data_by_planner[planner]["crashes"].append(crashes)
-
-                row_idx = self.table.rowCount()
-                self.table.insertRow(row_idx)
-                self.table.setItem(row_idx, 0, QTableWidgetItem(str(gen)))
-                self.table.setItem(row_idx, 1, QTableWidgetItem(planner.replace("OPTION_", "Opt").replace("_SL_MPC", "-MPC")))
-                self.table.setItem(row_idx, 2, QTableWidgetItem(f"{best_fit:.1f}"))
-                self.table.setItem(row_idx, 3, QTableWidgetItem(f"{mean_fit:.1f}"))
-                self.table.setItem(row_idx, 4, QTableWidgetItem(f"{dist_m:.2f}"))
-                self.table.setItem(row_idx, 5, QTableWidgetItem(f"{speed_mps:.2f}"))
-                self.table.setItem(row_idx, 6, QTableWidgetItem(str(crashes)))
-                self.table.setItem(row_idx, 7, QTableWidgetItem(f"{gen_time:.1f}"))
+                self._add_generation(
+                    int(row.get("Generation", 0)),
+                    row.get("Planner", "OPTION_2_SL_MPC"),
+                    int(float(row.get("Crash_Count", 0))),
+                    float(row.get("Gen_Time_s", 0.0)),
+                    best_fit=float(row.get("Best_Fitness", 0.0)),
+                    mean_fit=float(row.get("Mean_Fitness", 0.0)),
+                    dist=float(row.get("Best_Distance_m", 0.0)),
+                    speed=float(row.get("Best_Speed_mps", 0.0)),
+                    width=float(row.get("Search_Width") or np.nan),  # older runs did not record it
+                )
 
             self.table.scrollToBottom()
             self.canvas.update_plots(self.data_by_planner)
+            if os.path.exists(CHECKPOINT_FILE):
+                with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
+                    self._show_search_window((json.load(f).get("search_window") or {}).get("genes", {}))
 
             last_row = rows[-1]
             last_gen = int(last_row.get("Generation", len(rows)))

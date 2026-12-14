@@ -233,7 +233,7 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     # Emergency Safety Shield V2 Parameters
     ("shield_mode",               2.00,   2.00,    int,  2.00,   "Emergency Shield mode (0=OFF, 1=LEGACY, 2=V2)"),
     ("shield_check_horizon_s",    0.10,   0.22,  float,  0.14,   "Base MPC trajectory collision-check horizon (s)"),
-    ("shield_speed_horizon_gain", 0.00,   0.045, float,  0.018,  "Extra check horizon (s) per m/s above 1.5 m/s"),
+    ("shield_speed_horizon_gain", 0.00,   0.10,  float,  0.018,  "Extra check horizon (s) per m/s above 1.5 m/s"),
     ("shield_evade_horizon_s",    0.12,   0.22,  float,  0.15,   "Base evasion rollout horizon (s)"),
     ("shield_skip_s_m",           0.04,   0.095, float,  0.070,  "Initial arc-length skip (m) for side-wall inflation grace"),
     ("shield_mid_steer_frac",     0.35,   0.80,  float,  0.55,   "Moderate-steer evasion fraction of MAX_STEERING_RAD"),
@@ -241,7 +241,7 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     ("shield_min_escape_frac",    0.35,   0.90,  float,  0.58,   "Min survival fraction for partial escape before reverse"),
     ("shield_bumper_offset_m",    0.040,  0.075, float,  0.052,  "Forward bumper capsule probe offset (m)"),
     ("shield_max_check_dist_m",   0.30,   0.55,  float,  0.41,   "Max arc-length (m) checked along best_line"),
-    ("shield_rev_dist_m",         0.14,   0.32,  float,  0.22,   "Forward clearance (m) below which all-blocked can reverse"),
+    ("shield_rev_dist_m",         0.12,   0.32,  float,  0.22,   "Forward clearance (m) below which all-blocked can reverse"),
     ("shield_alt_arbitration",    0.00,   1.00,    int,  1.00,   "Prefer shield-safer solver in dual-path arbitration (0/1)"),
     ("shield_rev_confirm_frames", 1.00,   4.00,    int,  2.00,   "Consecutive reverse frames required when f_tof >= 0.24m"),
     # Contact
@@ -260,11 +260,11 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     ("line_lat_accel",            6.00,  12.00,  float,  cfg.LINE_LAT_ACCEL, "Cornering (m/s^2) allowed in turns tighter than the line's"),
     ("line_speed_lead_s",        -0.20,   0.10,  float,  cfg.LINE_SPEED_LEAD_S, "The line's speed is taken this much (s) further ahead"),
     ("line_speed_tau_s",          0.00,   0.25,  float,  cfg.LINE_SPEED_TAU_S, "How strongly (s) the line's acceleration is asked for in advance"),
-    ("line_cte_gain",             2.00,  30.00,  float,  cfg.LINE_CTE_GAIN, "On q_cte: how hard it keeps to the line"),
-    ("line_heading_gain",         0.50,  10.00,  float,  cfg.LINE_HEADING_GAIN, "On q_heading while there is a line"),
+    ("line_cte_gain",             0.00,  14.00,  float,  cfg.LINE_CTE_GAIN, "On q_cte: how hard it keeps to the line"),
+    ("line_heading_gain",         0.00,   5.00,  float,  cfg.LINE_HEADING_GAIN, "On q_heading while there is a line"),
     ("line_margin_m",             0.00,   0.08,  float,  cfg.LINE_MARGIN_M, "The target stays this far (m) inside the free corridor"),
     ("line_blocked_speed",        0.40,   1.00,  float,  cfg.LINE_BLOCKED_SPEED, "Share of the line's speed where something stands on the line"),
-    ("line_costmap_m",            0.30,   1.20,  float,  cfg.LINE_COSTMAP_M, "How far ahead (m) something on the line slows us"),
+    ("line_costmap_m",            0.00,   1.20,  float,  cfg.LINE_COSTMAP_M, "How far ahead (m) something on the line slows us"),
 ]
 
 

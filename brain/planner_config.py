@@ -373,7 +373,7 @@ TRACTION_EST_SHADOW_MODE: bool = os.environ.get("TRACTION_EST_SHADOW_MODE", "0")
 # simulator has constant grip and overrides this with SIM_TIRE_MU = 0.8 (vehicle_harness.py).
 TRACTION_EST_MU_CLEAN: float = TIRE_MU       # Starting grip estimate = vehicle_config.json tire_mu (drops on slip/dust, climbs on clean high-g cornering)
 TRACTION_EST_MU_MIN: float = 0.60            # Hard lower bound on the grip estimate (proven grip keeps it higher on good floors)
-TRACTION_EST_MU_MAX: float = 1.05            # Upper bound on clean tire grip estimate
+TRACTION_EST_MU_MAX: float = 1.15            # Upper bound on clean tire grip estimate
 TRACTION_EST_MAX_DOWN_RATE: float = 0.32     # Max downward decay rate (mu/s) during confirmed saturation
 TRACTION_EST_MAX_UP_RATE: float = 0.12       # Max upward correction rate (mu/s) after proven grip / clean high-g cornering
 TRACTION_EST_DOWN_CONFIRM_S: float = 0.083   # Continuous confirmed saturation duration before decay (~5 frames @ 60 Hz)
