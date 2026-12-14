@@ -145,6 +145,7 @@
                     </button>
                 </div>
                 <div style="font-size: 10px; color: var(--text-muted); margin-top: 6px; text-align: center;">
+                    <span id="obstacle-limits"></span><br>
                     💡 <b>Tip:</b> Right-click any obstacle to type exact dimensions!
                 </div>
             </div>
@@ -236,7 +237,7 @@
                     <span>🌐</span> Export Webots World (.wbt)
                 </button>
                 <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px; text-align: center;">
-                    To run it, copy the .wbt into 5_webots/simulation/my_project/worlds/
+                    Only the file. To drive on it, use Test in Webots
                 </div>
             </div>
 
@@ -251,6 +252,22 @@
                 <button class="btn-floating" id="btn-zoom-in" title="Zoom In">+</button>
                 <button class="btn-floating" id="btn-zoom-out" title="Zoom Out">-</button>
                 <button class="btn-floating" id="btn-recenter" title="Center View">🎯</button>
+            </div>
+
+            <!-- Racing line, Webots test and upload to the robot -->
+            <div class="run-panel">
+                <button class="btn-deploy" id="btn-test-track" title="Compute the racing line, then open the champion preview with opponents and the telemetry window">
+                    <span>🏁</span> Test in Webots
+                </button>
+                <button class="btn-secondary" id="btn-upload-map" title="Send this track and its racing line to the Raspberry Pi">
+                    <span>📡</span> Upload to robot
+                </button>
+                <div class="run-status" id="run-status">Racing line and Webots first, then the robot.</div>
+                <div class="run-detail" id="run-detail"></div>
+                <div class="run-speeds" id="run-speeds" style="display: none;">
+                    <span id="speed-min"></span><span class="run-speed-bar"></span><span id="speed-max"></span>
+                </div>
+                <button class="run-remove" id="btn-remove-map" title="The robot drives by sight only again">Remove the track from the robot</button>
             </div>
 
             <!-- Notification Toast -->

@@ -10,6 +10,9 @@ them best is searched. Driving: the place is moved by the wheels and the IMU, an
 fits the map (a Kalman filter that also learns how much too fast the wheels read). Returns much shorter than the map
 says are other robots or moved things and are left out.
 
+On the Pi both searches take far longer than a control frame. There `search_while_driving` is off, the start place is
+searched by wait_at_start() while the car stands stopped, and a place lost for good means driving on without the map.
+
 `good` is True only while most returns fit. Then the brain may follow `ahead()`; otherwise it drives as without a map.
 
 Frame: +X right, +Y forward, yaw counter-clockwise (as PoseTracker). Parameters: KNOWN_* in planner_config.py.
@@ -17,6 +20,7 @@ Frame: +X right, +Y forward, yaw counter-clockwise (as PoseTracker). Parameters:
 
 import json
 import math
+from collections import deque
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -74,6 +78,7 @@ class KnownTrack:
         self.line_step_m = float(np.hypot(*(np.roll(line[:, :2], -1, axis=0) - line[:, :2]).T).mean())
         self.true_mode = position == "true"
         self.true_pose: Optional[Pose] = None
+        self.search_while_driving = True
         self.reset()
 
     def reset(self) -> None:
@@ -88,6 +93,8 @@ class KnownTrack:
         self.place = 0                    # nearest place along the lap
         self.i_line = 0
         self._still: List[np.ndarray] = []
+        self._waiting: deque = deque(maxlen=cfg.KNOWN_START_FRAMES)  # wait_at_start(): the last frames...
+        self._searched: Optional[np.ndarray] = None                  # ...and the view the last search was for
         self._prev: Optional[Tuple[float, float, float]] = None
         self._short = np.zeros(16, dtype=bool)   # zones that see something in front of the known walls, this frame
         self._short_before = self._short         # and the one before
@@ -105,6 +112,7 @@ class KnownTrack:
         the returns count a little less.
         odom_now: the present odometry pose, needed for the true position only.
         """
+        self._searched = None
         r = np.asarray(ranges, dtype=float)
         level = abs(pitch) < cfg.KNOWN_LEVEL_PITCH_RAD
         if self.true_mode:
@@ -115,7 +123,7 @@ class KnownTrack:
         prev, self._prev = self._prev, (pose[0], pose[1], imu_yaw)
         self._wait = max(0, self._wait - 1)
         if not self.located:
-            return self._find_start(r, v_est)
+            return self.search_while_driving and self._find_start(r, v_est)
         dx = dy = turn = 0.0
         if prev is not None:
             dx, dy, turn = pose[0] - prev[0], pose[1] - prev[1], _wrap(imu_yaw - prev[2])
@@ -135,7 +143,7 @@ class KnownTrack:
             self.at_limit = 0
         sure = sure and self.strikes < cfg.KNOWN_MAX_STRIKES
         self.good = sure and self.fit > (cfg.KNOWN_FIT_KEEP if self.good else cfg.KNOWN_FIT_START)
-        if self.fit < cfg.KNOWN_FIT_LOST and self._wait == 0 and level:
+        if self.fit < cfg.KNOWN_FIT_LOST and self._wait == 0 and level and self.search_while_driving:
             self._search_lap(r)
         return self.good
 
@@ -145,6 +153,33 @@ class KnownTrack:
         done = self.true_mode or self.update(ranges, (0.0, 0.0, 0.0), 0.0, 0.0)
         self._prev = None
         return done
+
+    def wait_at_start(self, ranges: Sequence[float]) -> bool:
+        """One ToF frame while the car is stopped and waits for its start (Pi). Searches the start place once the view
+        is steady, and again when it has changed. True = this frame was used for a search, see `good`."""
+        self._waiting.append(np.minimum(np.asarray(ranges, dtype=float), cfg.KNOWN_MAX_RANGE_M))
+        if len(self._waiting) < cfg.KNOWN_START_FRAMES:
+            return False
+
+        def changed(a: np.ndarray, b: np.ndarray) -> int:
+            return int((np.abs(a - b) > cfg.KNOWN_WAIT_CHANGE_M).sum())
+
+        frames = list(self._waiting)
+        half = len(frames) // 2
+        view = np.median(frames[half:], axis=0)
+        if changed(np.median(frames[:half], axis=0), view) > cfg.KNOWN_WAIT_CHANGE_ZONES:
+            return False  # still being carried
+        differs = len(view) if self._searched is None else changed(self._searched, view)
+        if differs <= cfg.KNOWN_WAIT_CHANGE_ZONES:
+            return False
+        before = self.state, self.cov, self.place, self.i_line, self.fit, self.located, self.good
+        self.reset()
+        self._searched = view
+        self._still = frames[:-1]
+        if not self._find_start(frames[-1], 0.0) and differs <= len(view) // 2:
+            # Most of the view is as before: something came to stand in front of the car, which has not moved
+            self.state, self.cov, self.place, self.i_line, self.fit, self.located, self.good = before
+        return True
 
     def _set_true(self, pose: Pose, odom_now: Pose, odom_tof: Pose) -> None:
         """Webots only: the place from the simulator instead of the sensors."""
@@ -390,3 +425,34 @@ class KnownTrack:
         info = h.T @ (h * w[:, None]) + np.diag([4.0, 4.0, 20.0])
         self.state[:3] += np.linalg.solve(info, h.T @ (w * (r - see)[on]))
 
+
+def _check(path: str) -> int:
+    """Run on the Pi by tools/pi_connect.py --map: can this robot use the map, and how long does it take?"""
+    import time
+    import planner_sl_mpc  # run as a script, so without the package
+
+    if not hasattr(planner_sl_mpc._lib, "sl_mpc_set_guide"):
+        print("MAP ERROR: the planner library on this robot is too old to follow a line, rebuild it (build_so.sh)")
+        return 1
+    track = KnownTrack(path)
+    place = track._nearest_place(track.start[0], track.start[1], 0, track.n // 2)
+    view = track._view(np.array([[*track.start, 1.0]]), place, _RAYS)[0][0]
+    began = time.perf_counter()
+    for _ in range(cfg.KNOWN_START_FRAMES):
+        track.wait_at_start(view)
+    search_ms = 1e3 * (time.perf_counter() - began)
+    if not track.good:
+        print("MAP ERROR: the start place does not show up on its own map")
+        return 1
+    began = time.perf_counter()
+    for _ in range(60):
+        track.update(view, (0.0, 0.0, 0.0), 0.0, 0.0)
+    frame_ms = 1e3 * (time.perf_counter() - began) / 60
+    print(f"MAP OK: lap {track.n * track.step_m:.1f} m, {len(track.line)} points on the line. "
+          f"Takes {frame_ms:.1f} ms per frame, start search {search_ms:.0f} ms")
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(_check(sys.argv[1]))

@@ -117,6 +117,36 @@ class KnownTrackTest(unittest.TestCase):
             car.stand_still(r)
         self.assertTrue((np.abs(np.hypot(*car.unknown()) - 0.55) < 0.12).all() and len(car.unknown()[0]) > 0)
 
+    def test_waiting_on_the_pi(self) -> None:
+        car = KnownTrack(self.path)
+        car.search_while_driving = False
+        place = car._nearest_place(car.start[0], car.start[1], 0, car.n // 2)
+        away = (car.start[0], car.start[1] + 0.9, car.start[2] + 1.5)  # on the infield, turned
+        seen = []
+
+        def wait(pose, blocked=()) -> int:
+            searches = 0
+            for _ in range(60):
+                r = self.returns(car, pose, place)
+                r[list(blocked)] = 0.35
+                searches += car.wait_at_start(r)
+            seen.append((car.good, round(float(math.hypot(car.state[0] - pose[0], car.state[1] - pose[1])), 2)))
+            return searches
+
+        self.assertEqual(wait(away), 1)
+        self.assertFalse(car.good)
+        here = (car.start[0] + 0.1, car.start[1] - 0.08, car.start[2] + 0.05)
+        self.assertGreaterEqual(wait(here), 1)  # carried to the start
+        self.assertTrue(car.good and seen[-1][1] < 0.04, seen)
+        wait(here, blocked=(0, 1, 2, 8, 9, 10))  # a rival stands in front
+        self.assertTrue(car.good and seen[-1][1] < 0.06, seen)
+        before = car.searches
+        car.update([0.3] * 16, (0.0, 0.0, 0.0), 0.0, 1.0)
+        for _ in range(200):
+            car.update([0.3] * 16, (0.0, 0.0, 0.0), 0.0, 1.0)  # nothing fits any more
+        self.assertFalse(car.good)
+        self.assertEqual(car.searches, before)
+
     def test_without_map_the_brain_has_no_line(self) -> None:
         brain = AutonomousBrain()
         brain.step([1.0] * 16, 0.0, 0.0, 0.0)

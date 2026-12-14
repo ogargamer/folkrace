@@ -59,7 +59,7 @@ from flog_logger import (
     encode_recovery_state_id,
     encode_slip_state_id,
 )
-from brain.race_telemetry import empty_race_state
+from brain.race_telemetry import empty_race_state, race_drawing, race_state
 from brain.planner_config import (
     GRID_X_MIN,
     GRID_X_MAX,
@@ -72,6 +72,7 @@ from brain.planner_config import (
     MAX_STEERING_RAD,
 )
 
+TRACK_MAP_PATH = os.path.join(CURR_DIR, "track_map.json")  # map and racing line, sent by tools/pi_connect.py --map
 STEER_HOLD_MIN_MPS = 0.30     # Below this speed a ToF failsafe brake centers the steering
 TARGET_HZ = 60.0
 DT_STEP = 1.0 / TARGET_HZ
@@ -100,6 +101,20 @@ def create_nonblocking_udp_socket() -> socket.socket:
         pass
     return sock
 
+
+
+def load_track_map(brain: AutonomousBrain, path: str = TRACK_MAP_PATH) -> str:
+    """Gives the brain the uploaded map, if there is one. Without it, or with a broken one, it drives as before."""
+    if not os.path.exists(path):
+        return "No track map, driving by sight only"
+    try:
+        brain.use_known_track(path)
+    except Exception as e:
+        brain.use_known_track(None)
+        return f"⚠ Track map not usable ({e!r}), driving by sight only"
+    track = brain.known_track
+    track.search_while_driving = False  # a search takes longer than the ESP32 waits for a command
+    return f"Track map loaded: lap {track.n * track.step_m:.1f} m"
 
 
 def stopped_telemetry(mode: str, status: str, recovery_state: str, steer_cmd_deg: float = 0.0) -> Dict[str, Any]:
@@ -157,6 +172,7 @@ def run_path_planner():
     # 2. Initialize Shared Autonomous Brain (C++ Costmap, Gap Scout, Curvilinear SL-MPC, Recovery & Watchdog)
     print(f"[Planner Core 1] Initializing Shared Autonomous Brain...")
     brain = AutonomousBrain()
+    map_note = load_track_map(brain)
 
     # 2b. Initialize Power-Kill-Safe Binary Flight Logger (.flog)
     flog_logger = BinaryFlightLogger(target_hz=TARGET_HZ)
@@ -226,6 +242,8 @@ def run_path_planner():
     def note(msg: str):
         print(f"[Planner Core 1] {msg}")
         pending_events.append((time.monotonic(), f"Planner: {msg}"))
+
+    note(map_note)
 
     def open_new_log():
         """One .flog per Start. A learned track map carries over between runs, so it goes in the header."""
@@ -491,6 +509,8 @@ def run_path_planner():
                     if last_mcu_seq is not None and int(mcu_seq) < last_mcu_seq - MCU_REBOOT_SEQ_DROP:
                         # ESP32 Main rebooted: the IMU heading restarted, so the learned map no longer lines up
                         brain.track_flow.reset()
+                        if brain.known_track is not None:
+                            brain.known_track.reset()
                         note("⚠ ESP32 Main rebooted — IMU heading restarted, track flow will relearn.")
                     last_mcu_seq = int(mcu_seq)
                 has_imu_yaw = ("yaw_deg" in active_mcu)
@@ -653,6 +673,16 @@ def run_path_planner():
                 brain_telem = stopped_telemetry(
                     mode_str, status_str, "STANDBY" if not planner_running else "OFFLINE", steer_cmd_deg
                 )
+
+                # Parked: find the place on the map now, there is no time for it once the robot drives
+                track = brain.known_track
+                if track is not None and not planner_running and run_mode_val == 0 and abs(v_actual) < 0.05:
+                    if last_sensor_time == now_mono and track.wait_at_start(live_tof_list):
+                        note(f"Map: start place found, {track.fit * 100:.0f}% of the view fits" if track.good
+                             else "Map: the robot does not stand at the start of the map, it would drive by sight only")
+                    if need_full_telem:
+                        brain_telem["race"]["map"] = race_state(brain)["map"]
+                        brain_telem["race_drawing"] = race_drawing(brain)
 
             # 3. Motion Command Uplink: Dispatch binary packet to ESP32 Main via MCU UART Bridge
             cmd_bytes = encode_motion_command(

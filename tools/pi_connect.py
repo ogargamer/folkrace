@@ -11,6 +11,8 @@ is picked up without the caller writing any retry loop. Run it once; do not wrap
   python tools/pi_connect.py --wait 0           # single attempt, no boot wait
   python tools/pi_connect.py --run "ls /home/admin/folkrace"   # run a command on the Pi
   python tools/pi_connect.py --sync --restart   # deploy 2_pi4 + brain, restart service
+  python tools/pi_connect.py --map <track>_map.json   # send a track map with racing line (tools/make_track_map.py)
+  python tools/pi_connect.py --remove-map       # drive by sight only again
 
 Output: the last stdout line on success is `PI_TARGET=<target>` (e.g. admin@10.88.202.59).
 Exit codes: 0 reachable (and any --run/--sync/--restart succeeded), 1 unreachable after the
@@ -58,6 +60,40 @@ def connect(studio, preferred_host=None, wait_s=DEFAULT_WAIT_S):
         time.sleep(min(RETRY_GAP_S, remaining))
 
 
+def remote(studio, target, cmd):
+    """Runs a command on the Pi. Returns its exit code and output."""
+    res = subprocess.run(["ssh", *studio.SSH_OPTS, target, cmd], capture_output=True, text=True, encoding="utf-8",
+                         errors="replace")
+    return res.returncode, (res.stdout + res.stderr).strip()
+
+
+def send_map(studio, target, path):
+    """Uploads a track map, lets the Pi check it, and only then makes it the one the robot drives with."""
+    folder = studio.REMOTE_DIR
+    code, _ = remote(studio, target, f"grep -q TRACK_MAP_PATH {folder}/path_planner_runner.py")
+    if code == 255:
+        print("[map] The connection to the Pi broke. Nothing was changed.")
+        return False
+    if code != 0:
+        print("[map] The code on the Pi is older and does not use maps. Nothing was changed. "
+              "Upload the code first: python tools/pi_connect.py --sync --restart")
+        return False
+    subprocess.run(["scp", *studio.SSH_OPTS, str(path), studio.scp_remote(target, f"{folder}/track_map.new")], check=True)
+    code, out = remote(studio, target, f"cd {folder} && python3 brain/known_track.py track_map.new")
+    print("\n".join(f"[map] {line}" for line in out.splitlines() if line.startswith("MAP ")) or f"[map] {out[-600:]}")
+    if code != 0 or "MAP OK" not in out:
+        remote(studio, target, f"rm -f {folder}/track_map.new")
+        print("[map] The robot cannot use this map. It keeps what it had before.")
+        return False
+    code, out = remote(studio, target, f"mv {folder}/track_map.new {folder}/track_map.json")
+    if code != 0:
+        print(f"[map] Not switched to the new map: {out}")
+        return False
+    studio.restart_remote_service(target)
+    print("[map] The robot now has this track and racing line. Put it where the start is drawn, facing the same way.")
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description="Find the Pi 4 over SSH with a bounded boot-wait.")
     ap.add_argument("--host", help="host/IP given by the user (skips discovery)")
@@ -66,7 +102,11 @@ def main():
     ap.add_argument("--run", metavar="CMD", help="run this shell command on the Pi after connecting")
     ap.add_argument("--sync", action="store_true", help="sync_pi_stack(): upload 2_pi4 + brain")
     ap.add_argument("--restart", action="store_true", help="restart_remote_service()")
+    ap.add_argument("--map", type=Path, metavar="FILE", help="send a track map, check it on the Pi and restart the service")
+    ap.add_argument("--remove-map", action="store_true", help="delete the track map from the Pi and restart the service")
     args = ap.parse_args()
+    if args.map and not args.map.is_file():
+        ap.error(f"no such map: {args.map}")
 
     studio = load_studio()
     target = connect(studio, args.host, args.wait)
@@ -82,6 +122,15 @@ def main():
             studio.sync_pi_stack(target)
         if args.restart:
             studio.restart_remote_service(target)
+        if args.map and not send_map(studio, target, args.map):
+            return 2
+        if args.remove_map:
+            code, out = remote(studio, target, f"rm -f {studio.REMOTE_DIR}/track_map.json")
+            if code != 0:
+                print(f"[map] Not removed: {out}")
+                return 2
+            studio.restart_remote_service(target)
+            print("[map] Map removed, the robot drives by sight only.")
         if args.run:
             res = subprocess.run(["ssh", *studio.SSH_OPTS, target, args.run])
             if res.returncode != 0:

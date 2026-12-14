@@ -391,6 +391,74 @@ header {
     color: var(--accent-cyan);
 }
 
+/* Racing line, Webots test and upload */
+.run-panel {
+    position: absolute;
+    top: 20px;
+    right: 20px;
+    width: 250px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    background: rgba(13, 18, 29, 0.92);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    z-index: 60;
+}
+
+.run-panel .btn-secondary {
+    justify-content: center;
+    padding: 11px;
+}
+
+.run-panel button:disabled {
+    opacity: 0.45;
+    cursor: wait;
+}
+
+.run-status {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+.run-status.busy { color: var(--accent-cyan); }
+.run-status.ok { color: var(--accent-green); }
+.run-status.failed { color: var(--accent-amber); }
+
+.run-detail {
+    font-size: 10px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.run-speeds {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10px;
+    color: var(--text-muted);
+}
+
+.run-speed-bar {
+    flex: 1;
+    height: 5px;
+    border-radius: 3px;
+    background: linear-gradient(90deg, rgb(122, 92, 255), rgb(245, 255, 90));
+}
+
+.run-remove {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    font-size: 11px;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
 /* Status Toast Notification */
 .toast {
     position: absolute;

@@ -32,7 +32,7 @@ Internal cross-imports (e.g., [`5_local_flight_replay.py`](file:///c:/Users/nurm
 | **7** | **ESP32** | [`7_esp32_imu_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/7_esp32_imu_gui.py) | Physical ESP32 BNO086 9-DOF IMU 3D mission dashboard, artificial horizon, compass, G-force, and real-time waveform GUI. | ESP32-S3 (Main) |
 | **8** | **ESP32** | [`8_esp32_servo_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/8_esp32_servo_gui.py) | Physical ESP32 high-rate digital steering servo test bench, center trimming, and dynamic frequency sweep GUI. | ESP32-S3 (Main) |
 | **9** | **STM32** | [`9_stm32_encoder_motor_gui.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/9_stm32_encoder_motor_gui.py) | STM32G474 MT6816 SPI magnetic angle encoder & motor closed-loop bench calibration GUI (Dual-motor FOC tuning). | STM32G474 (Axle MCUs) |
-| **10** | Tool | [`10_track_studio.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/10_track_studio.py) | Modular 1200mm Race Track Designer Studio (Local Web UI on port 8088) for designing standard Folkrace courses, exporting ToF Webots `.wbt` worlds, and saving local `data/maps/` bundles. `python tools/import_track.py <export.wbt>` makes an export the main test track. | Browser / http.server |
+| **10** | Tool | [`10_track_studio.py`](file:///c:/Users/nurmi/Documents/Folkrace/1_launchers/10_track_studio.py) | Modular 1200mm Race Track Designer Studio (Local Web UI on port 8088) for designing standard Folkrace courses, exporting ToF Webots `.wbt` worlds, and saving local `data/maps/` bundles. **Test in Webots** computes the racing line and opens the champion preview on it; **Upload to robot** sends the track with its line to the Pi. `python tools/import_track.py <export.wbt>` makes an export the main test track. | Browser / http.server |
 
 ---
 
@@ -45,6 +45,15 @@ python 1_launchers/1_champion_preview.py
 * Launches Webots with the dynamic obstacle world (`track_main.wbt`) and companion 2D telemetry radar GUI.
 * Use `python 1_launchers/2_fast_champion_drive.py` for maximum real-time FPS without GUI/UDP overhead.
 * Both open a normal Webots window for watching. GA workers and the automated tests in `tools/` run in the background with no window (`tools/webots_background.py`).
+
+### A new track, from drawing to robot:
+```bash
+python 1_launchers/10_track_studio.py
+```
+1. Draw a closed loop, add obstacles, and set the robot's start (**Robot Pose**). The lap goes the way the robot faces.
+2. **Test in Webots**: searches the racing line, draws it on the track, and opens Webots with three opponents driving the same way, plus the telemetry window (known track and line in lime).
+3. **Upload to robot**: sends the track that is on the screen. The Pi checks the map before it uses it and restarts its service. The code on the Pi must know about maps (`python tools/pi_connect.py --sync --restart`, and `build_so.sh` after C++ changes).
+4. Put the robot at the start and leave it still for a few seconds before Start: it looks for its place only while parked. The debug page then shows the map with its fit. If the place is not found, or lost while driving, it drives by sight as without a map.
 
 ### Raspberry Pi 4 Dual-Core Debug Studio & Offline Replay:
 ```bash

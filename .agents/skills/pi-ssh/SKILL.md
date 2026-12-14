@@ -17,5 +17,6 @@ description: SSH connection, command execution, and code deployment for Raspberr
 
 ## Quick Commands
 - **Upload code**: `python tools/pi_connect.py --sync` (never a hand `scp`: it skips the git snapshot the flight logs name)
+- **Upload a track map with its racing line**: `python tools/pi_connect.py --map <name>_map.json` (`--remove-map` takes it away again). The Track Studio button does the same.
 - **Run command**: `ssh robot "<command>"`
 - **Check USB/Serial**: `ssh robot "ls -l /dev/ttyUSB* /dev/ttyACM*"`

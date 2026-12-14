@@ -27,6 +27,12 @@ temp/
 *.tmp
 compile_commands.json
 data/recordings/
+# The track last tested or uploaded from the Track Studio
+data/maps/
+track_studio.wbt
+.track_studio.*
+track_studio_centerline.csv
+track_studio_map.json
 data/ai_exports/
 *.db
 *.sqlite

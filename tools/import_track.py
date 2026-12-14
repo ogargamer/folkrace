@@ -7,6 +7,7 @@ Writes:
   worlds/track_main_rivals.wbt   the same track with three robots almost as fast as we are
   data/track_main_centerline.csv middle of the track, used to measure progress and laps and to place robots
 
+The lap goes the way our robot faces, and so do the opponents.
 The walls, bridge and obstacles are taken over unchanged; only the robots are replaced, so the importer can also
 be run on track_main.wbt itself.
 
@@ -18,6 +19,7 @@ With --name the track is added next to the main one, which stays as it is:
 """
 
 import argparse
+import itertools
 import math
 import os
 import re
@@ -31,11 +33,14 @@ MY_PROJECT_DIR = os.path.join(REPO_ROOT, "5_webots", "simulation", "my_project")
 WORLDS_DIR = os.path.join(MY_PROJECT_DIR, "worlds")
 DATA_DIR = os.path.join(REPO_ROOT, "5_webots", "optimization", "ga_planner_optimizer", "data")
 MAIN_NAME = "track_main"
+Circle = Tuple[float, float, float]
 
 STEP_M = 0.1                # distance between centerline points; the progress tracker searches by point count
 BRIDGE_KEEP_OFF_M = 0.6     # no robot starts this close to a ramp, the deck or the track below it
 OBSTACLE_KEEP_OFF_M = 0.16  # nor with its middle this close to the edge of an obstacle
+BOX_MAX_CIRCLES = 4         # a box counts as a row of up to so many circles
 ROBOT_Z = 0.0275
+ROBOT_NODE = re.compile(r"^(?:DEF \w+ )?only_front_tofs \{.*?^\}\n?", re.S | re.M)
 
 # (DEF, name and role, where on the lap, body kg, wheel kg, hull width and length, badge colour)
 # Place: share of the lap ahead of our start. Order as in GA_SCENARIOS: fastest first.
@@ -60,24 +65,55 @@ def wall_top(text: str, name: str) -> np.ndarray:
     return pts[len(pts) // 2:]
 
 
-def obstacles(text: str) -> List[Tuple[float, float, float]]:
-    """(x, y, radius) of each pillar and box."""
+def own_robot(text: str) -> Tuple[str, float, float, float]:
+    """Our robot's node in the world file, its x and y, and the direction it drives in (x axis = 0)."""
+    own = [m[0] for m in ROBOT_NODE.finditer(text) if '"Folkrace"' in m[0]]
+    if len(own) != 1:
+        raise SystemExit("Expected exactly one robot named Folkrace.")
+    x, y = (float(v) for v in re.search(r"translation ([-\d.]+) ([-\d.]+)", own[0]).groups())
+    return own[0], x, y, float(re.search(r"rotation 0 0 1 ([-\d.]+)", own[0])[1]) + 0.5 * math.pi
+
+
+def lap_walls(text: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Top edges of the left and right wall in the direction our robot starts in, whichever way the track was drawn."""
+    left, right = wall_top(text, "track_left_wall"), wall_top(text, "track_right_wall")
+    if len(left) != len(right):
+        raise SystemExit("The walls do not have the same number of points, so the middle is unknown.")
+    mid = 0.5 * (left + right)
+    if np.hypot(*(mid[0] - mid[-1])[:2]) > 0.1:
+        raise SystemExit("The track is not a closed loop.")
+    _, x, y, yaw = own_robot(text)
+    off = np.hypot(mid[:, 0] - x, mid[:, 1] - y) + 100.0 * (mid[:, 2] > mid[:, 2].min() + 0.03)  # it starts on the floor
+    i = int(np.argmin(off))
+    if off[i] > 0.5 * np.hypot(*(left[i] - right[i])[:2]):
+        raise SystemExit("The robot does not start on the track.")
+    along = mid[min(i + 2, len(mid) - 1)] - mid[max(i - 2, 0)]
+    facing = (along[0] * math.cos(yaw) + along[1] * math.sin(yaw)) / np.hypot(along[0], along[1])
+    if abs(facing) < 0.8:
+        raise SystemExit("The robot starts facing a wall. Turn it along the track.")
+    return (left, right) if facing > 0 else (right[::-1], left[::-1])
+
+
+def obstacles(text: str) -> List[List[Circle]]:
+    """The circles (x, y, radius) that cover each obstacle: one for a pillar, a row of them along a box."""
     out = []
     for m in re.finditer(r'name "(slalom_pillar|obstacle_box)_\d+"(.*?)\n\}', text, re.S):
         x, y = (float(v) for v in re.search(r"^  translation ([-\d.]+) ([-\d.]+)", m[2], re.M).groups())
         if m[1] == "slalom_pillar":
-            r = float(re.search(r"radius ([\d.]+)", m[2])[1])
-        else:
-            r = 0.5 * math.hypot(*(float(v) for v in re.search(r"size ([\d.]+) ([\d.]+)", m[2]).groups()))
-        out.append((x, y, r))
+            out.append([(x, y, float(re.search(r"radius ([\d.]+)", m[2])[1]))])
+            continue
+        w, h = (float(v) for v in re.search(r"size ([\d.]+) ([\d.]+)", m[2]).groups())
+        length, thick = max(w, h), min(w, h)
+        n = max(1, min(BOX_MAX_CIRCLES, int(round(length / max(thick, 1e-3)))))
+        r = 0.5 * math.hypot(length / n, thick)
+        along = [(k + 0.5) * length / n - 0.5 * length for k in range(n)]
+        out.append([(x + a, y, r) if w >= h else (x, y + a, r) for a in along])
     return out
 
 
 def centerline(text: str) -> np.ndarray:
     """Rows x, y, height of the wall tops above those on the floor, yaw, start_ok, distance; one every STEP_M."""
-    left, right = wall_top(text, "track_left_wall"), wall_top(text, "track_right_wall")
-    if len(left) != len(right):
-        raise SystemExit("The walls do not have the same number of points, so the middle is unknown.")
+    left, right = lap_walls(text)
     width = np.hypot(*(left - right)[:, :2].T)
     if width.max() - width.min() > 0.02:
         raise SystemExit(f"The track is {width.min():.2f} to {width.max():.2f} m wide; the walls do not match up.")
@@ -96,7 +132,7 @@ def centerline(text: str) -> np.ndarray:
     raised = p[p[:, 2] > 0.03]
     for q in raised:
         ok &= np.hypot(p[:, 0] - q[0], p[:, 1] - q[1]) > BRIDGE_KEEP_OFF_M
-    for x, y, r in obstacles(text):
+    for x, y, r in itertools.chain(*obstacles(text)):
         ok &= np.hypot(p[:, 0] - x, p[:, 1] - y) - r > OBSTACLE_KEEP_OFF_M
     return np.column_stack([p, yaw, ok, at])
 
@@ -146,14 +182,9 @@ def main() -> int:
 
     check_bridge(text)
     line = centerline(text)
-    robots = list(re.finditer(r"^(?:DEF \w+ )?only_front_tofs \{.*?^\}\n?", text, re.S | re.M))
-    own = [m[0] for m in robots if '"Folkrace"' in m[0]]
-    if len(own) != 1:
-        raise SystemExit("Expected exactly one robot named Folkrace.")
-    x, y = (float(v) for v in re.search(r"translation ([-\d.]+) ([-\d.]+)", own[0]).groups())
+    own, x, y, _ = own_robot(text)
     s0 = line[int(np.argmin(np.hypot(line[:, 0] - x, line[:, 1] - y))), 5]
-    for m in reversed(robots):
-        text = text[:m.start()] + text[m.end():]
+    text = ROBOT_NODE.sub("", text)
     text = re.sub(r"optimalThreadCount \d+", "optimalThreadCount 1", text)  # many worlds run side by side
     text = text.rstrip("\n") + "\n"
 
@@ -170,7 +201,7 @@ def main() -> int:
     for name, title, others in worlds:
         world = re.sub(r'title "[^"]*"', f'title "{title}"', text)
         with open(os.path.join(WORLDS_DIR, name), "w", encoding="utf-8", newline="\n") as f:
-            f.write(world + own[0].rstrip("\n") + "\n" + "".join(robot(line, s0, o) for o in others))
+            f.write(world + own.rstrip("\n") + "\n" + "".join(robot(line, s0, o) for o in others))
         print(f"Wrote {name}")
     print(f"Lap {line[-1, 5] + STEP_M:.1f} m, {len(obstacles(text))} obstacles, "
           f"{100 * line[:, 4].mean():.0f}% of it can be a start place. Wrote {os.path.basename(csv_out)}")

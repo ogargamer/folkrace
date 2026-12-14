@@ -26,10 +26,16 @@ let BRIDGE_HEIGHT = 0.32; // deck surface above the floor
 const DECK_THICK = 0.02;
 const RAMP_BLEND = 0.15; // rounded foot and crest of a ramp
 
+// Largest obstacles (metres). There is no smallest size.
+const RECT_MAX_LONG = 0.3;   // either way round
+const RECT_MAX_SHORT = 0.1;
+const PILLAR_MAX_DIAMETER = 0.15;
+
 // Track Definition
 // Block Types: 'straight', 'turn_left', 'turn_right', 'ramp_up', 'deck', 'ramp_down'
 let trackBlocks = [];
 let obstacles = []; // { type: 'rect'|'circle', ... }
+let racingLine = null; // { layout, points: [[x, y, speed], ...] } of the layout it was computed for
 let startLine = null; // { x, y, heading }
 
 // Obstacle Selection & Editing State
@@ -75,6 +81,10 @@ function init() {
 
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);
+
+    const mm = v => Math.round(v * 1000);
+    document.getElementById('obstacle-limits').textContent =
+        `Largest: rectangle ${mm(RECT_MAX_SHORT)} × ${mm(RECT_MAX_LONG)} mm, pillar Ø ${mm(PILLAR_MAX_DIAMETER)} mm`;
 
     setupEventListeners();
     setupKeyboardShortcuts();
@@ -293,6 +303,10 @@ function clearTrack() {
     }
 }
 
+function isClosedLoop() {
+    return trackBlocks.length >= 4 && Math.hypot(cursor.x, cursor.y) < 0.15 && cursor.heading === 0 && cursor.level === 0;
+}
+
 function updateStats() {
     document.getElementById('stat-blocks').textContent = trackBlocks.length;
     
@@ -324,7 +338,7 @@ function updateStats() {
     const closureEl = document.getElementById('stat-closure');
     if (trackBlocks.length >= 4) {
         const dist = Math.hypot(cursor.x - 0, cursor.y - 0);
-        if (dist < 0.15 && cursor.heading === 0 && cursor.level === 0) {
+        if (isClosedLoop()) {
             closureEl.textContent = 'CLOSED LOOP ✓';
             closureEl.style.color = 'var(--accent-green)';
         } else {
@@ -364,6 +378,7 @@ function render() {
 
     drawGrid();
     drawTrack();
+    drawRacingLine();
     drawObstacles();
     drawPlacementCursor();
 
@@ -595,6 +610,52 @@ function findObstacleAt(wx, wy) {
     return -1;
 }
 
+// Width and height cut down to the largest allowed rectangle, lying or standing
+function limitRect(w, h) {
+    return w >= h
+        ? [Math.min(w, RECT_MAX_LONG), Math.min(h, RECT_MAX_SHORT)]
+        : [Math.min(w, RECT_MAX_SHORT), Math.min(h, RECT_MAX_LONG)];
+}
+
+// Cuts an obstacle down to the largest allowed size around its middle. True = it was too big
+function limitObstacle(obs) {
+    if (obs.type === 'circle') {
+        const tooBig = obs.radius > PILLAR_MAX_DIAMETER / 2 + 1e-9;
+        obs.radius = Math.min(obs.radius, PILLAR_MAX_DIAMETER / 2);
+        return tooBig;
+    }
+    const w0 = Math.abs(obs.x2 - obs.x1), h0 = Math.abs(obs.y2 - obs.y1);
+    const [w, h] = limitRect(w0, h0);
+    if (w0 - w < 1e-9 && h0 - h < 1e-9) return false;
+    const cx = (obs.x1 + obs.x2) / 2, cy = (obs.y1 + obs.y2) / 2;
+    Object.assign(obs, { x1: cx - w / 2, x2: cx + w / 2, y1: cy - h / 2, y2: cy + h / 2 });
+    return true;
+}
+
+// The line of the last test, as long as the track is still the same. Purple = slow, yellow = fast
+function drawRacingLine() {
+    if (!racingLine || racingLine.layout !== JSON.stringify(layoutData())) return;
+    const pts = racingLine.points;
+    const speeds = pts.map(p => p[2]);
+    const slow = Math.min(...speeds), span = Math.max(...speeds) - slow || 1;
+
+    ctx.save();
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    for (let i = 0; i < pts.length; i++) {
+        const next = pts[(i + 1) % pts.length];
+        const a = worldToScreen(pts[i][0], pts[i][1]);
+        const b = worldToScreen(next[0], next[1]);
+        const f = (pts[i][2] - slow) / span;
+        ctx.strokeStyle = `rgb(${122 + 123 * f}, ${92 + 163 * f}, ${255 - 165 * f})`;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
 function drawObstacles() {
     for (let i = 0; i < obstacles.length; i++) {
         const obs = obstacles[i];
@@ -760,6 +821,7 @@ function drawTempItem(item) {
         ctx.fillRect(p1.x, p1.y, w, h);
         ctx.strokeRect(p1.x, p1.y, w, h);
         ctx.setLineDash([]);
+        drawSizeTag(`${Math.round(w / scale * 1000)} × ${Math.round(h / scale * 1000)} mm`, p1.x + w / 2, p1.y - 6);
     } else if (item.type === 'circle') {
         const center = worldToScreen(item.cx, item.cy);
         const r = item.radius * scale;
@@ -773,7 +835,15 @@ function drawTempItem(item) {
         ctx.fill();
         ctx.stroke();
         ctx.setLineDash([]);
+        drawSizeTag(`Ø ${Math.round(item.radius * 2000)} mm`, center.x, center.y - r - 6);
     }
+}
+
+function drawSizeTag(text, x, y) {
+    ctx.font = '11px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#00f0ff';
+    ctx.textAlign = 'center';
+    ctx.fillText(text, x, y);
 }
 
 // -------------------------------------------------------------
@@ -850,8 +920,9 @@ function setupEventListeners() {
 
     const btnSaveBundle = document.getElementById('btn-save-bundle');
     if (btnSaveBundle) btnSaveBundle.addEventListener('click', saveLocalBundle);
-    const btnDeployPi = document.getElementById('btn-deploy-pi');
-    if (btnDeployPi) btnDeployPi.addEventListener('click', saveLocalBundle);
+    document.getElementById('btn-test-track').addEventListener('click', () => startJob('/api/test_track'));
+    document.getElementById('btn-upload-map').addEventListener('click', () => startJob('/api/upload_map'));
+    document.getElementById('btn-remove-map').addEventListener('click', () => startJob('/api/remove_map'));
 
     // Mouse Interaction with getCanvasMousePos() for exact alignment
     canvas.addEventListener('mousedown', onMouseDown);
@@ -948,7 +1019,7 @@ function onMouseDown(e) {
             type: 'circle',
             cx: wPos.x,
             cy: wPos.y,
-            radius: 0.05
+            radius: 0
         };
     } else if (activeTool === 'startline') {
         startLine = {
@@ -1015,10 +1086,12 @@ function onMouseMove(e) {
     if (drawingItem) {
         const wPos = screenToWorld(m.x, m.y);
         if (drawingItem.type === 'rect') {
-            drawingItem.x2 = wPos.x;
-            drawingItem.y2 = wPos.y;
+            const dx = wPos.x - drawingItem.x1, dy = wPos.y - drawingItem.y1;
+            const [w, h] = limitRect(Math.abs(dx), Math.abs(dy));
+            drawingItem.x2 = drawingItem.x1 + Math.sign(dx) * w;
+            drawingItem.y2 = drawingItem.y1 + Math.sign(dy) * h;
         } else if (drawingItem.type === 'circle') {
-            drawingItem.radius = Math.hypot(wPos.x - drawingItem.cx, wPos.y - drawingItem.cy);
+            drawingItem.radius = Math.min(Math.hypot(wPos.x - drawingItem.cx, wPos.y - drawingItem.cy), PILLAR_MAX_DIAMETER / 2);
         }
         render();
     }
@@ -1040,12 +1113,12 @@ function onMouseUp(e) {
 
     if (drawingItem) {
         if (drawingItem.type === 'rect') {
-            if (Math.abs(drawingItem.x2 - drawingItem.x1) > 0.05 && Math.abs(drawingItem.y2 - drawingItem.y1) > 0.05) {
+            if (drawingItem.x2 !== drawingItem.x1 && drawingItem.y2 !== drawingItem.y1) { // a click alone has no size
                 obstacles.push(drawingItem);
                 showToast('Rectangle added (Right-click to edit size)', 'success');
             }
         } else if (drawingItem.type === 'circle') {
-            if (drawingItem.radius > 0.05) {
+            if (drawingItem.radius > 0) {
                 obstacles.push(drawingItem);
                 showToast('Circle pillar added (Right-click to edit size)', 'success');
             }
@@ -1086,11 +1159,11 @@ function openObstacleDimensionModal(idx) {
             <div class="modal-row">
                 <div class="modal-field">
                     <label>Width (mm)</label>
-                    <input type="number" id="dim-rect-w" value="${curW}" step="10" min="20" max="5000" autofocus>
+                    <input type="number" id="dim-rect-w" value="${curW}" step="any" min="1" max="${RECT_MAX_LONG * 1000}" autofocus>
                 </div>
                 <div class="modal-field">
                     <label>Height (mm)</label>
-                    <input type="number" id="dim-rect-h" value="${curH}" step="10" min="20" max="5000">
+                    <input type="number" id="dim-rect-h" value="${curH}" step="any" min="1" max="${RECT_MAX_LONG * 1000}">
                 </div>
             </div>
             <div class="modal-row">
@@ -1113,7 +1186,7 @@ function openObstacleDimensionModal(idx) {
         modalBody.innerHTML = `
             <div class="modal-field">
                 <label>Diameter (mm)</label>
-                <input type="number" id="dim-circle-d" value="${curDiam}" step="10" min="20" max="5000" autofocus>
+                <input type="number" id="dim-circle-d" value="${curDiam}" step="any" min="1" max="${PILLAR_MAX_DIAMETER * 1000}" autofocus>
             </div>
             <div class="modal-row">
                 <div class="modal-field">
@@ -1144,6 +1217,12 @@ function closeObstacleDimensionModal() {
     render();
 }
 
+// A size typed in mm, in metres. Anything that is no size leaves it as it was
+function typedSize(id, before) {
+    const mm = parseFloat(document.getElementById(id).value);
+    return mm > 0 ? mm / 1000.0 : before;
+}
+
 function saveObstacleDimensions() {
     if (currentEditIndex < 0 || currentEditIndex >= obstacles.length) {
         closeObstacleDimensionModal();
@@ -1155,22 +1234,23 @@ function saveObstacleDimensions() {
     const cy = parseFloat(document.getElementById('dim-cy').value) || 0.0;
 
     if (obs.type === 'rect') {
-        const w = (parseFloat(document.getElementById('dim-rect-w').value) || 200) / 1000.0;
-        const h = (parseFloat(document.getElementById('dim-rect-h').value) || 200) / 1000.0;
+        const w = typedSize('dim-rect-w', Math.abs(obs.x2 - obs.x1));
+        const h = typedSize('dim-rect-h', Math.abs(obs.y2 - obs.y1));
         obs.x1 = cx - w / 2.0;
         obs.x2 = cx + w / 2.0;
         obs.y1 = cy - h / 2.0;
         obs.y2 = cy + h / 2.0;
     } else if (obs.type === 'circle') {
-        const diam = (parseFloat(document.getElementById('dim-circle-d').value) || 200) / 1000.0;
         obs.cx = cx;
         obs.cy = cy;
-        obs.radius = Math.max(0.01, diam / 2.0);
+        obs.radius = typedSize('dim-circle-d', obs.radius * 2) / 2.0;
     }
+    const tooBig = limitObstacle(obs);
 
     closeObstacleDimensionModal();
     render();
-    showToast('Updated obstacle dimensions', 'success');
+    if (tooBig) showToast('Too big, cut down to the largest size', 'error');
+    else showToast('Updated obstacle dimensions', 'success');
 }
 
 function deleteObstacleFromModal() {
@@ -1464,8 +1544,9 @@ function onJsonFileSelected(e) {
     reader.onload = (event) => {
         try {
             const data = JSON.parse(event.target.result);
-            loadTrackJSONData(data);
-            showToast('Track layout loaded successfully!', 'success');
+            const cut = loadTrackJSONData(data);
+            if (cut) showToast(`Loaded. ${cut} obstacle(s) were too big and cut down`, 'error');
+            else showToast('Track layout loaded successfully!', 'success');
         } catch (err) {
             alert('Failed to parse JSON track layout file: ' + err.message);
             showToast('Invalid JSON file', 'error');
@@ -1477,7 +1558,7 @@ function onJsonFileSelected(e) {
 }
 
 function loadTrackJSONData(data) {
-    if (!data) return;
+    if (!data) return 0;
 
     // 1. Restore Parameters if present
     if (data.parameters) {
@@ -1531,12 +1612,14 @@ function loadTrackJSONData(data) {
         robotStartPose.yaw_deg = parseFloat(data.initial_pose.yaw_deg) || 0.0;
     }
 
+    const cut = obstacles.filter(limitObstacle).length;
     updateParametersFromInputs();
     updateRobotPoseInputs();
     rebuildTrackBlocksGeometry();
     recenterView();
     updateStats();
     render();
+    return cut;
 }
 
 // -------------------------------------------------------------
@@ -1621,6 +1704,12 @@ function toWorld(frame, x, y) {
     const dy = y - frame.y;
     const [wx, wy] = [[dx, dy], [dy, -dx], [-dx, -dy], [-dy, dx]][frame.h];
     return { x: wx, y: wy };
+}
+
+// Back from the Webots world to the drawing
+function fromWorld(frame, x, y) {
+    const [dx, dy] = [[x, y], [-y, x], [-x, -y], [y, -x]][frame.h];
+    return { x: dx + frame.x, y: dy + frame.y };
 }
 
 function faceSet(coords, indices) {
@@ -2090,6 +2179,74 @@ initial_pose:
     } catch (err) {
         showToast('Save error: ' + err.message, 'error');
     }
+}
+
+// -------------------------------------------------------------
+// RACING LINE, WEBOTS TEST AND UPLOAD (done by 10_track_studio.py)
+// -------------------------------------------------------------
+
+function showJob(text, state, detail = '') {
+    const status = document.getElementById('run-status');
+    status.textContent = text;
+    status.className = `run-status ${state}`;
+    document.getElementById('run-detail').textContent = detail;
+    for (const id of ['btn-test-track', 'btn-upload-map', 'btn-remove-map']) {
+        document.getElementById(id).disabled = state === 'busy';
+    }
+}
+
+async function startJob(endpoint) {
+    let body = {};
+    let frame = null;
+    if (endpoint !== '/api/remove_map') {
+        if (!isClosedLoop()) {
+            showJob('The track has to be a closed loop first', 'failed');
+            return;
+        }
+        const wbt = generateWebotsWBT();
+        if (!wbt) return;
+        body = { wbt, track_json: JSON.stringify(layoutData(), null, 2) };
+        frame = worldFrame(analyzeLayout().crossings);
+    }
+    const layout = JSON.stringify(layoutData());
+
+    showJob('Starting', 'busy');
+    try {
+        const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        const res = await resp.json();
+        if (res.status !== 'ok') throw new Error(res.message);
+
+        for (;;) {
+            await new Promise(done => setTimeout(done, 500));
+            const job = await (await fetch('/api/job')).json();
+            if (job.line && frame) showRacingLine(job.line, frame, layout);
+            if (!job.running) {
+                showJob(job.step, job.ok ? 'ok' : 'failed');
+                return;
+            }
+            showJob(`${job.step}… ${job.seconds} s`, 'busy', job.detail);
+        }
+    } catch (err) {
+        const lost = err instanceof TypeError;
+        showJob(lost ? 'The Track Studio program does not answer. Is it still running?' : err.message, 'failed');
+    }
+}
+
+function showRacingLine(line, frame, layout) {
+    const points = line.points.map(([x, y, v]) => {
+        const p = fromWorld(frame, x, y);
+        return [p.x, p.y, v];
+    });
+    racingLine = { layout, points };
+    const speeds = points.map(p => p[2]);
+    document.getElementById('speed-min').textContent = `${Math.min(...speeds).toFixed(1)} m/s`;
+    document.getElementById('speed-max').textContent = `${Math.max(...speeds).toFixed(1)} m/s`;
+    document.getElementById('run-speeds').style.display = 'flex';
+    render();
 }
 
 function showToast(msg, type = 'success') {

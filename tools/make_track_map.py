@@ -19,7 +19,6 @@ import itertools
 import json
 import math
 import os
-import re
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -30,13 +29,23 @@ from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import minimize
 
+try:
+    from numba import njit
+    jit = njit(cache=True)
+except ImportError:  # only slower, many times
+    def jit(f):
+        return f
+
+for v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):  # for the worker processes: there are enough of them
+    os.environ.setdefault(v, "1")
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for p in (REPO_ROOT, os.path.join(REPO_ROOT, "tools")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
 from brain import planner_config as cfg  # noqa: E402
-from import_track import DATA_DIR, obstacles, wall_top  # noqa: E402
+from import_track import DATA_DIR, Circle, lap_walls, obstacles, own_robot  # noqa: E402
 
 STEP_M = 0.05             # places along the lap
 CONTROL_M = 0.30          # distance between the free points of the line
@@ -45,9 +54,49 @@ ALL_SIDES_UP_TO = 4       # pillars with two usable sides: up to here every comb
 G = 9.81
 
 
+@jit
+def speed_limits(v: np.ndarray, k: np.ndarray, ds: np.ndarray, g_slope: np.ndarray,
+                 lat_accel: float, brake: float, accel: float) -> None:
+    """Lowers the speeds [line, point] to what braking and accelerating allow, twice round the lap."""
+    n = v.shape[1]
+    for b in range(v.shape[0]):
+        for i in range(2 * n - 1, -1, -1):
+            i %= n
+            j = (i + 1) % n
+            side = min(1.0, v[b, j] ** 2 * k[b, j] / lat_accel)
+            dec = max(0.3, brake * math.sqrt(1.0 - side ** 2) + g_slope[i])
+            v[b, i] = min(v[b, i], math.sqrt(v[b, j] ** 2 + 2.0 * dec * ds[b, i]))
+        for i in range(2 * n):
+            i %= n
+            j = (i - 1) % n
+            side = min(1.0, v[b, j] ** 2 * k[b, j] / lat_accel)
+            acc = max(0.3, accel * math.sqrt(1.0 - side ** 2) - g_slope[j])
+            v[b, i] = min(v[b, i], math.sqrt(v[b, j] ** 2 + 2.0 * acc * ds[b, j]))
+
+
+@jit
+def line_path(ref: np.ndarray, normal: np.ndarray, off: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """LineSolver.path(): points, length of each piece and curvature of lines given by their shifts [line, point]."""
+    m, n = off.shape
+    p, ds, kappa = np.empty((m, n, 2)), np.empty((m, n)), np.empty((m, n))
+    for b in range(m):
+        for i in range(n):
+            p[b, i, 0] = ref[i, 0] + off[b, i] * normal[i, 0]
+            p[b, i, 1] = ref[i, 1] + off[b, i] * normal[i, 1]
+        for i in range(n):
+            j = (i + 1) % n
+            ds[b, i] = math.hypot(p[b, j, 0] - p[b, i, 0], p[b, j, 1] - p[b, i, 1])
+        for i in range(n):
+            h, j = (i - 1) % n, (i + 1) % n
+            bx, by = p[b, i, 0] - p[b, h, 0], p[b, i, 1] - p[b, h, 1]
+            fx, fy = p[b, j, 0] - p[b, i, 0], p[b, j, 1] - p[b, i, 1]
+            kappa[b, i] = math.atan2(bx * fy - by * fx, bx * fx + by * fy) / (0.5 * (ds[b, i] + ds[b, h]))
+    return p, ds, kappa
+
+
 def lap_geometry(text: str) -> Dict[str, np.ndarray]:
     """Middle of the track and both walls, one row every STEP_M, in driving order."""
-    left, right = wall_top(text, "track_left_wall"), wall_top(text, "track_right_wall")
+    left, right = lap_walls(text)
     mid = 0.5 * (left + right)
     seg = np.hypot(*np.diff(np.vstack([mid, mid[:1]]), axis=0)[:, :2].T)
     keep = seg > 1e-6
@@ -133,12 +182,7 @@ class LineSolver:
 
     def path(self, off: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Points, length of each piece and curvature (+ = left) of lines given by their shifts [batch, point]."""
-        p = self.ref + off[..., None] * self.normal
-        fwd = np.roll(p, -1, axis=-2) - p
-        back = np.roll(fwd, 1, axis=-2)
-        ds = np.hypot(fwd[..., 0], fwd[..., 1])
-        turn = np.arctan2(back[..., 0] * fwd[..., 1] - back[..., 1] * fwd[..., 0], (back * fwd).sum(-1))
-        return p, ds, turn / (0.5 * (ds + np.roll(ds, 1, axis=-1)))
+        return line_path(self.ref, self.normal, np.ascontiguousarray(off))
 
     def wall_distance(self, p: np.ndarray) -> np.ndarray:
         d = p[..., None, :] - self.walls
@@ -151,18 +195,7 @@ class LineSolver:
             k = np.maximum(k, np.maximum(np.roll(np.abs(kappa), shift, -1), np.roll(np.abs(kappa), -shift, -1)))
         v = np.minimum(self.vmax, np.sqrt(a.lat_accel / np.maximum(k, 1e-3)))
         g_slope = G * self.slope / np.sqrt(1.0 + self.slope ** 2)
-        for lap in range(2):
-            for i in range(self.n - 1, -1, -1):
-                j = (i + 1) % self.n
-                side = np.minimum(1.0, v[..., j] ** 2 * k[..., j] / a.lat_accel)
-                dec = np.maximum(0.3, a.brake * np.sqrt(1.0 - side ** 2) + g_slope[i])
-                v[..., i] = np.minimum(v[..., i], np.sqrt(v[..., j] ** 2 + 2.0 * dec * ds[..., i]))
-        for lap in range(2):
-            for i in range(self.n):
-                j = (i - 1) % self.n
-                side = np.minimum(1.0, v[..., j] ** 2 * k[..., j] / a.lat_accel)
-                acc = np.maximum(0.3, a.accel * np.sqrt(1.0 - side ** 2) - g_slope[j])
-                v[..., i] = np.minimum(v[..., i], np.sqrt(v[..., j] ** 2 + 2.0 * acc * ds[..., j]))
+        speed_limits(v, k, ds, g_slope, a.lat_accel, a.brake, a.accel)
         return v
 
     def lap_time(self, ds: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -266,37 +299,38 @@ class LineSolver:
                 "wall": self.wall_distance(p)[0], "outside": self.outside(p[0]), "time": float(self.lap_time(ds, v)[0])}
 
 
-def open_sides(geo: Dict[str, Any], pillar: Tuple[float, float, float], a: argparse.Namespace) -> List[float]:
-    """Sides of a pillar the car fits past, the roomier first. +1 = the line goes left of it."""
-    x, y, r = pillar
+def open_sides(geo: Dict[str, Any], obstacle: List[Circle], a: argparse.Namespace) -> List[float]:
+    """Sides of an obstacle the car fits past, the roomier first. +1 = the line goes left of it."""
     mid = geo["mid"]
-    i = int(np.argmin(np.hypot(*(mid - (x, y)).T)))
-    along = mid[(i + 2) % len(mid)] - mid[i - 2]
-    along = along / np.hypot(*along)
-    off = along[0] * (y - mid[i, 1]) - along[1] * (x - mid[i, 0])  # pillar left of the middle: positive
-    half = 0.5 * np.hypot(*(geo["left"][i] - geo["right"][i]))
-    room = {1.0: half - off - r, -1.0: half + off - r}
+    room = {1.0: math.inf, -1.0: math.inf}
+    for x, y, r in obstacle:
+        i = int(np.argmin(np.hypot(*(mid - (x, y)).T)))
+        along = mid[(i + 2) % len(mid)] - mid[i - 2]
+        along = along / np.hypot(*along)
+        off = along[0] * (y - mid[i, 1]) - along[1] * (x - mid[i, 0])  # obstacle left of the middle: positive
+        half = 0.5 * np.hypot(*(geo["left"][i] - geo["right"][i]))
+        room = {1.0: min(room[1.0], half - off - r), -1.0: min(room[-1.0], half + off - r)}
     order = sorted(room, key=room.get, reverse=True)
     return [side for side in order if room[side] >= a.pillar_gap + a.wall_gap] or order[:1]
 
 
 def solve_sides(job: Tuple[Any, ...]) -> Tuple[float, Tuple[float, ...], Dict[str, Any]]:
     geo, pillars, a, sides = job
-    solver = LineSolver(geo, pillars, a)
-    cost = solver.solve(sides)
+    solver = LineSolver(geo, list(itertools.chain(*pillars)), a)
+    cost = solver.solve(tuple(side for obstacle, side in zip(pillars, sides) for _ in obstacle))
     return cost, sides, solver.result()
 
 
-def best_line(geo: Dict[str, Any], pillars: List[Tuple[float, float, float]], a: argparse.Namespace) -> Dict[str, Any]:
+def best_line(geo: Dict[str, Any], pillars: List[List[Circle]], a: argparse.Namespace) -> Dict[str, Any]:
     choices = [open_sides(geo, p, a) for p in pillars]
     free = [k for k, c in enumerate(choices) if len(c) > 1]
-    print(f"{len(pillars)} pillars, {len(free)} with room on both sides")
+    print(f"{len(pillars)} obstacles, {len(free)} with room on both sides")
 
     with ProcessPoolExecutor() as pool:
         def run(combos: List[Tuple[float, ...]]) -> List[Tuple[float, Tuple[float, ...], Dict[str, Any]]]:
             done = list(pool.map(solve_sides, [(geo, pillars, a, sides) for sides in combos]))
             for cost, sides, r in done:
-                print(f"pillars passed {['left' if s > 0 else 'right' for s in sides]}: lap {r['time']:.2f} s, "
+                print(f"obstacles passed {['left' if s > 0 else 'right' for s in sides]}: lap {r['time']:.2f} s, "
                       f"cost {cost:.2f}, {r['ds'].sum():.1f} m")
             return done
 
@@ -365,18 +399,17 @@ def main() -> int:
 
     with open(args.world, encoding="utf-8") as f:
         text = f.read()
-    geo, pillars = lap_geometry(text), obstacles(text)
-    own = [m[0] for m in re.finditer(r"^(?:DEF \w+ )?only_front_tofs \{.*?^\}", text, re.S | re.M) if '"Folkrace"' in m[0]][0]
-    sx, sy = (float(v) for v in re.search(r"translation ([-\d.]+) ([-\d.]+)", own).groups())
-    heading = float(re.search(r"rotation 0 0 1 ([-\d.]+)", own)[1]) + 0.5 * math.pi
+    geo, groups = lap_geometry(text), obstacles(text)
+    pillars = list(itertools.chain(*groups))
+    _, sx, sy, heading = own_robot(text)
     middle = LineSolver(geo, pillars, args).result()
     began = time.time()
     name = os.path.splitext(os.path.basename(args.world))[0]
     start = [sx, sy, round(math.remainder(heading, 2 * math.pi), 5)]  # yaw: driving direction, x axis = 0
-    line = best_line(geo, pillars, args)
+    line = best_line(geo, groups, args)
     clear = min([float(np.hypot(line["xy"][:, 0] - x, line["xy"][:, 1] - y).min()) - r for x, y, r in pillars], default=None)
     print(f"Searched in {time.time() - began:.0f} s. Middle of the car stays {line['wall'].min():.2f} m from the walls"
-          + (f", {clear:.2f} m from the pillars" if clear is not None else ""))
+          + (f", {clear:.2f} m from the obstacles" if clear is not None else ""))
     tight = 1 / np.abs(line["kappa"]).max()
     if line["outside"] or line["wall"].min() < 0.5 * args.wall_gap or tight < 0.6 * args.min_radius:
         print(f"BAD LINE: {line['outside']} points outside the track, nearest wall {line['wall'].min():.2f} m, "
