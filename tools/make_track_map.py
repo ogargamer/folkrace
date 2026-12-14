@@ -5,7 +5,8 @@ Computes the known map of a track on the PC: its walls, pillars, start place and
 The line is searched as a sideways shift for every place along the lap. Each place only knows its own piece of track,
 so a lap that crosses itself on a bridge needs no special case. What is made small is the lap
 time itself, from a speed profile with the grip circle, the motor and brake limits, the slope and the speed limits on
-the bridge. Pillars are passed on either side; the faster one is kept.
+the bridge. A pillar is passed on whichever side is faster; a side with no room for the car is not tried. The searches
+for the different side choices run in parallel.
 
 Writes 5_webots/optimization/ga_planner_optimizer/data/<world name>_map.json (read by brain/known_track.py) and,
 with --picture, a picture of the line on the track.
@@ -20,6 +21,8 @@ import math
 import os
 import re
 import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -38,6 +41,7 @@ from import_track import DATA_DIR, obstacles, wall_top  # noqa: E402
 STEP_M = 0.05             # places along the lap
 CONTROL_M = 0.30          # distance between the free points of the line
 SLOPE_MIN = 0.04          # rise per metre from which a place counts as incline
+ALL_SIDES_UP_TO = 4       # pillars with two usable sides: up to here every combination, above one change at a time
 G = 9.81
 
 
@@ -104,6 +108,27 @@ class LineSolver:
         self.slope, self.vmax = self.lap_slope[self.place], self.lap_vmax[self.place]
         near = (self.place[:, None] + np.arange(-9, 10)) % lap_n
         self.walls = np.concatenate([self.geo["left"][near], self.geo["right"][near]], axis=1)  # [point, wall point, xy]
+        self.set_room()
+
+    def set_room(self) -> None:
+        """How far each point may be shifted right (lo) and left (hi). The distance to the walls alone does not tell this:
+        a line that has gone through a wall is far from every wall again."""
+        a, b = self.walls[:, :-1], self.walls[:, 1:]
+        same = np.ones(a.shape[1], dtype=bool)
+        same[a.shape[1] // 2] = False  # the piece that would join the left wall to the right one
+        a, b = a[:, same], b[:, same]
+        edge, to = b - a, a - self.ref[:, None]
+        n = self.normal[:, None]
+        cross = n[..., 0] * edge[..., 1] - n[..., 1] * edge[..., 0]
+        cross = np.where(np.abs(cross) < 1e-12, 1e-12, cross)
+        t = (to[..., 0] * edge[..., 1] - to[..., 1] * edge[..., 0]) / cross  # along the normal
+        u = (to[..., 0] * n[..., 1] - to[..., 1] * n[..., 0]) / cross  # along the wall piece
+        hit = (u >= -1e-6) & (u <= 1 + 1e-6)
+        half = self.half[self.place]
+        left = np.where(hit & (t > 0), t, np.inf).min(1)
+        right = np.where(hit & (t < 0), t, -np.inf).max(1)
+        left, right = np.where(np.isfinite(left), left, half), np.where(np.isfinite(right), right, -half)
+        self.hi, self.lo = left - self.a.wall_gap, right + self.a.wall_gap
 
     def path(self, off: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Points, length of each piece and curvature (+ = left) of lines given by their shifts [batch, point]."""
@@ -151,6 +176,8 @@ class LineSolver:
     def penalty(self, p: np.ndarray, kappa: np.ndarray, sides: Tuple[float, ...]) -> np.ndarray:
         """Too close to walls and pillars, or tighter than the car can turn."""
         c = 400.0 * (np.maximum(0.0, self.a.wall_gap - self.wall_distance(p)) ** 2).sum(-1)
+        off = ((p - self.ref) * self.normal).sum(-1)
+        c = c + 400.0 * (np.maximum(0.0, off - self.hi) ** 2 + np.maximum(0.0, self.lo - off) ** 2).sum(-1)
         c = c + 0.5 * (np.maximum(0.0, np.abs(kappa) - 1.0 / self.a.min_radius) ** 2).mean(-1)
         for (x, y, r), side in zip(self.pillars, sides):
             i = int(np.argmin(np.hypot(*(self.geo["mid"] - (x, y)).T)))
@@ -221,12 +248,68 @@ class LineSolver:
                 break
         return best, best_f
 
+    def outside(self, p: np.ndarray) -> int:
+        """Points of a line that are not between the walls of their own part of the lap."""
+        mid, lap_n = self.geo["mid"], len(self.geo["s"])
+        near = (self.place[:, None] + np.arange(-12, 13)) % lap_n
+        a, b = mid[near], mid[(near + 1) % lap_n]
+        edge = b - a
+        u = np.clip(((p[:, None] - a) * edge).sum(-1) / np.maximum((edge * edge).sum(-1), 1e-12), 0.0, 1.0)
+        d = np.linalg.norm(a + u[..., None] * edge - p[:, None], axis=-1).min(1)
+        return int((d > self.half[self.place]).sum())
+
     def result(self) -> Dict[str, Any]:
         """The reference line itself, with the speed for every point."""
         p, ds, kappa = self.path(np.zeros((1, self.n)))
         v = self.speed(ds, kappa)
         return {"xy": p[0], "ds": ds[0], "kappa": kappa[0], "v": v[0], "place": self.place.copy(),
-                "wall": self.wall_distance(p)[0], "time": float(self.lap_time(ds, v)[0])}
+                "wall": self.wall_distance(p)[0], "outside": self.outside(p[0]), "time": float(self.lap_time(ds, v)[0])}
+
+
+def open_sides(geo: Dict[str, Any], pillar: Tuple[float, float, float], a: argparse.Namespace) -> List[float]:
+    """Sides of a pillar the car fits past, the roomier first. +1 = the line goes left of it."""
+    x, y, r = pillar
+    mid = geo["mid"]
+    i = int(np.argmin(np.hypot(*(mid - (x, y)).T)))
+    along = mid[(i + 2) % len(mid)] - mid[i - 2]
+    along = along / np.hypot(*along)
+    off = along[0] * (y - mid[i, 1]) - along[1] * (x - mid[i, 0])  # pillar left of the middle: positive
+    half = 0.5 * np.hypot(*(geo["left"][i] - geo["right"][i]))
+    room = {1.0: half - off - r, -1.0: half + off - r}
+    order = sorted(room, key=room.get, reverse=True)
+    return [side for side in order if room[side] >= a.pillar_gap + a.wall_gap] or order[:1]
+
+
+def solve_sides(job: Tuple[Any, ...]) -> Tuple[float, Tuple[float, ...], Dict[str, Any]]:
+    geo, pillars, a, sides = job
+    solver = LineSolver(geo, pillars, a)
+    cost = solver.solve(sides)
+    return cost, sides, solver.result()
+
+
+def best_line(geo: Dict[str, Any], pillars: List[Tuple[float, float, float]], a: argparse.Namespace) -> Dict[str, Any]:
+    choices = [open_sides(geo, p, a) for p in pillars]
+    free = [k for k, c in enumerate(choices) if len(c) > 1]
+    print(f"{len(pillars)} pillars, {len(free)} with room on both sides")
+
+    with ProcessPoolExecutor() as pool:
+        def run(combos: List[Tuple[float, ...]]) -> List[Tuple[float, Tuple[float, ...], Dict[str, Any]]]:
+            done = list(pool.map(solve_sides, [(geo, pillars, a, sides) for sides in combos]))
+            for cost, sides, r in done:
+                print(f"pillars passed {['left' if s > 0 else 'right' for s in sides]}: lap {r['time']:.2f} s, "
+                      f"cost {cost:.2f}, {r['ds'].sum():.1f} m")
+            return done
+
+        if len(free) <= ALL_SIDES_UP_TO:
+            results = run(list(itertools.product(*choices)))
+        else:  # pillars are mostly far apart: change one at a time, then all changes that helped together
+            first = tuple(c[0] for c in choices)
+            flipped = [first[:k] + (choices[k][1],) + first[k + 1:] for k in free]
+            results = run([first] + flipped)
+            better = [k for k, res in zip(free, results[1:]) if res[0] < results[0][0]]
+            if len(better) > 1:
+                results += run([tuple(choices[k][1] if k in better else first[k] for k in range(len(first)))])
+    return min(results, key=lambda res: res[0])[2]
 
 
 def rows(*columns: np.ndarray) -> List[List[float]]:
@@ -250,6 +333,7 @@ def draw(path: str, geo: Dict[str, Any], line: Dict[str, Any], pillars: Any, sta
     sc = ax.scatter(*line["xy"].T, c=line["v"], cmap="viridis", s=16, zorder=3)
     for x, y, r in pillars:
         ax.add_patch(plt.Circle((x, y), r, color="darkorange", zorder=4))
+        ax.plot(x, y, "o", ms=14, mfc="none", mec="darkorange", mew=1.5, zorder=4)  # thin ones are hard to see
     ax.annotate("", xy=(start[0] + 0.35 * math.cos(start[2]), start[1] + 0.35 * math.sin(start[2])), xytext=start[:2],
                 arrowprops={"arrowstyle": "-|>", "lw": 2.5, "color": "crimson"}, zorder=5)
     ax.text(start[0], start[1] - 0.22, "start", color="crimson", ha="center")
@@ -267,7 +351,7 @@ def main() -> int:
     ap.add_argument("--out", help="map file (default: data/<world name>_map.json)")
     ap.add_argument("--picture")
     ap.add_argument("--wall-gap", type=float, default=0.17, help="middle of the car to the wall, m")
-    ap.add_argument("--pillar-gap", type=float, default=0.17, help="middle of the car to the edge of a pillar, m")
+    ap.add_argument("--pillar-gap", type=float, default=0.26, help="middle of the car to the edge of a pillar, m")
     ap.add_argument("--lat-accel", type=float, default=6.6, help="cornering, m/s2")
     ap.add_argument("--accel", type=float, default=6.0, help="m/s2")
     ap.add_argument("--brake", type=float, default=5.5, help="m/s2")
@@ -286,25 +370,27 @@ def main() -> int:
     sx, sy = (float(v) for v in re.search(r"translation ([-\d.]+) ([-\d.]+)", own).groups())
     heading = float(re.search(r"rotation 0 0 1 ([-\d.]+)", own)[1]) + 0.5 * math.pi
     middle = LineSolver(geo, pillars, args).result()
-    best = None
-    for sides in itertools.product((1.0, -1.0), repeat=len(pillars)):
-        solver = LineSolver(geo, pillars, args)
-        cost = solver.solve(sides)
-        r = solver.result()
-        clear = min([float(np.hypot(r["xy"][:, 0] - x, r["xy"][:, 1] - y).min()) - rad for x, y, rad in pillars], default=9.9)
-        print(f"pillars passed {['left' if s > 0 else 'right' for s in sides]}: lap {r['time']:.2f} s, cost {cost:.2f}, "
-              f"{r['ds'].sum():.1f} m, nearest pillar {clear:.2f} m, wall {r['wall'].min():.2f} m")
-        if best is None or cost < best[0]:
-            best = (cost, r)
-    line = best[1]
+    began = time.time()
+    name = os.path.splitext(os.path.basename(args.world))[0]
+    start = [sx, sy, round(math.remainder(heading, 2 * math.pi), 5)]  # yaw: driving direction, x axis = 0
+    line = best_line(geo, pillars, args)
+    clear = min([float(np.hypot(line["xy"][:, 0] - x, line["xy"][:, 1] - y).min()) - r for x, y, r in pillars], default=None)
+    print(f"Searched in {time.time() - began:.0f} s. Middle of the car stays {line['wall'].min():.2f} m from the walls"
+          + (f", {clear:.2f} m from the pillars" if clear is not None else ""))
+    tight = 1 / np.abs(line["kappa"]).max()
+    if line["outside"] or line["wall"].min() < 0.5 * args.wall_gap or tight < 0.6 * args.min_radius:
+        print(f"BAD LINE: {line['outside']} points outside the track, nearest wall {line['wall'].min():.2f} m, "
+              f"tightest radius {tight:.2f} m. No map written.")
+        if args.picture:
+            draw(args.picture, geo, line, pillars, start, f"{name}: BAD LINE")
+        return 1
     print(f"Rounded middle of the track: {middle['time']:.2f} s. Line: {line['time']:.2f} s, "
           f"speed {line['v'].min():.2f}-{line['v'].max():.2f} m/s, tightest radius {1 / np.abs(line['kappa']).max():.2f} m")
 
-    name = os.path.splitext(os.path.basename(args.world))[0]
     out = args.out or os.path.join(DATA_DIR, f"{name}_map.json")
     data = {
         "name": name, "lap_m": round(float(geo["lap"]), 4), "lap_time_s": round(line["time"], 3),
-        "start": [sx, sy, round(math.remainder(heading, 2 * math.pi), 5)],  # yaw: driving direction, x axis = 0
+        "start": start,
         "pillars": [[round(v, 4) for v in p] for p in pillars],
         "columns": ["mid_x", "mid_y", "rise", "left_x", "left_y", "right_x", "right_y"],
         "places": rows(geo["mid"], geo["rise"], geo["left"], geo["right"]),
@@ -315,7 +401,7 @@ def main() -> int:
         json.dump(data, f)
     print(f"Wrote {out}")
     if args.picture:
-        draw(args.picture, geo, line, pillars, data["start"],
+        draw(args.picture, geo, line, pillars, start,
              f"{name}: {line['time']:.2f} s expected (middle of the track: {middle['time']:.2f} s)")
     return 0
 
