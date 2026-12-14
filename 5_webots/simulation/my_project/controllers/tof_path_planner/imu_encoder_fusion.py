@@ -48,6 +48,7 @@ class IMUEncoderFusion:
         self.v_wheels: float = 0.0
         self.v_rear: float = 0.0
         self.v_front: float = 0.0
+        self.wheel_speeds: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self.slip_ratio: float = 0.0
         self.yaw: float = 0.0
         self.yaw_rate: float = 0.0
@@ -78,6 +79,7 @@ class IMUEncoderFusion:
         self.v_wheels = 0.0
         self.v_rear = 0.0
         self.v_front = 0.0
+        self.wheel_speeds = (0.0, 0.0, 0.0, 0.0)
         self.slip_ratio = 0.0
         self.yaw = 0.0
         self.yaw_rate = 0.0
@@ -161,6 +163,7 @@ class IMUEncoderFusion:
         v_rr = -wheel_omegas["RR"] * self.wheel_radius
         v_fl = -wheel_omegas["FL"] * self.wheel_radius
         v_fr = -wheel_omegas["FR"] * self.wheel_radius
+        self.wheel_speeds = (v_fl, v_fr, v_rl, v_rr)
 
         # 3. Read IMU Gyroscope (body frame: +X Pitch, +Y Roll, +Z Yaw)
         gyro_z = 0.0

@@ -21,10 +21,12 @@ if _REPO_ROOT not in sys.path:
 
 from brain.planner_config import (
     WHEELBASE,
+    REAR_AXLE_OFFSET_M,
     TRACK_REAR,
     TRACK_FRONT,
     TRACK_KINGPIN,
     WHEEL_RADIUS,
+    VEHICLE_MASS,
     MAX_SERVO_RAD,
     MAX_STEERING_RAD,
     ACKERMANN_PERCENT,
@@ -89,7 +91,28 @@ DEFAULT_TV_MAX_VFF = 1.65                 # Max rear TV feedforward torque volta
 DEFAULT_OVERSTEER_MU_CAP = 1.20           # Oversteer reference grip cap for Shore A22 silicone
 TV_SLIP_RATIO_MAX = 0.10                  # 10% wheel speed slip ceiling
 TV_SLIP_FLOOR_RAD_S = 4.0                 # Low-speed TV slip floor (rad/s)
-FRONT_TURN_MIN_FRAC = 0.25                # Reserve ~75% front friction circle at full steering lock
+
+# Front Kamm Friction Circle & Longitudinal/Lateral Weight Transfer (1:1 mirror of electronic_diff.cpp)
+COG_HEIGHT_M = 0.038                      # Effective CoG height above ground (~38 mm)
+ACCEL_FWD_LPF_TAU_S = 0.050               # 50 ms LPF on longitudinal accel for weight transfer
+ACCEL_CLAMP_MPS2 = 15.0                   # Reject impact spikes in weight-transfer accel estimate
+WHEEL_FORCE_PER_VOLT_N = (0.25 * VEHICLE_MASS) / KA_FRONT  # ~0.410 N/V per wheel (GM3506)
+FRONT_KAMM_MU_DRIVE = 0.90                # Reserve ~10% steering margin on front throttle circle
+FRONT_KAMM_MU_BRAKE = 0.95                # Use 95% of expanded front braking circle
+FRONT_DRIVE_MIN_FRAC = 0.15               # Minimum 4WD front drive floor at full lateral saturation
+FRONT_BRAKE_MIN_FRAC = 0.25               # Floor on front braking authority at full lateral load
+FRONT_LAT_LOAD_TRANSFER = 0.50            # Inside front wheel load taper at 1.0 lateral load
+BRAKE_ENGAGE_LOW_MPS = 0.05               # Speed deficit where front braking begins ramping in
+BRAKE_ENGAGE_HIGH_MPS = 0.20              # Speed deficit for 100% front brake envelope authority
+
+# Per-Wheel Smart ABS (Preventive Slip-Ratio Speed Floor + Reactive Torque Relief)
+ABS_ENABLE_SPEED_MPS = 0.35               # Disable ABS below 0.35 m/s so full stops are crisp
+ABS_SLIP_CLEAN = 0.11                     # 11% optimal straight-line brake slip (clean Shore A22)
+ABS_SLIP_DUST = 0.07                      # 7% optimal straight-line brake slip (dusty floor)
+ABS_LAT_SLIP_TAPER = 0.50                 # Shrink target brake slip by up to 50% in hard turns
+ABS_MIN_DROP_MPS = 0.06                   # Ensure braking floor never stalls near 0.35 m/s
+ABS_RELIEF_MARGIN = 0.03                  # Reactive torque relief starts 3% past target slip
+ABS_RELIEF_SPAN = 0.12                    # Ramp wheel braking torque -> 0 over next 12% excess slip
 
 SLIP_NORMAL = "NORMAL"
 SLIP_OVERSTEER = "OVERSTEER"
@@ -143,6 +166,7 @@ class ElectronicDifferential4WD:
         self.gyro_assist_enabled = True
         self.rear_tv_enabled = True
         self.front_env_enabled = True
+        self.smart_abs_enabled = True
         self.tv_kp_psi = DEFAULT_TV_KP_PSI
         self.tv_kd_psi = DEFAULT_TV_KD_PSI
         self.tv_max_vff = DEFAULT_TV_MAX_VFF
@@ -177,6 +201,9 @@ class ElectronicDifferential4WD:
         self.omega_tv_target = 0.0
         self.prev_gyro_z = 0.0
         self.gyro_z_dot_filt = 0.0
+        self.accel_fwd_filt = 0.0
+        self._prev_v_curr = 0.0
+        self._has_prev_v_curr = False
         self._has_prev_gyro = False
         self.slip_state = SLIP_NORMAL
         self._slip_hold_timer = 0.0
@@ -196,6 +223,8 @@ class ElectronicDifferential4WD:
         mu: float = TIRE_MU,
         v_curr: Optional[float] = None,
         bypass_speed_envelope: bool = False,
+        accel_fwd: Optional[float] = None,
+        wheel_v_act: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Calculates actuator setpoints given desired longitudinal velocity and virtual steering angle.
@@ -383,6 +412,19 @@ class ElectronicDifferential4WD:
         v_ff_front_base = KA_FRONT * a_x_cmd
         v_ff_rear_base = KA_REAR * a_x_cmd
 
+        # 50 ms LPF on longitudinal accel for physical weight-transfer estimation
+        alpha_ax = safe_dt / (ACCEL_FWD_LPF_TAU_S + safe_dt)
+        if accel_fwd is not None and math.isfinite(float(accel_fwd)):
+            ax_clamped = max(-ACCEL_CLAMP_MPS2, min(ACCEL_CLAMP_MPS2, float(accel_fwd)))
+            self.accel_fwd_filt += alpha_ax * (ax_clamped - self.accel_fwd_filt)
+        elif self._has_prev_v_curr:
+            dv_est = max(-ACCEL_CLAMP_MPS2, min(ACCEL_CLAMP_MPS2, (v_curr_val - self._prev_v_curr) / safe_dt))
+            self.accel_fwd_filt += alpha_ax * (dv_est - self.accel_fwd_filt)
+        else:
+            self.accel_fwd_filt = 0.65 * a_x_cmd
+        self._prev_v_curr = v_curr_val
+        self._has_prev_v_curr = True
+
         # ---------------------------------------------------------------------
         # 5. Kinematic Yaw Rate & 45% Geometric Ackermann Knuckle Headings
         # ---------------------------------------------------------------------
@@ -410,6 +452,9 @@ class ElectronicDifferential4WD:
             self.omega_ref = 0.0
             self.omega_tv_target = 0.0
             self._prev_delta_gyro_rad = 0.0
+            self.accel_fwd_filt = 0.0
+            self._prev_v_curr = 0.0
+            self._has_prev_v_curr = False
             self.slip_state = SLIP_NORMAL
             self._slip_hold_timer = 0.0
             self._understeer_confirm_timer = 0.0
@@ -436,6 +481,7 @@ class ElectronicDifferential4WD:
                 "slip_state": SLIP_NORMAL,
                 "yaw_error": 0.0,
                 "is_countersteering": False,
+                "abs_active_mask": 0,
             }
 
         # ---------------------------------------------------------------------
@@ -495,6 +541,7 @@ class ElectronicDifferential4WD:
                 "slip_state": SLIP_NORMAL,
                 "yaw_error": yaw_error,
                 "is_countersteering": False,
+                "abs_active_mask": 0,
             }
 
         # ---------------------------------------------------------------------
@@ -551,30 +598,73 @@ class ElectronicDifferential4WD:
         is_countersteering = is_os and ((delta * gyro_z_rad_s) <= 0.03 * abs(gyro_z_rad_s))
 
         # ---------------------------------------------------------------------
-        # 9. Front Axle Envelope (Zero L/R Vectoring + Steering-Coupled V_trq)
+        # 9. Front Axle Kamm Friction Circle (Weight Transfer + L/R Load Split)
         # ---------------------------------------------------------------------
-        steer_norm = max(0.0, min(1.0, abs(delta) / max(1e-4, self.max_steer)))
-        front_steer_scale = FRONT_TURN_MIN_FRAC + (1.0 - FRONT_TURN_MIN_FRAC) * (1.0 - steer_norm) ** 2
-        is_braking = (effective_target_v < v_curr_val - 0.10) and (v_curr_val > 0.20)
+        static_front_frac = max(0.25, min(0.75, (-REAR_AXLE_OFFSET_M) / max(0.05, self.L)))
+        a_y_meas = abs(v_yaw * gyro_z_rad_s)
+        a_y_cmd = abs(v_yaw * self.omega_tv_target)
+        a_y_front = max(a_y_meas, 0.85 * a_y_cmd)
+        fy_front = static_front_frac * VEHICLE_MASS * a_y_front
 
-        v_f_max = (VTRQ_FULL_V * front_steer_scale) if self.front_env_enabled else VTRQ_FULL_V
-        v_f_min = (-VTRQ_FULL_V * max(0.35, front_steer_scale)) if is_braking else 0.0
-        v_f_ff = (v_ff_front_base * front_steer_scale) if (a_x_cmd > 0.0 and self.front_env_enabled) else v_ff_front_base
+        brake_frac = 0.0
+        if v_curr_val > 0.20:
+            brake_deficit = v_curr_val - effective_target_v
+            brake_frac = max(0.0, min(1.0, (brake_deficit - BRAKE_ENGAGE_LOW_MPS) /
+                                      (BRAKE_ENGAGE_HIGH_MPS - BRAKE_ENGAGE_LOW_MPS)))
+        is_braking = brake_frac > 0.01
+
+        max_mu_g = safe_mu * GRAVITY_G
+        a_x_xfer = max(-max_mu_g, min(max_mu_g, 0.75 * self.accel_fwd_filt + 0.25 * a_x_cmd))
+        a_x_brk_est = min(a_x_xfer, max(-max_mu_g, 0.65 * a_x_cmd)) if a_x_cmd < 0.0 else a_x_xfer
+        h_over_L = COG_HEIGHT_M / max(0.05, self.L)
+        nf_min = 0.15 * VEHICLE_MASS * GRAVITY_G
+        nf_max = 0.92 * VEHICLE_MASS * GRAVITY_G
+        nf_drv = max(nf_min, min(nf_max, VEHICLE_MASS * (GRAVITY_G * static_front_frac - a_x_xfer * h_over_L)))
+        nf_brk = max(nf_min, min(nf_max, VEHICLE_MASS * (GRAVITY_G * static_front_frac - a_x_brk_est * h_over_L)))
+
+        cap_drv = FRONT_KAMM_MU_DRIVE * safe_mu * nf_drv
+        cap_brk = FRONT_KAMM_MU_BRAKE * safe_mu * nf_brk
+        fx_wh_drv = 0.5 * math.sqrt(max(0.0, cap_drv * cap_drv - fy_front * fy_front))
+        fx_wh_brk = 0.5 * math.sqrt(max(0.0, cap_brk * cap_brk - fy_front * fy_front))
+
+        v_f_kamm_drv = min(VTRQ_FULL_V, max(VTRQ_FULL_V * FRONT_DRIVE_MIN_FRAC, fx_wh_drv / WHEEL_FORCE_PER_VOLT_N))
+        v_f_kamm_brk = min(VTRQ_FULL_V, max(VTRQ_FULL_V * FRONT_BRAKE_MIN_FRAC, fx_wh_brk / WHEEL_FORCE_PER_VOLT_N))
+
+        v_f_max_base = v_f_kamm_drv if self.front_env_enabled else VTRQ_FULL_V
+        v_f_min_base = -brake_frac * (v_f_kamm_brk if self.front_env_enabled else VTRQ_FULL_V)
+        v_f_ff_base = min(v_ff_front_base, v_f_max_base) if (a_x_cmd > 0.0 and self.front_env_enabled) else v_ff_front_base
 
         if is_countersteering:
-            v_f_max = VTRQ_FULL_V * (0.65 + 0.35 * os_frac)
-            v_f_min = 0.0
-            v_f_ff = max(v_ff_front_base, 1.5 + 2.5 * os_frac)
+            v_f_max_base = VTRQ_FULL_V * (0.65 + 0.35 * os_frac)
+            v_f_min_base = 0.0
+            v_f_ff_base = max(v_ff_front_base, 1.5 + 2.5 * os_frac)
         elif is_os:
-            v_f_max = min(v_f_max, 0.20 + 0.80 * (1.0 - os_frac))
-            v_f_min = 0.0
-            v_f_ff = 0.0
+            os_brk_scale = 1.0 - 0.70 * os_frac
+            v_f_max_base = min(v_f_max_base, 0.20 + 0.80 * (1.0 - os_frac))
+            v_f_min_base *= os_brk_scale
+            v_f_ff_base = max(v_f_min_base, v_ff_front_base * os_brk_scale) if a_x_cmd < 0.0 else 0.0
         elif us_frac > 0.0 and self.front_env_enabled:
-            v_f_max *= (1.0 - 0.85 * us_frac)
-            v_f_min = 0.0
-            v_f_ff *= (1.0 - us_frac)
+            us_brk_scale = 1.0 - 0.50 * us_frac
+            v_f_max_base *= (1.0 - 0.85 * us_frac)
+            v_f_min_base *= us_brk_scale
+            v_f_ff_base = (v_f_ff_base * (1.0 - us_frac)) if a_x_cmd >= 0.0 else max(v_f_min_base, v_ff_front_base * us_brk_scale)
 
-        v_f_ff = max(v_f_min, min(v_f_max, v_f_ff))
+        lat_sig = v_yaw * gyro_z_rad_s + 0.35 * v_yaw * self.omega_tv_target
+        lat_load = max(0.0, min(1.0, a_y_meas / max(1.0, safe_mu * GRAVITY_G)))
+
+        v_min_FL, v_max_FL = v_f_min_base, v_f_max_base
+        v_min_FR, v_max_FR = v_f_min_base, v_f_max_base
+        if self.front_env_enabled and not is_countersteering:
+            inner_f_scale = 1.0 - FRONT_LAT_LOAD_TRANSFER * lat_load
+            if lat_sig >= 0.0:
+                v_max_FL *= inner_f_scale
+                v_min_FL *= inner_f_scale
+            else:
+                v_max_FR *= inner_f_scale
+                v_min_FR *= inner_f_scale
+
+        v_ff_FL = max(v_min_FL, min(v_max_FL, v_f_ff_base))
+        v_ff_FR = max(v_min_FR, min(v_max_FR, v_f_ff_base))
 
         # ---------------------------------------------------------------------
         # 10. Rear Torque Vectoring (Bounded Slip Bias + Coordinated Yaw Damping)
@@ -617,12 +707,10 @@ class ElectronicDifferential4WD:
                 v_min_RR, v_max_RR = 0.0, inner_max
                 v_ff_RR = 0.0 if is_countersteering else max(0.0, min(inner_max, v_ff_rear_base + delta_vtrq_tv))
         else:
-            lat_sig = v_yaw * gyro_z_rad_s + 0.35 * v_yaw * self.omega_tv_target
-            lat_load = max(0.0, min(1.0, abs(v_yaw * gyro_z_rad_s) / max(1.0, safe_mu * GRAVITY_G)))
             outer_max = VTRQ_FULL_V
-            outer_min = -VTRQ_FULL_V if is_braking else -1.0
+            outer_min = (-VTRQ_FULL_V * brake_frac) if is_braking else -1.0
             inner_max = VTRQ_FULL_V * (1.0 - 0.60 * lat_load)
-            inner_min = (-VTRQ_FULL_V * (1.0 - 0.50 * lat_load)) if is_braking else 0.0
+            inner_min = (-VTRQ_FULL_V * brake_frac * (1.0 - 0.50 * lat_load)) if is_braking else 0.0
             if lat_sig >= 0.0:
                 v_min_RL, v_max_RL = inner_min, inner_max
                 v_min_RR, v_max_RR = outer_min, outer_max
@@ -656,6 +744,56 @@ class ElectronicDifferential4WD:
         v_FL = fl_x * math.cos(steer_left) + front_y * math.sin(steer_left)
         v_FR = fr_x * math.cos(steer_right) + front_y * math.sin(steer_right)
 
+        # ---------------------------------------------------------------------
+        # 12b. Per-Wheel Smart ABS (Layer 1: Slip Floor, Layer 2: Torque Relief)
+        # ---------------------------------------------------------------------
+        abs_active_mask = 0
+        if self.smart_abs_enabled and is_braking and v_curr_val > ABS_ENABLE_SPEED_MPS:
+            mu_t = max(0.0, min(1.0, (safe_mu - 0.50) / 0.35))
+            s_base = ABS_SLIP_DUST + mu_t * (ABS_SLIP_CLEAN - ABS_SLIP_DUST)
+            s_abs = s_base * (1.0 - ABS_LAT_SLIP_TAPER * lat_load)
+
+            fl_gx = v_curr_val - 0.5 * self.W_f * gyro_z_rad_s
+            fr_gx = v_curr_val + 0.5 * self.W_f * gyro_z_rad_s
+            front_gy = self.L * gyro_z_rad_s
+            v_gnd = [
+                max(0.0, fl_gx * math.cos(steer_left) + front_gy * math.sin(steer_left)),
+                max(0.0, fr_gx * math.cos(steer_right) + front_gy * math.sin(steer_right)),
+                max(0.0, v_curr_val - 0.5 * self.W_r * gyro_z_rad_s),
+                max(0.0, v_curr_val + 0.5 * self.W_r * gyro_z_rad_s),
+            ]
+            v_cmds = [v_FL, v_FR, v_RL, v_RR]
+            v_mins = [v_min_FL, v_min_FR, v_min_RL, v_min_RR]
+            v_ffs = [v_ff_FL, v_ff_FR, v_ff_RL, v_ff_RR]
+
+            if isinstance(wheel_v_act, dict):
+                w_act = [wheel_v_act.get("FL"), wheel_v_act.get("FR"), wheel_v_act.get("RL"), wheel_v_act.get("RR")]
+            elif wheel_v_act is not None and len(wheel_v_act) == 4:
+                w_act = list(wheel_v_act)
+            else:
+                w_act = None
+
+            for i in range(4):
+                if v_gnd[i] <= ABS_ENABLE_SPEED_MPS:
+                    continue
+                v_floor = max(0.0, min(v_gnd[i] * (1.0 - s_abs), v_gnd[i] - ABS_MIN_DROP_MPS))
+                if v_cmds[i] < v_floor:
+                    v_cmds[i] = v_floor
+                    abs_active_mask |= (1 << i)
+                if w_act is not None and w_act[i] is not None:
+                    slip_act = (v_gnd[i] - float(w_act[i])) / v_gnd[i]
+                    excess = slip_act - (s_abs + ABS_RELIEF_MARGIN)
+                    if excess > 0.0:
+                        relief = max(0.0, 1.0 - excess / ABS_RELIEF_SPAN)
+                        v_mins[i] *= relief
+                        if v_ffs[i] < 0.0:
+                            v_ffs[i] = max(v_mins[i], v_ffs[i] * relief)
+                        abs_active_mask |= (1 << i)
+
+            v_FL, v_FR, v_RL, v_RR = v_cmds
+            v_min_FL, v_min_FR, v_min_RL, v_min_RR = v_mins
+            v_ff_FL, v_ff_FR, v_ff_RL, v_ff_RR = v_ffs
+
         v_peak = max(abs(v_FL), abs(v_FR), abs(v_RL), abs(v_RR))
         scale = 1.0
         if v_peak > self.v_max:
@@ -681,8 +819,8 @@ class ElectronicDifferential4WD:
             "v_FL": v_FL, "v_FR": v_FR, "v_RL": v_RL, "v_RR": v_RR,
             "omega_FL": omega_FL, "omega_FR": omega_FR,
             "omega_RL": omega_RL, "omega_RR": omega_RR,
-            "vtrq_min_FL": v_f_min, "vtrq_max_FL": v_f_max, "vtrq_ff_FL": v_f_ff,
-            "vtrq_min_FR": v_f_min, "vtrq_max_FR": v_f_max, "vtrq_ff_FR": v_f_ff,
+            "vtrq_min_FL": v_min_FL, "vtrq_max_FL": v_max_FL, "vtrq_ff_FL": v_ff_FL,
+            "vtrq_min_FR": v_min_FR, "vtrq_max_FR": v_max_FR, "vtrq_ff_FR": v_ff_FR,
             "vtrq_min_RL": v_min_RL, "vtrq_max_RL": v_max_RL, "vtrq_ff_RL": v_ff_RL,
             "vtrq_min_RR": v_min_RR, "vtrq_max_RR": v_max_RR, "vtrq_ff_RR": v_ff_RR,
             "omega_cmd": omega_cmd,
@@ -694,4 +832,5 @@ class ElectronicDifferential4WD:
             "slip_state": self.slip_state,
             "yaw_error": yaw_error,
             "is_countersteering": is_countersteering,
+            "abs_active_mask": abs_active_mask,
         }

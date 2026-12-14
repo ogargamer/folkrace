@@ -65,6 +65,7 @@ struct ElectronicDiffOutputs {
     float yaw_error;          // Measured gyro_z minus omega_ref (rad/s)
     bool is_countersteering;  // True when steering is opposing active oversteer spin
     uint8_t wheel_health_mask; // Active 4-bit [FL, FR, RL, RR] health mask
+    uint8_t abs_active_mask;   // Active 4-bit [FL, FR, RL, RR] smart ABS intervention mask
 };
 
 class ElectronicDifferential4WD {
@@ -99,12 +100,15 @@ public:
         float v_curr = 0.0f,
         uint32_t gyro_seq = 0,
         uint64_t gyro_ts_us = 0,
-        uint8_t wheel_health_mask = WHEEL_MASK_ALL
+        uint8_t wheel_health_mask = WHEEL_MASK_ALL,
+        float accel_fwd_m_s2 = NAN,
+        const float* wheel_v_act_mps = nullptr
     );
 
     void setGyroAssistEnabled(bool enabled) { gyro_assist_enabled_ = enabled; }
     void setRearTVEnabled(bool enabled) { rear_tv_enabled_ = enabled; }
     void setFrontEnvelopeEnabled(bool enabled) { front_env_enabled_ = enabled; }
+    void setSmartAbsEnabled(bool enabled) { smart_abs_enabled_ = enabled; }
     void setRearTVGains(float kp_psi, float kd_psi, float max_vff) {
         tv_kp_psi_ = fmaxf(0.0f, kp_psi);
         tv_kd_psi_ = fmaxf(0.0f, kd_psi);
@@ -151,6 +155,7 @@ public:
     bool isGyroAssistEnabled() const { return gyro_assist_enabled_; }
     bool isRearTVEnabled() const { return rear_tv_enabled_; }
     bool isFrontEnvelopeEnabled() const { return front_env_enabled_; }
+    bool isSmartAbsEnabled() const { return smart_abs_enabled_; }
     float getTvKpPsi() const { return tv_kp_psi_; }
     float getTvKdPsi() const { return tv_kd_psi_; }
     float getTvMaxVff() const { return tv_max_vff_; }
@@ -186,6 +191,9 @@ private:
     float omega_tv_target_;
     float prev_gyro_z_;
     float gyro_z_dot_filt_;
+    float accel_fwd_filt_;
+    float prev_v_curr_;
+    bool has_prev_v_curr_;
     uint32_t prev_gyro_seq_;
     uint64_t prev_gyro_ts_us_;
     bool has_prev_gyro_;
@@ -198,6 +206,7 @@ private:
     bool gyro_assist_enabled_;
     bool rear_tv_enabled_;
     bool front_env_enabled_;
+    bool smart_abs_enabled_;
     float tv_kp_psi_;
     float tv_kd_psi_;
     float tv_max_vff_;

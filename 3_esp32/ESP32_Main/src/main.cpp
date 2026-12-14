@@ -673,15 +673,22 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       s_prev_diff_valid = false;
     }
 
-    // 3. Execute 4WD/3WD/2WD Electronic Differential, Axle Envelopes & Rear TV
+    // 3. Execute 4WD/3WD/2WD Electronic Differential, Kamm Front Circle, Rear TV & Smart ABS
     //    While PRAW drives the servo (steering calibration), let the diff follow
     //    the real tested angle (PRAW's steer arg, up to 60 deg) instead of
     //    clamping it to the currently calibrated max steer.
     s_ediff.setSteerCapOverrideRad(inputs.raw_servo_mode ? 1.05f : 0.0f);
+    constexpr float kRpmToWheelMps = (2.0f * 3.14159265f / 60.0f) * VEHICLE_WHEEL_RADIUS_M * VEHICLE_MOTOR_DIR;
+    const float wheel_v_act[4] = {
+      fl_rpm * kRpmToWheelMps,
+      fr_rpm * kRpmToWheelMps,
+      rl_rpm * kRpmToWheelMps,
+      rr_rpm * kRpmToWheelMps
+    };
     ElectronicDiffOutputs diff =
         s_ediff.update(target_v, target_steer, gyro_z, CONTROL_LOOP_DT_S,
                        s_road_mu.load(std::memory_order_relaxed), s_last_v_est,
-                       gyro_seq, gyro_ts_us, wheel_mask);
+                       gyro_seq, gyro_ts_us, wheel_mask, accel_fwd, wheel_v_act);
 
     // 4. Command Single Steering Servo on LEDC PWM (GPIO 21 @ 333 Hz)
     float servo_pulse_cmd =
@@ -984,10 +991,11 @@ static void handleAsciiCommand(const char *raw_line) {
             : (c.slip_state == SLIP_UNDERSTEER ? "UNDERSTEER" : "NORMAL"),
         c.slip_ratio, c.yaw_error, c.is_countersteering ? "YES" : "NO");
     Serial.printf(
-        " Traction Ctrl: GYRO=%d TV=%d FENV=%d MU=%.2f OS_MU=%.2f | TV(Kp=%.2f Kd=%.3f Vff=%.2f) | dOmegaTV=%+.2f rad/s dVff=%+.2f V\n",
+        " Traction Ctrl: GYRO=%d TV=%d FENV=%d ABS=%d MU=%.2f OS_MU=%.2f | TV(Kp=%.2f Kd=%.3f Vff=%.2f) | dOmegaTV=%+.2f rad/s dVff=%+.2f V\n",
         s_ediff.isGyroAssistEnabled() ? 1 : 0,
         s_ediff.isRearTVEnabled() ? 1 : 0,
         s_ediff.isFrontEnvelopeEnabled() ? 1 : 0,
+        s_ediff.isSmartAbsEnabled() ? 1 : 0,
         s_road_mu.load(std::memory_order_relaxed),
         s_ediff.getOversteerMuCap(),
         s_ediff.getTvKpPsi(),
@@ -1412,7 +1420,11 @@ static void handleAsciiCommand(const char *raw_line) {
   } else if (line.startsWith("FENV ") || line.startsWith("fenv ")) {
     bool en = (line.substring(5).toInt() != 0);
     s_ediff.setFrontEnvelopeEnabled(en);
-    Serial.printf(">>> Front Steering Torque Envelope: %s\n", en ? "ENABLED" : "DISABLED");
+    Serial.printf(">>> Front Kamm Torque Envelope: %s\n", en ? "ENABLED" : "DISABLED");
+  } else if (line.startsWith("ABS ") || line.startsWith("abs ")) {
+    bool en = (line.substring(4).toInt() != 0);
+    s_ediff.setSmartAbsEnabled(en);
+    Serial.printf(">>> Per-Wheel Smart ABS: %s\n", en ? "ENABLED" : "DISABLED");
   } else if (line.startsWith("TV_GAINS ") || line.startsWith("tv_gains ")) {
     float kp = s_ediff.getTvKpPsi();
     float kd = s_ediff.getTvKdPsi();

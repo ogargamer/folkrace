@@ -1175,6 +1175,8 @@ class FolkraceVehicle:
             mu=self.mu_val,
             v_curr=self.v_est,
             bypass_speed_envelope=bypass_speed_envelope,
+            accel_fwd=self.fusion.a_forward,
+            wheel_v_act=self.fusion.wheel_speeds,
         )
         self.rate_limited_speed = float(diff_res["rate_limited_v"])
         self._last_slip_state = str(diff_res.get("slip_state", "NORMAL"))

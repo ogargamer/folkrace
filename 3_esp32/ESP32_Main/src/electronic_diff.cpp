@@ -56,8 +56,29 @@ constexpr float kDefaultTvMaxVff = 1.65f;         // Max rear TV feedforward tor
 constexpr float kDefaultOversteerMuCap = 1.20f;   // Oversteer reference grip cap for Shore A22 silicone
 constexpr float kTvSlipRatioMax = 0.10f;          // 10% wheel speed slip ceiling (8-12% Shore A22 peak)
 constexpr float kTvSlipFloorRadS = 4.0f;          // 3-5 rad/s low-speed TV slip floor
-constexpr float kFrontTurnMinFrac = 0.25f;        // Reserve ~75% front friction circle at full steering lock
-constexpr float kFrontTurnMinFracFwd2wd = 0.45f;  // Retain cornering drive authority in 2WD FWD fallback
+
+// Front Kamm Friction Circle & Longitudinal/Lateral Weight Transfer
+constexpr float kCogHeightM = 0.038f;             // Effective CoG height above ground (~38 mm)
+constexpr float kAccelFwdLpfTauS = 0.050f;        // 50 ms LPF on IMU longitudinal accel for weight transfer
+constexpr float kAccelClampMps2 = 15.0f;          // Reject impact spikes in weight-transfer accel estimate
+constexpr float kWheelForcePerVoltN = (0.25f * VEHICLE_MASS_KG) / kKa4wdFront; // ~0.410 N/V per wheel (GM3506)
+constexpr float kFrontKammMuDrive = 0.90f;        // Reserve ~10% steering margin on front throttle circle
+constexpr float kFrontKammMuBrake = 0.95f;        // Use 95% of expanded front braking circle
+constexpr float kFrontDriveMinFrac = 0.15f;       // Minimum 4WD front drive floor at full lateral saturation
+constexpr float kFrontDriveMinFracFwd2wd = 0.45f; // Retain cornering drive authority in 2WD FWD fallback
+constexpr float kFrontBrakeMinFrac = 0.25f;       // Floor on front braking authority at full lateral load
+constexpr float kFrontLatLoadTransfer = 0.50f;    // Inside front wheel load taper at 1.0 lateral load
+constexpr float kBrakeEngageLowMps = 0.05f;       // Speed deficit where front braking begins ramping in
+constexpr float kBrakeEngageHighMps = 0.20f;      // Speed deficit for 100% front brake envelope authority
+
+// Per-Wheel Smart ABS (Preventive Slip-Ratio Speed Floor + Reactive Torque Relief)
+constexpr float kAbsEnableSpeedMps = 0.35f;       // Disable ABS below 0.35 m/s so full stops are crisp
+constexpr float kAbsSlipClean = 0.11f;            // 11% optimal straight-line brake slip (clean Shore A22)
+constexpr float kAbsSlipDust = 0.07f;             // 7% optimal straight-line brake slip (dusty floor)
+constexpr float kAbsLatSlipTaper = 0.50f;         // Shrink target brake slip by up to 50% in hard turns
+constexpr float kAbsMinDropMps = 0.06f;           // Ensure braking floor never stalls near 0.35 m/s
+constexpr float kAbsReliefMargin = 0.03f;         // Reactive torque relief starts 3% past target slip
+constexpr float kAbsReliefSpan = 0.12f;           // Ramp wheel braking torque -> 0 over next 12% excess slip
 } // namespace
 
 ElectronicDifferential4WD::ElectronicDifferential4WD(
@@ -93,6 +114,9 @@ ElectronicDifferential4WD::ElectronicDifferential4WD(
     omega_tv_target_(0.0f),
     prev_gyro_z_(0.0f),
     gyro_z_dot_filt_(0.0f),
+    accel_fwd_filt_(0.0f),
+    prev_v_curr_(0.0f),
+    has_prev_v_curr_(false),
     prev_gyro_seq_(0),
     prev_gyro_ts_us_(0),
     has_prev_gyro_(false),
@@ -103,6 +127,7 @@ ElectronicDifferential4WD::ElectronicDifferential4WD(
     gyro_assist_enabled_(true),
     rear_tv_enabled_(true),
     front_env_enabled_(true),
+    smart_abs_enabled_(true),
     tv_kp_psi_(kDefaultTvKpPsi),
     tv_kd_psi_(kDefaultTvKdPsi),
     tv_max_vff_(kDefaultTvMaxVff),
@@ -179,6 +204,9 @@ void ElectronicDifferential4WD::reset() {
     omega_tv_target_ = 0.0f;
     prev_gyro_z_ = 0.0f;
     gyro_z_dot_filt_ = 0.0f;
+    accel_fwd_filt_ = 0.0f;
+    prev_v_curr_ = 0.0f;
+    has_prev_v_curr_ = false;
     prev_gyro_seq_ = 0;
     prev_gyro_ts_us_ = 0;
     has_prev_gyro_ = false;
@@ -197,9 +225,12 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     float v_curr,
     uint32_t gyro_seq,
     uint64_t gyro_ts_us,
-    uint8_t wheel_health_mask
+    uint8_t wheel_health_mask,
+    float accel_fwd_m_s2,
+    const float* wheel_v_act_mps
 ) {
     ElectronicDiffOutputs out;
+    out.abs_active_mask = 0;
     const float safe_dt = (dt > 1e-5f) ? dt : CONTROL_LOOP_DT_S;
     const float safe_mu = fmaxf(0.10f, mu);
 
@@ -476,6 +507,21 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     float v_ff_front_base = ka_front * a_x_cmd;
     float v_ff_rear_base  = ka_rear  * a_x_cmd;
 
+    // 50 ms LPF on longitudinal accel for physical weight-transfer estimation
+    bool has_meas_accel = std::isfinite(accel_fwd_m_s2);
+    float alpha_ax = safe_dt / (kAccelFwdLpfTauS + safe_dt);
+    if (has_meas_accel) {
+        float ax_clamped = fmaxf(-kAccelClampMps2, fminf(kAccelClampMps2, accel_fwd_m_s2));
+        accel_fwd_filt_ += alpha_ax * (ax_clamped - accel_fwd_filt_);
+    } else if (has_prev_v_curr_) {
+        float dv_est = fmaxf(-kAccelClampMps2, fminf(kAccelClampMps2, (v_curr - prev_v_curr_) / safe_dt));
+        accel_fwd_filt_ += alpha_ax * (dv_est - accel_fwd_filt_);
+    } else {
+        accel_fwd_filt_ = 0.65f * a_x_cmd;
+    }
+    prev_v_curr_ = v_curr;
+    has_prev_v_curr_ = true;
+
     // -------------------------------------------------------------------------
     // 5. Kinematic Yaw Rate & 45% Geometric Ackermann Knuckle Headings
     // -------------------------------------------------------------------------
@@ -505,6 +551,9 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         omega_ref_ = 0.0f;
         omega_tv_target_ = 0.0f;
         prev_delta_gyro_rad_ = 0.0f;
+        accel_fwd_filt_ = 0.0f;
+        prev_v_curr_ = 0.0f;
+        has_prev_v_curr_ = false;
         slip_state_ = SLIP_NORMAL;
         slip_hold_timer_ = 0.0f;
         understeer_confirm_timer_ = 0.0f;
@@ -654,44 +703,104 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     out.is_countersteering = is_countersteering;
 
     // -------------------------------------------------------------------------
-    // 9. Front Axle Envelope (Zero L/R Vectoring + Steering-Coupled V_trq)
+    // 9. Front Axle Kamm Friction Circle (Weight Transfer + L/R Load Split)
     // -------------------------------------------------------------------------
-    float steer_norm = fmaxf(0.0f, fminf(1.0f, fabsf(current_steer_rad_) / fmaxf(1e-4f, max_steer_rad_)));
-    float front_turn_min_frac = (rear_ok_cnt == 0) ? kFrontTurnMinFracFwd2wd : kFrontTurnMinFrac;
-    float front_steer_scale = front_turn_min_frac + (1.0f - front_turn_min_frac) * (1.0f - steer_norm) * (1.0f - steer_norm);
-    bool is_braking = (effective_target_v < v_curr - 0.10f) && (v_curr > 0.20f);
+    const float static_front_frac = fmaxf(0.25f, fminf(0.75f, (-VEHICLE_REAR_AXLE_OFFSET_M) / fmaxf(0.05f, L_)));
+    const float a_y_meas = fabsf(v_yaw * gyro_z_rad_s);
+    const float a_y_cmd  = fabsf(v_yaw * omega_tv_target_);
+    const float a_y_front = fmaxf(a_y_meas, 0.85f * a_y_cmd);
+    const float fy_front = static_front_frac * VEHICLE_MASS_KG * a_y_front;
 
-    float v_f_max = front_env_enabled_ ? (kVtrqFullV * front_steer_scale) : kVtrqFullV;
-    float v_f_min = is_braking ? (-kVtrqFullV * fmaxf(0.35f, front_steer_scale)) : 0.0f;
-    float v_f_ff  = (a_x_cmd > 0.0f && front_env_enabled_) ? (v_ff_front_base * front_steer_scale) : v_ff_front_base;
+    // Smooth brake engagement ramp (eliminates binary 0.10 m/s threshold chatter)
+    float brake_frac = 0.0f;
+    if (v_curr > 0.20f) {
+        float brake_deficit = v_curr - effective_target_v;
+        brake_frac = fmaxf(0.0f, fminf(1.0f, (brake_deficit - kBrakeEngageLowMps) /
+                                             (kBrakeEngageHighMps - kBrakeEngageLowMps)));
+    }
+    const bool is_braking = (brake_frac > 0.01f);
+
+    // Longitudinal weight transfer: measured accel + mild proactive anticipation
+    const float max_mu_g = safe_mu * GRAVITY_G_CONST;
+    const float a_x_xfer = fmaxf(-max_mu_g, fminf(max_mu_g, 0.75f * accel_fwd_filt_ + 0.25f * a_x_cmd));
+    const float a_x_brk_est = (a_x_cmd < 0.0f) ? fminf(a_x_xfer, fmaxf(-max_mu_g, 0.65f * a_x_cmd)) : a_x_xfer;
+    const float h_over_L = kCogHeightM / fmaxf(0.05f, L_);
+    const float nf_min = 0.15f * VEHICLE_MASS_KG * GRAVITY_G_CONST;
+    const float nf_max = 0.92f * VEHICLE_MASS_KG * GRAVITY_G_CONST;
+    const float nf_drv = fmaxf(nf_min, fminf(nf_max, VEHICLE_MASS_KG * (GRAVITY_G_CONST * static_front_frac - a_x_xfer * h_over_L)));
+    const float nf_brk = fmaxf(nf_min, fminf(nf_max, VEHICLE_MASS_KG * (GRAVITY_G_CONST * static_front_frac - a_x_brk_est * h_over_L)));
+
+    const float cap_drv = kFrontKammMuDrive * safe_mu * nf_drv;
+    const float cap_brk = kFrontKammMuBrake * safe_mu * nf_brk;
+    const float fx_wh_drv = 0.5f * sqrtf(fmaxf(0.0f, cap_drv * cap_drv - fy_front * fy_front));
+    const float fx_wh_brk = 0.5f * sqrtf(fmaxf(0.0f, cap_brk * cap_brk - fy_front * fy_front));
+
+    const float front_drv_min_frac = (rear_ok_cnt == 0) ? kFrontDriveMinFracFwd2wd : kFrontDriveMinFrac;
+    const float v_f_kamm_drv = fminf(kVtrqFullV, fmaxf(kVtrqFullV * front_drv_min_frac, fx_wh_drv / kWheelForcePerVoltN));
+    const float v_f_kamm_brk = fminf(kVtrqFullV, fmaxf(kVtrqFullV * kFrontBrakeMinFrac, fx_wh_brk / kWheelForcePerVoltN));
+
+    float v_f_max_base = front_env_enabled_ ? v_f_kamm_drv : kVtrqFullV;
+    float v_f_min_base = -brake_frac * (front_env_enabled_ ? v_f_kamm_brk : kVtrqFullV);
+    float v_f_ff_base  = (a_x_cmd > 0.0f && front_env_enabled_)
+                             ? fminf(v_ff_front_base, v_f_max_base)
+                             : v_ff_front_base;
 
     if (is_countersteering) {
         // Oversteer (countersteering): boost front V_trq_max + FF to drag nose straight
-        v_f_max = kVtrqFullV * (0.65f + 0.35f * os_frac);
-        v_f_min = 0.0f;
-        v_f_ff  = fmaxf(v_ff_front_base, 1.5f + 2.5f * os_frac);
+        v_f_max_base = kVtrqFullV * (0.65f + 0.35f * os_frac);
+        v_f_min_base = 0.0f;
+        v_f_ff_base  = fmaxf(v_ff_front_base, 1.5f + 2.5f * os_frac);
     } else if (is_os) {
-        // Oversteer (still turned in): keep front low/neutral so pulling won't worsen spin
-        v_f_max = fminf(v_f_max, 0.20f + 0.80f * (1.0f - os_frac));
-        v_f_min = 0.0f;
-        v_f_ff  = 0.0f;
+        // Oversteer (still turned in): drop front drive, smoothly taper front brake (avoid 0 V cliff)
+        const float os_brk_scale = 1.0f - 0.70f * os_frac;
+        v_f_max_base = fminf(v_f_max_base, 0.20f + 0.80f * (1.0f - os_frac));
+        v_f_min_base *= os_brk_scale;
+        v_f_ff_base  = (a_x_cmd < 0.0f) ? fmaxf(v_f_min_base, v_ff_front_base * os_brk_scale) : 0.0f;
     } else if (us_frac > 0.0f && front_env_enabled_) {
-        // Understeer: drop front drive toward freewheel so 100% of front grip steers
-        v_f_max *= (1.0f - 0.85f * us_frac);
-        v_f_min = 0.0f;
-        v_f_ff  *= (1.0f - us_frac);
+        // Understeer: drop front drive toward freewheel; gradually taper front brake (never release into a wall)
+        const float us_brk_scale = 1.0f - 0.50f * us_frac;
+        v_f_max_base *= (1.0f - 0.85f * us_frac);
+        v_f_min_base *= us_brk_scale;
+        v_f_ff_base  = (a_x_cmd >= 0.0f)
+                           ? (v_f_ff_base * (1.0f - us_frac))
+                           : fmaxf(v_f_min_base, v_ff_front_base * us_brk_scale);
+    }
+
+    // Shared lateral load metrics for both front L/R split, rear L/R split, and smart ABS
+    const float lat_sig = v_yaw * gyro_z_rad_s + 0.35f * v_yaw * omega_tv_target_;
+    const float lat_load = fmaxf(0.0f, fminf(1.0f, a_y_meas / fmaxf(1.0f, safe_mu * GRAVITY_G_CONST)));
+
+    float v_min_FL = v_f_min_base, v_max_FL = v_f_max_base;
+    float v_min_FR = v_f_min_base, v_max_FR = v_f_max_base;
+    if (front_env_enabled_ && front_ok_cnt == 2 && !is_countersteering) {
+        const float inner_f_scale = 1.0f - kFrontLatLoadTransfer * lat_load;
+        if (lat_sig >= 0.0f) {
+            // Left turn: FL is unloaded inside wheel, FR is loaded outside wheel
+            v_max_FL *= inner_f_scale;
+            v_min_FL *= inner_f_scale;
+        } else {
+            // Right turn: FR is unloaded inside wheel, FL is loaded outside wheel
+            v_max_FR *= inner_f_scale;
+            v_min_FR *= inner_f_scale;
+        }
     }
 
     if (front_ok_cnt == 1) {
         // 3WD / single surviving front wheel: cap torque and zero FF to prevent torque steer
-        v_f_max = fminf(v_f_max, kSingleFrontWheelVtrqCap);
-        v_f_min = fmaxf(v_f_min, -kSingleFrontWheelVtrqCap);
-        v_f_ff  = 0.0f;
+        v_max_FL = fminf(v_max_FL, kSingleFrontWheelVtrqCap);
+        v_min_FL = fmaxf(v_min_FL, -kSingleFrontWheelVtrqCap);
+        v_max_FR = fminf(v_max_FR, kSingleFrontWheelVtrqCap);
+        v_min_FR = fmaxf(v_min_FR, -kSingleFrontWheelVtrqCap);
+        v_f_ff_base = 0.0f;
     }
-    v_f_ff = fmaxf(v_f_min, fminf(v_f_max, v_f_ff));
-    out.vtrq_min_FL = out.vtrq_min_FR = v_f_min;
-    out.vtrq_max_FL = out.vtrq_max_FR = v_f_max;
-    out.vtrq_ff_FL  = out.vtrq_ff_FR  = v_f_ff;
+    float v_ff_FL = fmaxf(v_min_FL, fminf(v_max_FL, v_f_ff_base));
+    float v_ff_FR = fmaxf(v_min_FR, fminf(v_max_FR, v_f_ff_base));
+    out.vtrq_min_FL = v_min_FL;
+    out.vtrq_max_FL = v_max_FL;
+    out.vtrq_ff_FL  = v_ff_FL;
+    out.vtrq_min_FR = v_min_FR;
+    out.vtrq_max_FR = v_max_FR;
+    out.vtrq_ff_FR  = v_ff_FR;
 
     // -------------------------------------------------------------------------
     // 10. Rear Torque Vectoring (Bounded Slip Bias + Coordinated Yaw Damping)
@@ -757,13 +866,10 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         v_ff_RL  = fmaxf(v_min_RL, fminf(v_max_RL, v_ff_rear_base));
         v_ff_RR  = fmaxf(v_min_RR, fminf(v_max_RR, v_ff_rear_base));
     } else {
-        float lat_sig = v_yaw * gyro_z_rad_s + 0.35f * v_yaw * omega_tv_target_;
-        float lat_load = fmaxf(0.0f, fminf(1.0f, fabsf(v_yaw * gyro_z_rad_s) / fmaxf(1.0f, safe_mu * GRAVITY_G_CONST)));
-
         float outer_max = kVtrqFullV;
-        float outer_min = is_braking ? -kVtrqFullV : -1.0f;
+        float outer_min = is_braking ? (-kVtrqFullV * brake_frac) : -1.0f;
         float inner_max = kVtrqFullV * (1.0f - 0.60f * lat_load);
-        float inner_min = is_braking ? (-kVtrqFullV * (1.0f - 0.50f * lat_load)) : 0.0f;
+        float inner_min = is_braking ? (-kVtrqFullV * brake_frac * (1.0f - 0.50f * lat_load)) : 0.0f;
 
         if (lat_sig >= 0.0f) {
             // Left turn: RR loaded outside, RL unloaded inside
@@ -815,6 +921,54 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     float front_y = L_ * out.omega_cmd;
     out.v_FL = fl_x * cosf(out.steer_left_rad) + front_y * sinf(out.steer_left_rad);
     out.v_FR = fr_x * cosf(out.steer_right_rad) + front_y * sinf(out.steer_right_rad);
+
+    // -------------------------------------------------------------------------
+    // 12b. Per-Wheel Smart ABS (Layer 1: Slip-Ratio Floor, Layer 2: Torque Relief)
+    // -------------------------------------------------------------------------
+    if (smart_abs_enabled_ && is_braking && v_curr > kAbsEnableSpeedMps) {
+        const float mu_t = fmaxf(0.0f, fminf(1.0f, (safe_mu - 0.50f) / 0.35f));
+        const float s_base = kAbsSlipDust + mu_t * (kAbsSlipClean - kAbsSlipDust);
+        const float s_abs = s_base * (1.0f - kAbsLatSlipTaper * lat_load);
+
+        // Expected road speed at each contact patch using measured gyro_z (immune to understeer omega_cmd bias)
+        const float fl_gx = v_curr - 0.5f * W_f_ * gyro_z_rad_s;
+        const float fr_gx = v_curr + 0.5f * W_f_ * gyro_z_rad_s;
+        const float front_gy = L_ * gyro_z_rad_s;
+        const float v_gnd[4] = {
+            fmaxf(0.0f, fl_gx * cosf(out.steer_left_rad) + front_gy * sinf(out.steer_left_rad)),
+            fmaxf(0.0f, fr_gx * cosf(out.steer_right_rad) + front_gy * sinf(out.steer_right_rad)),
+            fmaxf(0.0f, v_curr - 0.5f * W_r_ * gyro_z_rad_s),
+            fmaxf(0.0f, v_curr + 0.5f * W_r_ * gyro_z_rad_s)
+        };
+        float* v_cmd_ptrs[4]  = {&out.v_FL, &out.v_FR, &out.v_RL, &out.v_RR};
+        float* vmin_ptrs[4]   = {&out.vtrq_min_FL, &out.vtrq_min_FR, &out.vtrq_min_RL, &out.vtrq_min_RR};
+        float* vff_ptrs[4]    = {&out.vtrq_ff_FL, &out.vtrq_ff_FR, &out.vtrq_ff_RL, &out.vtrq_ff_RR};
+
+        for (int i = 0; i < 4; ++i) {
+            if (v_gnd[i] <= kAbsEnableSpeedMps) continue;
+
+            // Layer 1: Preventive per-wheel slip-ratio speed floor (post-Ackermann, post-TV)
+            const float v_floor = fmaxf(0.0f, fminf(v_gnd[i] * (1.0f - s_abs), v_gnd[i] - kAbsMinDropMps));
+            if (*v_cmd_ptrs[i] < v_floor) {
+                *v_cmd_ptrs[i] = v_floor;
+                out.abs_active_mask |= (uint8_t)(1u << i);
+            }
+
+            // Layer 2: Reactive per-wheel brake-torque relief if measured wheel dives past target slip
+            if (wheel_v_act_mps != nullptr) {
+                const float slip_act = (v_gnd[i] - wheel_v_act_mps[i]) / v_gnd[i];
+                const float excess = slip_act - (s_abs + kAbsReliefMargin);
+                if (excess > 0.0f) {
+                    const float relief = fmaxf(0.0f, 1.0f - excess / kAbsReliefSpan);
+                    *vmin_ptrs[i] *= relief;
+                    if (*vff_ptrs[i] < 0.0f) {
+                        *vff_ptrs[i] = fmaxf(*vmin_ptrs[i], (*vff_ptrs[i]) * relief);
+                    }
+                    out.abs_active_mask |= (uint8_t)(1u << i);
+                }
+            }
+        }
+    }
 
     // Proportional saturation scaling (preserve turning radius at speed limit)
     float v_peak = 0.0f;
