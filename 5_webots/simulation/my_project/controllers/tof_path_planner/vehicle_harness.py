@@ -945,6 +945,8 @@ class FolkraceVehicle:
             else:
                 tof_readings = self.tof_queue.update(self.read_tof_sensors())
             self.last_tofs = tof_readings
+            if self.brain.known_track is not None and self.step_counter % self.planner_decimation == 0:
+                self.brain.known_track.stand_still([tof_readings[n] for n in TOF_SENSOR_NAMES])
             self.pose_history.append((self.x_est, self.y_est, self.yaw_est))
             if not build_telemetry:
                 return {}, False
@@ -1043,6 +1045,8 @@ class FolkraceVehicle:
 
         if is_planner_tick:
             current_physical_steer = float(getattr(self.ediff, "current_steer_rad", self.active_steer))
+            if self.brain.known_track is not None and self.brain.known_track.true_mode:
+                self.brain.known_track.true_pose = self.get_ground_truth_pose()
             target_speed, target_steer, brain_telem = self.brain.step(
                 tof_readings=tof_readings,
                 v_est=self.v_est,

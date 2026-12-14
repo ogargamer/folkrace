@@ -11,6 +11,10 @@ The walls, bridge and obstacles are taken over unchanged; only the robots are re
 be run on track_main.wbt itself.
 
   python tools/import_track.py C:/Users/me/Downloads/track_world_123.wbt
+
+With --name the track is added next to the main one, which stays as it is:
+  worlds/<name>.wbt              the track with the three opponents
+  data/<name>_centerline.csv     found by the controller through the name of the world
 """
 
 import argparse
@@ -25,7 +29,8 @@ import numpy as np
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MY_PROJECT_DIR = os.path.join(REPO_ROOT, "5_webots", "simulation", "my_project")
 WORLDS_DIR = os.path.join(MY_PROJECT_DIR, "worlds")
-CSV_OUT = os.path.join(REPO_ROOT, "5_webots", "optimization", "ga_planner_optimizer", "data", "track_main_centerline.csv")
+DATA_DIR = os.path.join(REPO_ROOT, "5_webots", "optimization", "ga_planner_optimizer", "data")
+MAIN_NAME = "track_main"
 
 STEP_M = 0.1                # distance between centerline points; the progress tracker searches by point count
 BRIDGE_KEEP_OFF_M = 0.6     # no robot starts this close to a ramp, the deck or the track below it
@@ -132,7 +137,10 @@ def robot(line: np.ndarray, s0: float, spec: Tuple[Any, ...]) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("world", help="the exported .wbt")
+    ap.add_argument("--name", default=MAIN_NAME, help="add it under this name instead of replacing the main track")
     args = ap.parse_args()
+    if not re.fullmatch(r"[a-z0-9_]+", args.name):
+        raise SystemExit("--name: only small letters, digits and _")
     with open(args.world, encoding="utf-8") as f:
         text = f.read()
 
@@ -149,18 +157,23 @@ def main() -> int:
     text = re.sub(r"optimalThreadCount \d+", "optimalThreadCount 1", text)  # many worlds run side by side
     text = text.rstrip("\n") + "\n"
 
-    with open(CSV_OUT, "w", encoding="utf-8", newline="\n") as f:
+    csv_out = os.path.join(DATA_DIR, f"{args.name}_centerline.csv")
+    with open(csv_out, "w", encoding="utf-8", newline="\n") as f:
         f.write("x_m,y_m,rise_m,yaw_rad,start_ok,dist_m\n")
         for r in line:
             f.write(f"{r[0]:.5f},{r[1]:.5f},{r[2]:.5f},{r[3]:.5f},{int(r[4])},{r[5]:.5f}\n")
-    for name, title, others in (("track_main.wbt", "Folkrace Main Track", OPPONENTS),
-                                ("track_main_rivals.wbt", "Folkrace Main Track, Rivals", RIVALS)):
+    if args.name == MAIN_NAME:
+        worlds = [("track_main.wbt", "Folkrace Main Track", OPPONENTS),
+                  ("track_main_rivals.wbt", "Folkrace Main Track, Rivals", RIVALS)]
+    else:
+        worlds = [(f"{args.name}.wbt", f"Folkrace {args.name}", OPPONENTS)]
+    for name, title, others in worlds:
         world = re.sub(r'title "[^"]*"', f'title "{title}"', text)
         with open(os.path.join(WORLDS_DIR, name), "w", encoding="utf-8", newline="\n") as f:
             f.write(world + own[0].rstrip("\n") + "\n" + "".join(robot(line, s0, o) for o in others))
         print(f"Wrote {name}")
     print(f"Lap {line[-1, 5] + STEP_M:.1f} m, {len(obstacles(text))} obstacles, "
-          f"{100 * line[:, 4].mean():.0f}% of it can be a start place. Wrote {os.path.basename(CSV_OUT)}")
+          f"{100 * line[:, 4].mean():.0f}% of it can be a start place. Wrote {os.path.basename(csv_out)}")
     return 0
 
 

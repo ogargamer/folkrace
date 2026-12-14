@@ -13,6 +13,7 @@
     python 1_launchers/2_fast_champion_drive.py           (Track 2 default: Reverse opponents)
     python 1_launchers/2_fast_champion_drive.py --track 1 (Track 1: Forward opponents)
     python 1_launchers/2_fast_champion_drive.py --reverse (Track 2: Reverse opponents)
+    python 1_launchers/2_fast_champion_drive.py --world track_real_logs (the track of the real logs)
 ================================================================================
 """
 
@@ -99,12 +100,17 @@ def parse_args():
         action="store_true",
         help="Shortcut for --track 2 (reverse opponents)",
     )
+    parser.add_argument("--world", default="track_main", help="World to drive, e.g. track_real_logs (default: track_main)")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
     track = 2 if args.reverse else args.track
+    global WORLD_PATH
+    WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", f"{args.world}.wbt")
+    if not os.path.isfile(WORLD_PATH):
+        sys.exit(f"[Error] No such world: {WORLD_PATH}")
 
     if not activate_champion_config(track=track):
         sys.exit(1)

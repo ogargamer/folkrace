@@ -67,9 +67,24 @@ LAP_LINES = {
 }
 
 
+def _known_state(brain: Any) -> List[float]:
+    """Trace columns: 1 = following the known line (below 0 = why not),  place sure, estimated x, y, yaw, wheel scale, share of fitting returns."""
+    kt = brain.known_track
+    if kt is None or not kt.located:
+        return [0.0, 0.0, math.nan, math.nan, math.nan, 1.0, 0.0]
+    pt = brain.pose_tracker
+    pose = kt.pose_now((pt.x, pt.y, pt.yaw), pt.pose_history[0])
+    on = 1 if "KNOWN_LINE" in brain.mode_desc else min(0, getattr(brain.planner, "line_state", 0))
+    return [float(on), float(kt.good), *map(float, pose), float(kt.state[3]), float(kt.fit)]
+
+
 def lap_line_csv(robot: any) -> str:
     """Line along the lap of the loaded world: progress, laps and start places are measured on it."""
-    return os.path.join(DATA_DIR, LAP_LINES.get(os.path.basename(robot.getWorldPath()), "track_main_centerline.csv"))
+    world = os.path.basename(robot.getWorldPath())
+    own = f"{os.path.splitext(world)[0]}_centerline.csv"  # tools/import_track.py --name
+    if world not in LAP_LINES and os.path.exists(os.path.join(DATA_DIR, own)):
+        return os.path.join(DATA_DIR, own)
+    return os.path.join(DATA_DIR, LAP_LINES.get(world, "track_main_centerline.csv"))
 
 
 def world_start_pose(vehicle: FolkraceVehicle) -> Tuple[List[float], List[float]]:
@@ -1667,6 +1682,23 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
 
     print(f"[GA Worker {worker_port}] Ready for evaluation requests.", flush=True)
 
+    pillar_homes: Dict[str, Tuple[Any, List[float]]] = {}
+
+    def _move_pillars(shift: Optional[List[float]]) -> None:
+        """Puts every pillar this far (x, y) from its place in the world file; None = back to it."""
+        if shift is None and not pillar_homes:
+            return
+        if not pillar_homes:
+            children = robot.getRoot().getField("children")
+            for k in range(children.getCount()):
+                node = children.getMFNode(k)
+                name = node.getField("name").getSFString() if node.getField("name") else ""
+                if name.startswith("slalom_pillar"):
+                    pillar_homes[name] = (node, list(node.getField("translation").getSFVec3f()))
+        dx, dy = shift or (0.0, 0.0)
+        for node, (x, y, z) in pillar_homes.values():
+            node.getField("translation").setSFVec3f([x + dx, y + dy, z])
+
     def _run_single_trial(
         gene_dict: Dict[str, Any],
         duration_s: float,
@@ -1687,7 +1719,15 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             for opp, (pos, rot) in zip(obs_manager.opponent_robots, poses[1:]):
                 opp["spawn_pos"], opp["spawn_rot"] = pos, rot
 
-        vehicle.tof_seed = int(scenario.get("line_up_seed", SIM_TOF_NOISE_SEED))
+        if "start_offset" in scenario:  # not placed exactly: metres to the left, metres ahead, degrees to the left
+            side, ahead, turn_deg = (float(v) for v in scenario["start_offset"])
+            yaw = trial_rot[3]
+            trial_pos = [trial_pos[0] - side * math.cos(yaw) - ahead * math.sin(yaw),
+                         trial_pos[1] - side * math.sin(yaw) + ahead * math.cos(yaw), trial_pos[2]]
+            trial_rot = [0.0, 0.0, 1.0, yaw + math.radians(turn_deg)]
+        _move_pillars(scenario.get("pillar_shift"))
+
+        vehicle.tof_seed = int(scenario.get("noise_seed", scenario.get("line_up_seed", SIM_TOF_NOISE_SEED)))
         vehicle.reset(start_pos=trial_pos, start_rot=trial_rot)
         obs_manager.reset(scenario.get("opponent_dirs"), scenario.get("start_slots"))
         if park_opponents:
@@ -1695,6 +1735,8 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         if hasattr(robot, "simulationResetPhysics"):
             robot.simulationResetPhysics()
         vehicle.configure(gene_dict)
+        known = scenario.get("known_track") or {}  # {"map": path, "position": "true" or "matched"}
+        vehicle.brain.use_known_track(known.get("map"), known.get("position", "matched"))
 
         # Re-assert velocity mode and standstill after simulationResetPhysics
         for m in vehicle.motors.values():
@@ -1736,6 +1778,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         recovery_steps = 0
         near_wall_steps = 0
         trace_ring: Any = deque(maxlen=25)
+        drive_trace: Any = [] if scenario.get("trace") else None
         opp_trace: Any = {"meta": [], "tof": [], "opp": [], "opp_z": [], "flow": []} if opp_trace_dir else None
 
         total_steps = int(math.ceil(duration_s / DT))
@@ -1774,6 +1817,11 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 if d_obs < min_opp_m:
                     min_opp_m = d_obs
 
+            if planner_ran and drive_trace is not None:
+                drive_trace.append([sim_time, gx, gy, gyaw, gz, vehicle.get_ground_truth_velocity(), vehicle.v_est,
+                                    vehicle.cached_target_speed, vehicle.cached_target_steer, vehicle.cached_yaw_rate,
+                                    float(vehicle.was_recovering), float(telemetry.get("plan_ms", 0.0)),
+                                    *_known_state(vehicle.brain), *[c for o in obs_positions for c in o]])
             if planner_ran:
                 planner_steps += 1
                 det_in = vehicle.brain.opponent_detector.last_input
@@ -1923,6 +1971,8 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             "flow_mean_conf": flow_mean_conf,
             "obstacle_speed_mps": float(obstacle_speed_mps),
         }
+        if drive_trace:
+            np.save(scenario["trace"], np.array(drive_trace, dtype=np.float64))
         if opp_trace is not None and opp_trace["meta"]:
             # Detector input and true positions, scored by tools/run_webots_opponent_tests.py
             path = os.path.join(opp_trace_dir, f"trace_{worker_port}_{time.time_ns()}.npz")
@@ -1969,6 +2019,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
         use_track2: bool = USE_TRACK2,
         park_opponents: bool = False,
         line_up_seed: Optional[int] = None,
+        trial: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         # Track 1: Primary track with moving obstacles at 1.00 m/s
         m1 = _run_single_trial(
@@ -1976,7 +2027,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
             duration_s,
             obstacle_speed_mps=TRACK1_MOVING_OBSTACLE_SPEED_MPS,
             park_opponents=park_opponents,
-            scenario=None if line_up_seed is None else {"line_up_seed": int(line_up_seed)},
+            scenario={**({} if line_up_seed is None else {"line_up_seed": int(line_up_seed)}), **(trial or {})},
         )
         fit1 = float(m1.get("fitness", -5000.0))
 
@@ -2072,7 +2123,7 @@ def run_ga_worker(robot: any, vehicle: FolkraceVehicle) -> None:
                 else:
                     metrics = evaluate_candidate(
                         genes, duration_s, use_track2=use_track2, park_opponents=park_opponents,
-                        line_up_seed=req_data.get("line_up_seed"),
+                        line_up_seed=req_data.get("line_up_seed"), trial=req_data.get("trial"),
                     )
                 resp = json.dumps({"status": "OK", "metrics": metrics}) + "\n"
                 conn.sendall(resp.encode("utf-8"))

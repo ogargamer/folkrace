@@ -244,8 +244,12 @@ class HeadlessWebotsWorker:
         park_opponents: bool = False,
         scenarios: Optional[List[str]] = None,
         line_up_seed: Optional[int] = None,
+        trial: Optional[Dict[str, Any]] = None,
     ) -> Tuple[float, Dict[str, Any]]:
-        """Sends candidate genome to Webots supervisor and receives 20s run metrics."""
+        """Sends candidate genome to Webots supervisor and receives 20s run metrics.
+
+        trial: extra settings of a single run, see _run_single_trial in tof_path_planner.py.
+        """
         fallback_metrics = {
             "distance_m": 0.0,
             "mean_speed_mps": 0.0,
@@ -277,6 +281,7 @@ class HeadlessWebotsWorker:
                     "park_opponents": bool(park_opponents),
                     "scenarios": scenarios,
                     "line_up_seed": line_up_seed,
+                    "trial": trial,
                 }) + "\n"
 
                 s.sendall(req.encode("utf-8"))

@@ -42,6 +42,7 @@ try:
     from .opponent_detector import OpponentDetector
     from .track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from .traction_estimator import OnlineTractionEstimator
+    from .known_track import KnownTrack, line_params
 except ImportError:
     from pose_tracker import PoseTracker, wrap_to_pi
     from cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
@@ -54,9 +55,11 @@ except ImportError:
     from opponent_detector import OpponentDetector
     from track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from traction_estimator import OnlineTractionEstimator
+    from known_track import KnownTrack, line_params
 
 try:
     from .planner_config import (
+        KNOWN_LINE_PAUSE_S,
         GRID_X_MIN,
         GRID_X_MAX,
         GRID_Y_MIN,
@@ -138,6 +141,7 @@ try:
     )
 except ImportError:
     from planner_config import (
+        KNOWN_LINE_PAUSE_S,
         GRID_X_MIN,
         GRID_X_MAX,
         GRID_Y_MIN,
@@ -277,6 +281,9 @@ class AutonomousBrain:
             enabled=(not self.disable_alt_solver),
         )
         self.last_flow_query = TrackFlowQuery()
+        self.known_track: Optional[KnownTrack] = None  # use_known_track(); None = drive without a map
+        self._line_params = line_params({})
+        self._line_wait_s = 0.0
         self.traction_estimator = OnlineTractionEstimator(
             enabled=TRACTION_EST_ENABLED,
             shadow_mode=TRACTION_EST_SHADOW_MODE,
@@ -343,6 +350,25 @@ class AutonomousBrain:
             elif self.traction_estimator.enabled and not self.traction_estimator.shadow_mode:
                 self.set_dynamic_mu(self.traction_estimator.mu_est)
 
+    def use_known_track(self, path: Optional[str], position: str = "matched") -> None:
+        """Drive with a map and racing line from tools/make_track_map.py. None = without."""
+        self.known_track = KnownTrack(path, position) if path else None
+
+    def _known_line(self, v: float, steer: float, anchor: Tuple[float, float, float], dt: float) -> Optional[Dict[str, Any]]:
+        """The plan along the known racing line, None when there is no line, no sure place on it or no free way along it."""
+        self._line_wait_s = max(0.0, self._line_wait_s - dt)
+        if not self.known_track.good or self.recovery_manager.state != StuckRecoveryState.NORMAL_DRIVE:
+            return None
+        line = self.known_track.ahead()
+        if line is None:
+            return None
+        line[3][:] *= self._line_params[-1]
+        plan = self.planner.follow_line(line, self._line_params, v, steer, *anchor, self.known_track.unknown())
+        if plan is None:
+            self._line_wait_s = KNOWN_LINE_PAUSE_S
+            return None
+        return plan if self._line_wait_s <= 0.0 else None
+
     def _configure_path_scout(self, genes: Dict[str, Any]) -> bool:
         """Pushes the path scout weights to the native library. False = drive with the ray scout."""
         if not int(genes.get("use_path_scout", USE_PATH_SCOUT)):
@@ -372,6 +398,7 @@ class AutonomousBrain:
         # A genome may lock less than the chassis limit, so it can be swapped without a rebuild
         self.max_steer_rad = max(0.30, min(MAX_STEERING_RAD, float(genes.get("max_steering_rad", MAX_STEERING_RAD))))
         self.contact_push_s = float(genes.get("contact_push_s", 0.0))
+        self._line_params = line_params(genes)
         self._push_time_s = 0.0
 
         self.flow_outer_setup_bias = float(genes.get("flow_outer_setup_bias", FLOW_OUTER_SETUP_BIAS))
@@ -599,6 +626,9 @@ class AutonomousBrain:
         self.opponent_detector.reset()
         self.last_tof_health = None
         self.track_flow.reset()
+        if self.known_track is not None:
+            self.known_track.reset()
+        self._line_wait_s = 0.0
         self.last_flow_query = TrackFlowQuery()
         if hasattr(self.costmap, "set_track_flow"):
             self.costmap.set_track_flow(0.0, 0.0)
@@ -748,6 +778,15 @@ class AutonomousBrain:
             place=(wrap_to_pi(tof_pose[2] - flow_frame), flow_q.s_m - since_tof, flow_q.confidence, flow_q.lap_length_m),
         )
 
+        # 2d. Own place on the map made before the race, if there is one
+        chip_motion = self._chip_motion(tof_age_s, v_est, gyro_z_rad_s, dt)
+        if self.known_track is not None:
+            self.known_track.update(
+                [r if r == h else 0.0 for r, h in zip(raw16, tof_health.ranges)], tof_pose,
+                wrap_to_pi(tof_pose[2] - flow_frame), v_est, None if chip_motion is None else np.reshape(chip_motion, (4, 3)),
+                pitch=pitch_rad, odom_now=(self.pose_tracker.x, self.pose_tracker.y, self.pose_tracker.yaw),
+            )
+
         # Phase-aware & traffic-gated gap bias direction:
         # - Attenuate smoothly when an obstacle/opponent is very close ahead (f_tof < 0.75 m)
         #   so reactive evasion ALWAYS wins over track-flow bias in head-on traffic!
@@ -778,7 +817,7 @@ class AutonomousBrain:
         # 3. C++ Smart Hybrid Costmap Processing
         t_map_0 = time.perf_counter()
         need_unknown = (getattr(self.watchdog, "mode", "DISABLED") != "DISABLED")
-        self.costmap.set_sensor_motion(self._chip_motion(tof_age_s, v_est, gyro_z_rad_s, dt))
+        self.costmap.set_sensor_motion(chip_motion)
         prob_map, hazard_mask, map_ms = self.costmap.process_tof_frame(
             clean_tofs, need_prob_map=full_telemetry, need_unknown_mask=need_unknown
         )
@@ -817,7 +856,11 @@ class AutonomousBrain:
 
         # 6. Curvilinear SL-MPC Trajectory Optimization
         t_plan_0 = time.perf_counter()
-        plan_res = self.planner.plan(
+        plan_res = None
+        if self.known_track is not None:
+            plan_res = self._known_line(v_3, steer_3, (dx_3, dy_3, delta_yaw_3), dt)
+        on_line = plan_res is not None
+        plan_res = plan_res or self.planner.plan(
             xg=xg,
             yg=yg,
             theta_g=theta_g,
@@ -855,7 +898,10 @@ class AutonomousBrain:
             self._gap_side_mem += min(1.0, dt / REV_GAP_MEMORY_TAU_S) * (side_now - self._gap_side_mem)
 
         # 6c. Brake in time for a wall ahead
-        raw_target_speed = self._limit_speed_for_wall(raw_target_speed, v_est, f_tof, xg, yg)
+        if not on_line:  # the line's speeds know the wall already
+            raw_target_speed = self._limit_speed_for_wall(raw_target_speed, v_est, f_tof, xg, yg)
+        else:
+            self._firm_braking = True
 
         # 7. Candidate Gap Scout Target for Early Exit (primary target only — what SL-MPC will execute)
         candidate_gaps = []
@@ -1078,7 +1124,10 @@ class AutonomousBrain:
             target_steer = raw_target_steer
             is_shield_active = bool(_shield_cur.get("active", False)) and (v_est >= 0.15 or raw_shield_reverse)
 
-            if is_shield_active:
+            if on_line:
+                self.active_steer = target_steer
+                self.mode_desc = "KNOWN_LINE"
+            elif is_shield_active:
                 self.active_steer = max(-self.max_steer_rad, min(self.max_steer_rad, target_steer))
                 c_name = _shield_cur.get("chosen_name", "ACTIVE").replace("_", " ").upper()
                 self.mode_desc = f"SHIELD_{c_name}"

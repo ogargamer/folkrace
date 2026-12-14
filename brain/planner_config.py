@@ -471,6 +471,57 @@ STRIP_VIEW_MIN_ZONES: int = 5
 STRIP_NEAR_PLACES: int = 2              # neighbouring places checked when asking for the room at a point
 STRIP_PILLAR_M: float = 0.10            # closer than this to a fixed spot counts as touching it
 
+# Known track (brain/known_track.py): own place on a map made before the race, and its racing line
+KNOWN_ZONE_RAYS_RAD = (-0.087, 0.0, 0.087)  # a zone returns the nearest thing on these rays
+KNOWN_PLACES_BEHIND: int = 8            # walls of so many places of the map are looked at
+KNOWN_PLACES_AHEAD: int = 48
+KNOWN_MAX_RANGE_M: float = 1.60         # longer returns are not used
+KNOWN_SIGMA_M: float = 0.015            # expected error of a return: this...
+KNOWN_SIGMA_FRAC: float = 0.02          # ...and this share of the distance
+KNOWN_GATE: float = 3.0                 # a return fits when it is off by less than so many of these errors
+KNOWN_SAME_ERROR_FRAMES: float = 1.5    # errors of so many frames in a row are alike
+KNOWN_SHORT_VOTE: float = 0.4           # how much a return too short for the map (another robot?) counts as a misfit
+KNOWN_MAX_UNKNOWN_M: float = 2.20       # returns in front of the known walls up to here may block the line
+KNOWN_FIT_RATE: float = 0.12            # smoothing of the share of fitting returns, per frame
+KNOWN_FIT_START: float = 0.70           # the line is used from this share on...
+KNOWN_FIT_KEEP: float = 0.55            # ...until it falls below this one
+KNOWN_FIT_LOST: float = 0.40            # below this the place is searched anew
+KNOWN_MAX_SIGMA_M: float = 0.08         # and only while the place is at least this certain
+KNOWN_LEVEL_PITCH_RAD: float = 0.05    # on a ramp steeper than this the returns count less
+KNOWN_LEVEL_PLACES: int = 32            # a ramp this near ahead: the car may look over its walls
+KNOWN_MAX_TURNED_RAD: float = 0.20      # the IMU cannot be this wrong within the time below: the map must be
+KNOWN_MAX_LIMIT_FRAMES: int = 60        # nor can the wheels be this wrong (KNOWN_SCALE_LIMITS) for so long
+KNOWN_MAX_STRIKES: int = 2              # after so many times the map is given up until the next start
+KNOWN_TURN_FORGET: float = 0.999        # per frame
+KNOWN_DRIFT_ALONG: float = 0.15         # error of the wheels per metre, beyond the learned scale
+KNOWN_DRIFT_SIDE: float = 0.10          # sideways slip per metre
+KNOWN_DRIFT_YAW: float = 0.02           # error of the IMU turn
+KNOWN_SCALE_SIGMA: float = 0.08         # how far the wheel speed may be off, before anything is learned
+KNOWN_SCALE_LIMITS = (0.80, 1.15)
+KNOWN_START_FRAMES: int = 20            # standing frames before the first search
+KNOWN_START_SEARCH = ((0.40, 9), (0.35, 8), (0.35, 7))  # +- and steps: to the side (m), along (m), heading (rad)
+KNOWN_START_FIT: float = 0.65           # share of fitting returns a found place needs
+KNOWN_LOST_FIT: float = 0.80            # the same after the place was lost
+KNOWN_SEARCH_PLACES: int = 18           # how many places behind and ahead are searched then
+KNOWN_SEARCH_PAUSE: int = 20            # frames between two searches
+KNOWN_SEARCH_TRIES: int = 6             # best candidates that are fitted exactly
+KNOWN_LINE_POINTS: int = 60             # points of the line given to the planner
+KNOWN_LINE_MAX_OFF_M: float = 0.50      # further from the line, or turned away from it more than this: no line
+KNOWN_LINE_MAX_TURN_RAD: float = 1.0
+KNOWN_LINE_PAUSE_S: float = 0.10        # after the way along the line was blocked, it must be free this long
+# How the line is followed (planner C++ follow_line). Each can also be a gene of the same name in small letters.
+LINE_CONVERGE_M: float = 0.22           # half of an offset is steered away on this way...
+LINE_CONVERGE_S: float = 0.06           # ...plus this much per m/s
+LINE_STEER_LEAD_S: float = 0.02
+LINE_SPEED_LEAD_S: float = -0.10         # negative: the motors answer sooner than the steering
+LINE_SPEED_TAU_S: float = 0.12          # the ESP32 turns this speed error (s) into acceleration
+LINE_LAT_ACCEL: float = 8.0             # speed limit in turns tighter than the line's
+LINE_WHEELBASE_M: float = 0.144         # tan(steer) = curvature * (this + LINE_UNDERSTEER * speed^2)
+LINE_UNDERSTEER: float = 0.0042
+LINE_COSTMAP_M: float = 0.60            # so far ahead the line must be free in the costmap, like any other path
+LINE_CLEAR_M: float = 0.14              # room around returns the map does not explain, from the car's middle line
+LINE_SPEED_SCALE: float = 1.10          # on the speeds of the line
+
 
 # ==============================================================================
 # 9. BEST GENOME AUTO-LOADING (SHARED BY PI 4, BRAIN & WEBOTS PLANNERS)

@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""
+Computes the known map of a track on the PC: its walls, pillars, start place and the fastest line round it.
+
+The line is searched as a sideways shift for every place along the lap. Each place only knows its own piece of track,
+so a lap that crosses itself on a bridge needs no special case. What is made small is the lap
+time itself, from a speed profile with the grip circle, the motor and brake limits, the slope and the speed limits on
+the bridge. Pillars are passed on either side; the faster one is kept.
+
+Writes 5_webots/optimization/ga_planner_optimizer/data/<world name>_map.json (read by brain/known_track.py) and,
+with --picture, a picture of the line on the track.
+
+  python tools/make_track_map.py 5_webots/simulation/my_project/worlds/track_real_logs.wbt --picture scratch/line.png
+"""
+
+import argparse
+import itertools
+import json
+import math
+import os
+import re
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy.interpolate import CubicSpline
+from scipy.ndimage import gaussian_filter1d
+from scipy.optimize import minimize
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for p in (REPO_ROOT, os.path.join(REPO_ROOT, "tools")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from brain import planner_config as cfg  # noqa: E402
+from import_track import DATA_DIR, obstacles, wall_top  # noqa: E402
+
+STEP_M = 0.05             # places along the lap
+CONTROL_M = 0.30          # distance between the free points of the line
+SLOPE_MIN = 0.04          # rise per metre from which a place counts as incline
+G = 9.81
+
+
+def lap_geometry(text: str) -> Dict[str, np.ndarray]:
+    """Middle of the track and both walls, one row every STEP_M, in driving order."""
+    left, right = wall_top(text, "track_left_wall"), wall_top(text, "track_right_wall")
+    mid = 0.5 * (left + right)
+    seg = np.hypot(*np.diff(np.vstack([mid, mid[:1]]), axis=0)[:, :2].T)
+    keep = seg > 1e-6
+    left, right, mid, seg = left[keep], right[keep], mid[keep], seg[keep]
+    s = np.r_[0.0, np.cumsum(seg)]
+    n = int(round(s[-1] / STEP_M))
+    at = np.linspace(0.0, s[-1], n, endpoint=False)
+
+    def sample(a: np.ndarray) -> np.ndarray:
+        a = np.vstack([a, a[:1]])
+        return np.column_stack([np.interp(at, s, a[:, k]) for k in range(a.shape[1])])
+
+    rise = mid[:, 2:] - mid[:, 2].min()
+    return {"s": at, "lap": s[-1], "mid": sample(mid[:, :2]), "left": sample(left[:, :2]), "right": sample(right[:, :2]),
+            "rise": sample(rise)[:, 0]}
+
+
+class LineSolver:
+    """Fastest closed line. All lines of a batch are computed together: the search needs many at once.
+
+    A line is a sideways shift from a smooth reference line. The middle of the track is no good for that: it is made of
+    straights and arcs, and the jumps in its curvature would end up in every line. So the reference starts as the rounded
+    middle and is replaced by the best line found, a few times.
+    """
+
+    def __init__(self, geo: Dict[str, Any], pillars: List[Tuple[float, float, float]], a: argparse.Namespace):
+        self.a, self.geo, self.pillars = a, geo, pillars
+        self.half = 0.5 * np.hypot(*(geo["left"] - geo["right"]).T)
+        # What the car meets along the middle of the track: slope and speed limit
+        step = geo["lap"] / len(geo["s"])
+        self.lap_slope = (np.roll(geo["rise"], -1) - np.roll(geo["rise"], 1)) / (2.0 * step)
+        steep = np.abs(self.lap_slope) > SLOPE_MIN
+        self.lap_vmax = np.where(steep, min(a.v_max, cfg.RAMP_SPEED_LIMIT_MPS), a.v_max)
+        top = geo["rise"].max()
+        self.lap_vmax[~steep & (geo["rise"] > max(0.05, 0.8 * top))] = min(a.v_max, cfg.BRIDGE_SPEED_LIMIT_MPS)
+        self.set_reference(gaussian_filter1d(geo["mid"], 0.22 / STEP_M, axis=0, mode="wrap"))
+
+    def set_reference(self, line: np.ndarray) -> None:
+        closed = np.vstack([line, line[:1]])
+        d = np.r_[0.0, np.cumsum(np.hypot(*np.diff(closed, axis=0).T))]
+        spline = CubicSpline(d, closed, bc_type="periodic")
+        self.n = int(round(d[-1] / STEP_M))
+        at = np.linspace(0.0, d[-1], self.n, endpoint=False)
+        self.ref, along = spline(at), spline(at, 1)
+        along /= np.hypot(*along.T)[:, None]
+        self.normal = np.column_stack([-along[:, 1], along[:, 0]])  # to the left
+        self.m = int(round(d[-1] / CONTROL_M))
+        knots = np.linspace(0.0, d[-1], self.m + 1)
+        self.basis = np.column_stack([CubicSpline(knots, np.r_[e, e[0]], bc_type="periodic")(at) for e in np.eye(self.m)])
+        # Nearest place of the lap for every point, found step by step so that it never changes level at the bridge
+        lap_n = len(self.geo["s"])
+        self.place = np.zeros(self.n, dtype=int)
+        i = int(np.argmin(np.hypot(*(self.geo["mid"] - self.ref[0]).T)))
+        for k in range(self.n):
+            near = np.arange(i - 4, i + 10) % lap_n
+            i = int(near[np.argmin(np.hypot(*(self.geo["mid"][near] - self.ref[k]).T))])
+            self.place[k] = i
+        self.slope, self.vmax = self.lap_slope[self.place], self.lap_vmax[self.place]
+        near = (self.place[:, None] + np.arange(-9, 10)) % lap_n
+        self.walls = np.concatenate([self.geo["left"][near], self.geo["right"][near]], axis=1)  # [point, wall point, xy]
+
+    def path(self, off: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Points, length of each piece and curvature (+ = left) of lines given by their shifts [batch, point]."""
+        p = self.ref + off[..., None] * self.normal
+        fwd = np.roll(p, -1, axis=-2) - p
+        back = np.roll(fwd, 1, axis=-2)
+        ds = np.hypot(fwd[..., 0], fwd[..., 1])
+        turn = np.arctan2(back[..., 0] * fwd[..., 1] - back[..., 1] * fwd[..., 0], (back * fwd).sum(-1))
+        return p, ds, turn / (0.5 * (ds + np.roll(ds, 1, axis=-1)))
+
+    def wall_distance(self, p: np.ndarray) -> np.ndarray:
+        d = p[..., None, :] - self.walls
+        return np.sqrt((d * d).sum(-1).min(-1))
+
+    def speed(self, ds: np.ndarray, kappa: np.ndarray) -> np.ndarray:
+        a = self.a
+        k = np.abs(kappa)
+        for shift in (1,):  # the car is longer than one step: the tightest place nearby counts
+            k = np.maximum(k, np.maximum(np.roll(np.abs(kappa), shift, -1), np.roll(np.abs(kappa), -shift, -1)))
+        v = np.minimum(self.vmax, np.sqrt(a.lat_accel / np.maximum(k, 1e-3)))
+        g_slope = G * self.slope / np.sqrt(1.0 + self.slope ** 2)
+        for lap in range(2):
+            for i in range(self.n - 1, -1, -1):
+                j = (i + 1) % self.n
+                side = np.minimum(1.0, v[..., j] ** 2 * k[..., j] / a.lat_accel)
+                dec = np.maximum(0.3, a.brake * np.sqrt(1.0 - side ** 2) + g_slope[i])
+                v[..., i] = np.minimum(v[..., i], np.sqrt(v[..., j] ** 2 + 2.0 * dec * ds[..., i]))
+        for lap in range(2):
+            for i in range(self.n):
+                j = (i - 1) % self.n
+                side = np.minimum(1.0, v[..., j] ** 2 * k[..., j] / a.lat_accel)
+                acc = np.maximum(0.3, a.accel * np.sqrt(1.0 - side ** 2) - g_slope[j])
+                v[..., i] = np.minimum(v[..., i], np.sqrt(v[..., j] ** 2 + 2.0 * acc * ds[..., j]))
+        return v
+
+    def lap_time(self, ds: np.ndarray, v: np.ndarray) -> np.ndarray:
+        return (2.0 * ds / (v + np.roll(v, -1, -1))).sum(-1)
+
+    def cost(self, ctrl: np.ndarray, sides: Tuple[float, ...]) -> np.ndarray:
+        off = ctrl @ self.basis.T
+        p, ds, kappa = self.path(off)
+        t = self.lap_time(ds, self.speed(ds, kappa))
+        return t + self.a.smooth * ((np.roll(kappa, -1, -1) - kappa) ** 2 / ds).sum(-1) + self.penalty(p, kappa, sides)
+
+    def penalty(self, p: np.ndarray, kappa: np.ndarray, sides: Tuple[float, ...]) -> np.ndarray:
+        """Too close to walls and pillars, or tighter than the car can turn."""
+        c = 400.0 * (np.maximum(0.0, self.a.wall_gap - self.wall_distance(p)) ** 2).sum(-1)
+        c = c + 0.5 * (np.maximum(0.0, np.abs(kappa) - 1.0 / self.a.min_radius) ** 2).mean(-1)
+        for (x, y, r), side in zip(self.pillars, sides):
+            i = int(np.argmin(np.hypot(*(self.geo["mid"] - (x, y)).T)))
+            k = int(np.argmin(np.abs(self.place - i)))  # beside the pillar, on its own level
+            near = np.arange(k - 12, k + 13) % self.n
+            d = np.hypot(p[..., near, 0] - x, p[..., near, 1] - y)
+            c = c + 400.0 * (np.maximum(0.0, r + self.a.pillar_gap - d) ** 2).sum(-1)
+            left_of_it = (p[..., k, :] - (x, y)) @ self.normal[k]
+            c = c + 400.0 * np.maximum(0.0, r + self.a.pillar_gap - side * left_of_it) ** 2
+        return c
+
+    def solve(self, sides: Tuple[float, ...]) -> float:
+        """First a short line with gentle bends, then the search for the lap time itself."""
+        for w in (0.1, 0.03):
+            self.set_reference(self.path((self.basis @ self._smooth_line(sides, w))[None])[0][0])
+        for k in range(self.a.renew):
+            ctrl, cost = self._search(np.zeros(self.m), sides)
+            self.set_reference(self.path((self.basis @ ctrl)[None])[0][0])
+        return float(self.cost(np.zeros((1, self.m)), sides)[0])
+
+    def _smooth_line(self, sides: Tuple[float, ...], bend_weight: float) -> np.ndarray:
+        eps = 1e-4
+
+        def value(c: np.ndarray) -> np.ndarray:
+            off = c @ self.basis.T
+            p, ds, kappa = self.path(off)
+            return ds.sum(-1) + bend_weight * (kappa ** 2 * ds).sum(-1) + self.penalty(p, kappa, sides)
+
+        def value_and_slope(c: np.ndarray) -> Tuple[float, np.ndarray]:
+            f = value(np.vstack([c, c + eps * np.eye(self.m), c - eps * np.eye(self.m)]))
+            return float(f[0]), (f[1:self.m + 1] - f[self.m + 1:]) / (2.0 * eps)
+
+        return minimize(value_and_slope, np.zeros(self.m), jac=True, method="L-BFGS-B", options={"maxiter": 300}).x
+
+    def _search(self, x: np.ndarray, sides: Tuple[float, ...]) -> Tuple[np.ndarray, float]:
+        """CMA-ES. The lap time has kinks (grip, speed limits) on which a search by slope stops early."""
+        n, lam = self.m, self.a.population
+        rng = np.random.default_rng(0)
+        mu = lam // 2
+        w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1))
+        w /= w.sum()
+        mueff = 1.0 / (w ** 2).sum()
+        cc, cs = (4 + mueff / n) / (n + 4 + 2 * mueff / n), (mueff + 2) / (n + mueff + 5)
+        c1 = 2 / ((n + 1.3) ** 2 + mueff)
+        cmu = min(1 - c1, 2 * (mueff - 2 + 1 / mueff) / ((n + 2) ** 2 + mueff))
+        damp, chi = 1 + 2 * max(0.0, math.sqrt((mueff - 1) / (n + 1)) - 1) + cs, math.sqrt(n) * (1 - 1 / (4 * n))
+        # Neighbouring points move together at first: single ones only make kinks
+        gap = np.abs(np.arange(n)[:, None] - np.arange(n))
+        cov = np.exp(-0.5 * (np.minimum(gap, n - gap) / 1.2) ** 2) + 1e-3 * np.eye(n)
+        sigma, pc, ps = 0.03, np.zeros(n), np.zeros(n)
+        best, best_f = x.copy(), float(self.cost(x[None], sides)[0])
+        for _ in range(self.a.rounds):
+            val, vec = np.linalg.eigh(0.5 * (cov + cov.T))
+            root = np.sqrt(np.maximum(val, 1e-12))
+            y = (rng.standard_normal((lam, n)) * root) @ vec.T
+            f = self.cost(x + sigma * y, sides)
+            order = np.argsort(f)
+            if f[order[0]] < best_f:
+                best, best_f = x + sigma * y[order[0]], float(f[order[0]])
+            top = y[order[:mu]]
+            step = w @ top
+            x = x + sigma * step
+            ps = (1 - cs) * ps + math.sqrt(cs * (2 - cs) * mueff) * (vec @ ((vec.T @ step) / root))
+            pc = (1 - cc) * pc + math.sqrt(cc * (2 - cc) * mueff) * step
+            cov = (1 - c1 - cmu) * cov + c1 * np.outer(pc, pc) + cmu * (top.T * w) @ top
+            sigma *= math.exp(min(0.3, (cs / damp) * (np.linalg.norm(ps) / chi - 1)))
+            if sigma * math.sqrt(cov.diagonal().max()) < 1e-4:
+                break
+        return best, best_f
+
+    def result(self) -> Dict[str, Any]:
+        """The reference line itself, with the speed for every point."""
+        p, ds, kappa = self.path(np.zeros((1, self.n)))
+        v = self.speed(ds, kappa)
+        return {"xy": p[0], "ds": ds[0], "kappa": kappa[0], "v": v[0], "place": self.place.copy(),
+                "wall": self.wall_distance(p)[0], "time": float(self.lap_time(ds, v)[0])}
+
+
+def rows(*columns: np.ndarray) -> List[List[float]]:
+    return [[round(float(v), 4) for v in row] for row in np.column_stack(columns)]
+
+
+def draw(path: str, geo: Dict[str, Any], line: Dict[str, Any], pillars: Any, start: Any, title: str) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(9, 7.4))
+    under = geo["rise"] < 0.02
+    for side in ("left", "right"):
+        w = np.vstack([geo[side], geo[side][:1]])
+        up = np.r_[~under, ~under[:1]]
+        ax.plot(*np.where(up[:, None], np.nan, w).T, color="0.35", lw=2)
+        ax.plot(*np.where(up[:, None], w, np.nan).T, color="0.65", lw=2, ls="--")
+    mid = np.vstack([geo["mid"], geo["mid"][:1]])
+    ax.plot(*mid.T, color="0.8", lw=1, ls=":")
+    sc = ax.scatter(*line["xy"].T, c=line["v"], cmap="viridis", s=16, zorder=3)
+    for x, y, r in pillars:
+        ax.add_patch(plt.Circle((x, y), r, color="darkorange", zorder=4))
+    ax.annotate("", xy=(start[0] + 0.35 * math.cos(start[2]), start[1] + 0.35 * math.sin(start[2])), xytext=start[:2],
+                arrowprops={"arrowstyle": "-|>", "lw": 2.5, "color": "crimson"}, zorder=5)
+    ax.text(start[0], start[1] - 0.22, "start", color="crimson", ha="center")
+    fig.colorbar(sc, label="planned speed, m/s", shrink=0.8)
+    ax.set_aspect("equal")
+    ax.set_xlabel("m")
+    ax.set_title(title)
+    fig.savefig(path, dpi=110, bbox_inches="tight")
+    plt.close(fig)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("world")
+    ap.add_argument("--out", help="map file (default: data/<world name>_map.json)")
+    ap.add_argument("--picture")
+    ap.add_argument("--wall-gap", type=float, default=0.17, help="middle of the car to the wall, m")
+    ap.add_argument("--pillar-gap", type=float, default=0.17, help="middle of the car to the edge of a pillar, m")
+    ap.add_argument("--lat-accel", type=float, default=6.6, help="cornering, m/s2")
+    ap.add_argument("--accel", type=float, default=6.0, help="m/s2")
+    ap.add_argument("--brake", type=float, default=5.5, help="m/s2")
+    ap.add_argument("--v-max", type=float, default=cfg.V_MAX_CRUISE)
+    ap.add_argument("--min-radius", type=float, default=0.25, help="tightest turn, m")
+    ap.add_argument("--smooth", type=float, default=2e-5, help="weight against fast changes of curvature")
+    ap.add_argument("--population", type=int, default=48)
+    ap.add_argument("--rounds", type=int, default=250)
+    ap.add_argument("--renew", type=int, default=3, help="times the search starts again from its best line")
+    args = ap.parse_args()
+
+    with open(args.world, encoding="utf-8") as f:
+        text = f.read()
+    geo, pillars = lap_geometry(text), obstacles(text)
+    own = [m[0] for m in re.finditer(r"^(?:DEF \w+ )?only_front_tofs \{.*?^\}", text, re.S | re.M) if '"Folkrace"' in m[0]][0]
+    sx, sy = (float(v) for v in re.search(r"translation ([-\d.]+) ([-\d.]+)", own).groups())
+    heading = float(re.search(r"rotation 0 0 1 ([-\d.]+)", own)[1]) + 0.5 * math.pi
+    middle = LineSolver(geo, pillars, args).result()
+    best = None
+    for sides in itertools.product((1.0, -1.0), repeat=len(pillars)):
+        solver = LineSolver(geo, pillars, args)
+        cost = solver.solve(sides)
+        r = solver.result()
+        clear = min([float(np.hypot(r["xy"][:, 0] - x, r["xy"][:, 1] - y).min()) - rad for x, y, rad in pillars], default=9.9)
+        print(f"pillars passed {['left' if s > 0 else 'right' for s in sides]}: lap {r['time']:.2f} s, cost {cost:.2f}, "
+              f"{r['ds'].sum():.1f} m, nearest pillar {clear:.2f} m, wall {r['wall'].min():.2f} m")
+        if best is None or cost < best[0]:
+            best = (cost, r)
+    line = best[1]
+    print(f"Rounded middle of the track: {middle['time']:.2f} s. Line: {line['time']:.2f} s, "
+          f"speed {line['v'].min():.2f}-{line['v'].max():.2f} m/s, tightest radius {1 / np.abs(line['kappa']).max():.2f} m")
+
+    name = os.path.splitext(os.path.basename(args.world))[0]
+    out = args.out or os.path.join(DATA_DIR, f"{name}_map.json")
+    data = {
+        "name": name, "lap_m": round(float(geo["lap"]), 4), "lap_time_s": round(line["time"], 3),
+        "start": [sx, sy, round(math.remainder(heading, 2 * math.pi), 5)],  # yaw: driving direction, x axis = 0
+        "pillars": [[round(v, 4) for v in p] for p in pillars],
+        "columns": ["mid_x", "mid_y", "rise", "left_x", "left_y", "right_x", "right_y"],
+        "places": rows(geo["mid"], geo["rise"], geo["left"], geo["right"]),
+        "line_columns": ["x", "y", "curvature", "speed", "place"],
+        "line": rows(line["xy"], line["kappa"], line["v"], line["place"]),
+    }
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f)
+    print(f"Wrote {out}")
+    if args.picture:
+        draw(args.picture, geo, line, pillars, data["start"],
+             f"{name}: {line['time']:.2f} s expected (middle of the track: {middle['time']:.2f} s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

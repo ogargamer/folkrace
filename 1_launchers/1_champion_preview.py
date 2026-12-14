@@ -179,9 +179,12 @@ def main():
     parser.add_argument("--no-gui", action="store_true", help="Do not launch live 2D telemetry map GUI alongside Webots")
     parser.add_argument("--no-launch", action="store_true", help="Only set active config without launching Webots")
     parser.add_argument("--telemetry-hz", "--hz", type=int, default=60, help="Initial streaming frequency for GUI and Webots terminal telemetry (1-60 Hz, default: 60)")
+    parser.add_argument("--world", default="track_main", help="World to drive, e.g. track_real_logs (default: track_main)")
 
     args = parser.parse_args()
     track = 2 if args.reverse else args.track
+    global WORLD_PATH
+    WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", f"{args.world}.wbt")
     telem_hz = max(1, min(60, args.telemetry_hz))
 
     if not activate_champion_config(track=track):

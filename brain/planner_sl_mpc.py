@@ -12,7 +12,7 @@ import math
 import os
 import sys
 import time
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 try:
@@ -251,6 +251,15 @@ if CPP_AVAILABLE and _lib is not None:
             ctypes.POINTER(ctypes.c_int),
         ]
         _lib.sl_mpc_plan_projected.restype = ctypes.c_int
+
+    if hasattr(_lib, "sl_mpc_follow_line"):
+        _P_DBL = ctypes.POINTER(ctypes.c_double)
+        _lib.sl_mpc_follow_line.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, _P_DBL, _P_DBL, _P_DBL, _P_DBL,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_int, _P_DBL, _P_DBL, _P_DBL, _P_DBL, _P_DBL,
+        ]
+        _lib.sl_mpc_follow_line.restype = ctypes.c_int
 
     _lib.sl_mpc_get_best_line.argtypes = [
         ctypes.c_void_p,
@@ -1249,6 +1258,34 @@ class CppCurvilinearSLMPC:
             "opt_prim_ms": round(t_prim_ms, 2),
             "opt_alt_ms": round(t_alt_ms, 2),
             "opt_shield_ms": round(t_shield_ms, 2),
+        }
+
+    def follow_line(self, line: Any, params: Any, v_current: float, steer_current: float,
+                    x0: float, y0: float, psi0: float, unknown: Any) -> Optional[Dict[str, Any]]:
+        """Steers along a given line (x, y, curvature, speed in the costmap's frame, C-ordered float64 arrays).
+        unknown: x and y of things the map does not know, same frame.
+
+        None when the way along it is not free in the live costmap or the shield would step in: call plan() then.
+        """
+        if not hasattr(_lib, "sl_mpc_follow_line"):
+            return None
+        t0 = time.perf_counter()
+        ptr = [a.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) for a in (*line, *unknown)]
+        steer, speed = ctypes.c_double(0.0), ctypes.c_double(0.0)
+        ok = _lib.sl_mpc_follow_line(
+            self._handle, len(line[0]), *ptr[:4], v_current, steer_current, x0, y0, psi0, len(unknown[0]), *ptr[4:],
+            params.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), ctypes.byref(steer), ctypes.byref(speed))
+        self.line_state = int(ok)  # 1 = followed, -1 = blocked in the costmap, -2 = the shield would step in
+        if ok <= 0:
+            return None
+        n = _lib.sl_mpc_get_best_line(self._handle, self._buf_xs1, self._buf_ys1, self._max_pts)
+        return {
+            "cmd_steer_rad": steer.value, "cmd_speed_mps": speed.value, "status": "KNOWN_LINE",
+            "osqp_status": "line", "osqp_iters": 0, "winner_id": 0, "best_cost": 0.0,
+            "best_line": [[float(self._buf_xs1[i]), float(self._buf_ys1[i])] for i in range(n)],
+            "guide_line": [], "candidate_lines": [], "corridor_left": [], "corridor_right": [],
+            "shield": {"active": False, "chosen_id": -1, "chosen_name": None, "reverse_suggested": False},
+            "opt_ms": round((time.perf_counter() - t0) * 1000.0, 2), "opt_cpu_ms": 0.0,
         }
 
     def __del__(self):

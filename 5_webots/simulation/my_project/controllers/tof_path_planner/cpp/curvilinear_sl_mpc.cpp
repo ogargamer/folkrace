@@ -1972,6 +1972,134 @@ public:
     }
     return 0;
   }
+
+  // --------------------------------------------------------------------------
+  // KNOWN TRACK: steer along a given line (brain/known_track.py)
+  // Predicts the drive along the line until the car could have stopped. Returns 1
+  // when that path is free, -1 when the live costmap blocks it, -2 when the shield
+  // would step in, 0 without a line; plan() then decides as if there were none.
+  //   lx, ly, lk, lv: points ahead (sensor frame), curvature (+ = left), speed
+  //   ox, oy: things the map does not know; the costmap is only asked close by,
+  //   further out it draws the known walls too wide
+  //   prm: LineParam below
+  // --------------------------------------------------------------------------
+  enum LineParam {
+    LP_CONVERGE_M,   // way in which half of an offset is steered away...
+    LP_CONVERGE_S,   // ...and what is added to it per m/s
+    LP_STEER_LEAD_S, // the curvature is taken this much further ahead
+    LP_SPEED_LEAD_S, // same for the speed
+    LP_SPEED_TAU_S,  // speed error that the motor control turns into 1 m/s2
+    LP_LAT_ACCEL,    // speed limit in a turn tighter than the line's
+    LP_WHEELBASE_M,  // tan(steer) = curvature * (wheelbase + understeer * v^2)
+    LP_UNDERSTEER,
+    LP_COSTMAP_M,    // the costmap is asked this far ahead
+    LP_CLEAR_M,      // room needed around unknown things, from the car's middle line
+    LP_COUNT
+  };
+
+  int follow_line(int n, const double *lx, const double *ly, const double *lk,
+                  const double *lv, double v0, double delta_0, double x0,
+                  double y0, double psi0, int n_obs, const double *ox,
+                  const double *oy, const double *prm, double *out_steer,
+                  double *out_speed) {
+    if (n < 4)
+      return 0;
+    const double step = 1.0 / 60.0;
+    double x = x0, y = y0, psi = psi0, v = std::max(0.0, v0), delta = delta_0;
+    const double need_s = 0.25 + 0.10 * v + v * v / (2.0 * 5.5);
+    double gone = 0.0, cmd_steer = 0.0, cmd_speed = 0.0;
+    int i = 0, hits = 0;
+    best_line_x[0] = x;
+    best_line_y[0] = y;
+    best_line_psi[0] = psi;
+    best_line_count = 1;
+
+    auto at = [&](const double *a, double pos) {
+      double q = std::max(0.0, std::min(static_cast<double>(n - 1), pos));
+      int j = std::min(n - 2, static_cast<int>(q));
+      return a[j] + (q - j) * (a[j + 1] - a[j]);
+    };
+    const double gap = std::hypot(lx[1] - lx[0], ly[1] - ly[0]);
+
+    for (int k = 0; k < 48; ++k) {
+      // Nearest place on the line, only ever forward
+      double f = 0.0;
+      while (true) {
+        double ex = lx[i + 1] - lx[i], ey = ly[i + 1] - ly[i];
+        f = ((x - lx[i]) * ex + (y - ly[i]) * ey) / std::max(1e-9, ex * ex + ey * ey);
+        if (f > 1.0 && i < n - 3)
+          ++i;
+        else
+          break;
+      }
+      double ex = lx[i + 1] - lx[i], ey = ly[i + 1] - ly[i];
+      double len = std::max(1e-6, std::hypot(ex, ey));
+      double off = (-(x - lx[i]) * ey + (y - ly[i]) * ex) / len; // + = left of it
+      double pos = i + f;
+      double psi_line = std::atan2(-ex, ey);
+      double reach = prm[LP_CONVERGE_M] + prm[LP_CONVERGE_S] * v;
+      double psi_want = psi_line - std::max(-0.6, std::min(0.6, off / (2.0 * reach)));
+      double err = std::remainder(psi_want - psi, 2.0 * PI_CONST);
+      double kappa = at(lk, pos + v * prm[LP_STEER_LEAD_S] / gap) + 2.0 / reach * err;
+      double lever = prm[LP_WHEELBASE_M] + prm[LP_UNDERSTEER] * v * v;
+      double want = std::max(-MAX_STEERING_RAD_CONST,
+                             std::min(MAX_STEERING_RAD_CONST, std::atan(kappa * lever)));
+      double v_turn = std::sqrt(prm[LP_LAT_ACCEL] / std::max(0.05, std::abs(kappa)));
+      double v_line = std::min(at(lv, pos + v * prm[LP_SPEED_LEAD_S] / gap), v_turn);
+      if (k == 0) {
+        cmd_steer = want;
+        double v_next = at(lv, pos + v * (prm[LP_SPEED_LEAD_S] + 0.05) / gap);
+        double acc = (v_next - at(lv, pos + v * prm[LP_SPEED_LEAD_S] / gap)) / 0.05;
+        cmd_speed = v_line + prm[LP_SPEED_TAU_S] * std::max(-7.0, std::min(7.0, acc));
+        cmd_speed = std::max(v_cruise_min, std::min(v_cruise_max, cmd_speed));
+      }
+      double slew = MAX_SERVO_RATE_RAD_S_CONST * step;
+      delta += std::max(-slew, std::min(slew, want - delta));
+      v += std::max(-7.0 * step, std::min(7.0 * step, v_line - v));
+      double turn = v * std::tan(delta) / lever;
+      double turn_max = 1.1 * mu_friction * GRAVITY_G_CONST / std::max(0.35, v);
+      turn = std::max(-turn_max, std::min(turn_max, turn));
+      double mid = psi + 0.5 * turn * step;
+      x -= v * std::sin(mid) * step;
+      y += v * std::cos(mid) * step;
+      psi += turn * step;
+      gone += v * step;
+      if (best_line_count < std::min(N + 1, MAX_TRAJ_POINTS)) {
+        best_line_x[best_line_count] = x;
+        best_line_y[best_line_count] = y;
+        best_line_psi[best_line_count] = psi;
+        ++best_line_count;
+      }
+      if (gone > shield_skip_s_m) {
+        bool free = gone > prm[LP_COSTMAP_M] ||
+                    probe_vehicle_capsule(x, y, psi, shield_bumper_offset_m);
+        const double fx = -std::sin(psi), fy = std::cos(psi);
+        for (int o = 0; o < n_obs && free; ++o) {
+          double rx = ox[o] - x, ry = oy[o] - y;
+          double along = std::max(-0.09, std::min(0.09, rx * fx + ry * fy));
+          free = std::hypot(rx - along * fx, ry - along * fy) > prm[LP_CLEAR_M];
+        }
+        hits = free ? 0 : hits + 1;
+        if (hits >= 2)
+          return -1;
+      }
+      if ((gone > need_s && best_line_count > N) || i >= n - 3)
+        break;
+    }
+    if (best_line_count < 8)
+      return 0;
+    double safe_steer = cmd_steer, safe_speed = cmd_speed;
+    run_shield_rollout_and_cascade(safe_steer, safe_speed, at(lx, 20.0), std::max(0.0, v0),
+                                   delta_0, true, best_line_x[2], best_line_y[2],
+                                   best_line_psi[2], std::max(0.0, v0), cmd_steer, x0,
+                                   y0, psi0);
+    if (shield_active)
+      return -2;
+    has_solution = false; // the next plan() starts fresh
+    *out_steer = cmd_steer;
+    *out_speed = cmd_speed;
+    return 1;
+  }
 };
 
 // ==============================================================================
@@ -2117,6 +2245,20 @@ sl_mpc_plan_projected(void *handle, double xg, double yg, double theta_g,
                        steer_current, yaw_rate_current, out_cmd_steer_rad,
                        out_cmd_speed_mps, out_best_cost, out_osqp_iters,
                        out_status_code, x0, y0, psi0);
+}
+
+SL_MPC_API int sl_mpc_follow_line(void *handle, int n, const double *lx,
+                                  const double *ly, const double *lk,
+                                  const double *lv, double v_current,
+                                  double steer_current, double x0, double y0,
+                                  double psi0, int n_obs, const double *ox,
+                                  const double *oy, const double *params,
+                                  double *out_steer, double *out_speed) {
+  if (!handle)
+    return 0;
+  return static_cast<CurvilinearSLMPCNative *>(handle)->follow_line(
+      n, lx, ly, lk, lv, v_current, steer_current, x0, y0, psi0, n_obs, ox, oy, params,
+      out_steer, out_speed);
 }
 
 SL_MPC_API int sl_mpc_get_best_line(void *handle, double *out_xs,
