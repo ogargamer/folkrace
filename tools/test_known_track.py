@@ -147,6 +147,41 @@ class KnownTrackTest(unittest.TestCase):
         self.assertFalse(car.good)
         self.assertEqual(car.searches, before)
 
+    def test_stays_locked_when_spun_180_and_triggers_tier0_wrong_way(self) -> None:
+        world = KnownTrack(self.path)
+        car = KnownTrack(self.path)
+        x, y, yaw = 0.05, -1.05, -0.5 * math.pi + 0.04
+        place = world._nearest_place(x, y, 0, world.n // 2)
+        for _ in range(30):
+            car.stand_still(self.returns(world, (x, y, yaw), place))
+        self.assertTrue(car.good)
+        self.assertIsNotNone(car.heading_error())
+        self.assertLess(abs(car.heading_error()), math.radians(20.0))
+
+        # Spin 180 deg in place and drive backward along the ring for 2 s
+        ox, oy = 0.0, 0.0
+        for step in range(30):
+            turn = math.pi / 30.0
+            yaw = kt_mod._wrap(yaw + turn)
+            car.update(self.returns(world, (x, y, yaw), place), (ox, oy, yaw), yaw, 0.0)
+        good_rev = 0
+        max_abs_err = 0.0
+        for _ in range(90):
+            goal = world.mid[(place - 8) % world.n]
+            want = math.atan2(-(goal[0] - x), goal[1] - y)
+            turn = max(-0.06, min(0.06, kt_mod._wrap(want - yaw)))
+            step_d = SPEED * DT
+            x, y = x - step_d * math.sin(yaw + 0.5 * turn), y + step_d * math.cos(yaw + 0.5 * turn)
+            ox, oy = ox - step_d * math.sin(yaw + 0.5 * turn), oy + step_d * math.cos(yaw + 0.5 * turn)
+            yaw = kt_mod._wrap(yaw + turn)
+            place = world._nearest_place(x, y, place, 12)
+            car.update(self.returns(world, (x, y, yaw), place), (ox, oy, yaw), yaw, SPEED)
+            if car.good:
+                good_rev += 1
+                max_abs_err = max(max_abs_err, abs(car.heading_error()))
+        self.assertGreater(good_rev, 75, f"KnownTrack lost lock when facing wrong way ({good_rev}/90)")
+        self.assertGreater(max_abs_err, math.radians(150.0))
+
     def test_without_map_the_brain_has_no_line(self) -> None:
         brain = AutonomousBrain()
         brain.step([1.0] * 16, 0.0, 0.0, 0.0)

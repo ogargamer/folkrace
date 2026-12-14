@@ -697,16 +697,15 @@ class StuckRecoveryManager:
         **kwargs,
     ) -> float:
         """Reverse steering for CORRECTIVE_180 (PIVOT_REVERSE uses vote_reverse_side)."""
+        pref = preferred_sign if preferred_sign is not None else self.preferred_yaw_sign
+        intended_steer_dir = -pref
         if target_yaw is not None:
             heading_err = wrap_to_pi(target_yaw - current_yaw)
-            if abs(heading_err) > math.radians(10.0):
+            # Only let shortest-arc heading_err override preferred_sign once unambiguously past
+            # the +/-180 deg wrap zone (< 135 deg); near 180 deg keep preferred_sign so bumps
+            # never flip turn direction mid-maneuver.
+            if math.radians(10.0) < abs(heading_err) < math.radians(135.0):
                 intended_steer_dir = -1.0 if heading_err > 0.0 else 1.0
-            else:
-                pref = preferred_sign if preferred_sign is not None else self.preferred_yaw_sign
-                intended_steer_dir = -pref
-        else:
-            pref = preferred_sign if preferred_sign is not None else self.preferred_yaw_sign
-            intended_steer_dir = -pref
 
         if is_left_pinned is None or is_right_pinned is None:
             if hazard_mask is not None and costmap_obj is not None:
@@ -724,14 +723,18 @@ class StuckRecoveryManager:
         else:
             reverse_steer = -self.steer_angle if is_right_pinned else +self.steer_angle
 
-        # Above 0.5 m/s forward speed, continue steering the opposite of reverse steer,
-        # capped by the tire friction circle so braking + steering stays within grip.
-        if current_v >= 0.5:
+        # While still rolling forward (v > 0.10 m/s), steer in the forward yaw direction instead of
+        # reversing wheels prematurely (which would undo the turn during braking). Above 0.5 m/s,
+        # cap by the tire friction circle so braking + steering stays within grip.
+        if current_v > 0.10:
             if reverse_steer == 0.0:
                 return 0.0
-            a_lat_max = max(0.1, self.mu_friction) * GRAVITY_G
-            friction_steer_cap = math.atan((a_lat_max * self.wheelbase) / (current_v * current_v))
-            steer_mag = min(self.steer_angle, friction_steer_cap)
+            if current_v >= 0.5:
+                a_lat_max = max(0.1, self.mu_friction) * GRAVITY_G
+                friction_steer_cap = math.atan((a_lat_max * self.wheelbase) / (current_v * current_v))
+                steer_mag = min(self.steer_angle, friction_steer_cap)
+            else:
+                steer_mag = self.steer_angle
             return -math.copysign(steer_mag, reverse_steer)
 
         return reverse_steer
@@ -1135,7 +1138,9 @@ class StuckRecoveryManager:
                     chosen_dir = self.corrective_steer_dir
                     if self.target_corrective_yaw is not None:
                         rem_err = wrap_to_pi(self.target_corrective_yaw - current_yaw)
-                        if abs(rem_err) < math.radians(135.0) and abs(rem_err) > math.radians(10.0):
+                        # Keep committed turn direction until clearly past halfway (< 110 deg) so
+                        # narrow-corridor wall bounces near 180 deg never ping-pong direction.
+                        if math.radians(10.0) < abs(rem_err) < math.radians(110.0):
                             desired = 1.0 if rem_err > 0.0 else -1.0
                             desired_blocked = (desired > 0.0 and (is_l_pinned or (d_esc_l < 0.18 and d_esc_r >= 0.28))) or (
                                 desired < 0.0 and (is_r_pinned or (d_esc_r < 0.18 and d_esc_l >= 0.28))
@@ -1144,14 +1149,19 @@ class StuckRecoveryManager:
                                 chosen_dir = desired
                             elif abs(d_esc_l - d_esc_r) > 0.04:
                                 chosen_dir = 1.0 if d_esc_l > d_esc_r else -1.0
-                        elif abs(d_esc_l - d_esc_r) > 0.04:
-                            chosen_dir = 1.0 if d_esc_l > d_esc_r else -1.0
                     elif abs(d_esc_l - d_esc_r) > 0.04:
                         chosen_dir = 1.0 if d_esc_l > d_esc_r else -1.0
 
                     self.corrective_steer_dir = chosen_dir
                     self.preferred_yaw_sign = self.corrective_steer_dir
-                    return self._cmd(self.corrective_forward_speed, self.corrective_steer_dir * self.steer_angle)
+                    # Hold reverse steering sign while still rolling backward (v < -0.10 m/s) so
+                    # braking out of reverse keeps turning toward target instead of undoing the turn!
+                    fwd_steer = (
+                        -self.corrective_steer_dir * self.steer_angle
+                        if current_v < -0.10
+                        else self.corrective_steer_dir * self.steer_angle
+                    )
+                    return self._cmd(self.corrective_forward_speed, fwd_steer)
                 t_yaw = self.target_corrective_yaw
                 p_sign = self.corrective_steer_dir
                 # Do not override reverse U-turn direction with corner-ToF pinning (prevents corner limit cycles)
@@ -1180,7 +1190,7 @@ class StuckRecoveryManager:
             d_proactive_rev = max(0.16, min(0.28, 0.15 + 0.14 * max(0.0, current_v)))
             outer_corner_dist = tof.min_r if self.corrective_steer_dir > 0.0 else tof.min_l
             inner_corner_dist = tof.min_l if self.corrective_steer_dir > 0.0 else tof.min_r
-            is_front_blocked = (tof.d_straight < 0.16)
+            is_front_blocked = (tof.d_straight < (0.10 if current_v < -0.10 else 0.16))
             is_proactive_blocked = (self.forward_grace_timer <= 0.0 and tof.d_straight < d_proactive_rev)
             is_corner_imminent = (
                 self.forward_grace_timer <= 0.0
@@ -1211,7 +1221,14 @@ class StuckRecoveryManager:
                 fwd_cmd_v = min(self.corrective_forward_speed, taper_v)
             else:
                 fwd_cmd_v = self.corrective_forward_speed
-            return self._cmd(fwd_cmd_v, self.corrective_steer_dir * self.steer_angle)
+            # While still rolling backward out of a reverse stroke, hold reverse steering sign so
+            # Ackermann kinematics continue turning toward target instead of undoing the turn.
+            fwd_steer = (
+                -self.corrective_steer_dir * self.steer_angle
+                if current_v < -0.10
+                else self.corrective_steer_dir * self.steer_angle
+            )
+            return self._cmd(fwd_cmd_v, fwd_steer)
 
         return False, 0.0, 0.0
 

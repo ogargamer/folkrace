@@ -145,6 +145,7 @@ class TrackFlowQuery:
     rev_confidence: float = 0.0
     rev_confirm_m: float = 0.0
     rev_turn_rad: float = 0.0
+    forward_veto: bool = False
 
 
 class ImuTrackFlowMapper:
@@ -259,6 +260,7 @@ class ImuTrackFlowMapper:
         self.confidence: float = 0.0
         self.laps_learned: int = 0
         self._lost_bins: int = 0
+        self._last_abs_head_res: float = math.pi
 
         # Dual-hypothesis reverse shadow filter & Tier-2 slow wrong-way state
         self._s_rev_est: float = 0.0
@@ -731,6 +733,7 @@ class ImuTrackFlowMapper:
         else:
             self._lost_bins = 0
         self.confidence = float(np.clip(raw_conf, 0.0, 1.0))
+        self._last_abs_head_res = float(abs_head_res)
 
         # 4b. Reverse Shadow Bayes Filter (Tier-2 slow wrong-way hypothesis: step -1, heading + pi, -pitch)
         peak_rev = self._peak_rev_i
@@ -849,7 +852,9 @@ class ImuTrackFlowMapper:
         self._s_bin_est = s_est
 
         # Update map-verification & post-pause forward re-arming counters
-        if is_clean and self.confidence >= 0.72 and abs_head_res < 0.35:
+        # Guard against Figure-8 / opposite-lobe forward matches while reverse evidence dominates.
+        not_rev_dominant = (self._rev_llr < 8.0 and self.confidence >= self.rev_confidence - 0.05)
+        if is_clean and not_rev_dominant and self.confidence >= 0.72 and abs_head_res < 0.35:
             self._verified_clean_s_m += self.bin_ds_m
             if not self._armed_since_pause:
                 self._post_pause_fwd_confirm_m += self.bin_ds_m
@@ -864,6 +869,8 @@ class ImuTrackFlowMapper:
         # - On straights (even opposite parallel straights of an oval/hairpin): delta_ll ~ 0 (neutral).
         # - On forward corners: FWD matches turn sign & REV contradicts -> delta_ll << 0 (clamps LLR to 0).
         # - On reversed corners: REV matches mirrored turn sign & FWD breaks -> delta_ll >> 0 (LLR surges).
+        # NOTE: front_clear_m is NOT used to erase evidence during cornering (corners on 15 m tracks
+        # naturally bring walls < 0.70 m); it only gates the final firing moment.
         min_verified_m = max(8.0, self.ww_min_verified_lap_frac * self.lap_length_m)
         ww_armed = (
             self.enable_slow_wrong_way
@@ -872,13 +879,18 @@ class ImuTrackFlowMapper:
             and (sim_time_s >= self._ww_cooldown_until_s)
         )
         delta_ll = max(-8.0, min(8.0, log_ev_rev - log_ev_fwd))
-        is_clean_rev_bin = (
+        is_rev_jump = abs(ds_rev_bins) > 16.0  # > 0.80 m phase teleport = new hypothesis, not continuous reverse
+        is_rev_bin = (
             ww_armed
             and is_clean
-            and (front_clear_m >= 0.70)
-            and (self.rev_confidence >= 0.78)
-            and (abs(head_res_rev) < 0.45)
-            and (-3.0 <= ds_rev_bins <= -0.2)
+            and not is_rev_jump
+            and (self.rev_confidence >= 0.58)
+            and (abs(head_res_rev) < 0.55)
+            and (-5.0 <= ds_rev_bins <= -0.15)
+        )
+        is_fwd_contradiction = (
+            delta_ll < -0.50
+            or (self.confidence >= 0.75 and self.rev_confidence < 0.45 and delta_ll < 0.0)
         )
         if not ww_armed:
             self._rev_llr = 0.0
@@ -886,44 +898,58 @@ class ImuTrackFlowMapper:
             self._rev_turn_rad = 0.0
             self._slow_ww_active = False
             self._slow_ww_target_yaw = None
-        elif is_clean_rev_bin:
+        elif is_rev_jump:
+            # Reverse belief jumped to a different part of the track -> reset distance/turn progress
+            self._rev_confirm_m = 0.0
+            self._rev_turn_rad = 0.0
+            self._rev_llr = max(0.0, min(self._rev_llr, 10.0))
+            self._slow_ww_active = False
+            self._slow_ww_target_yaw = None
+        elif is_rev_bin:
             # Update SPRT log-likelihood ratio (floored at 0.0)
             self._rev_llr = max(0.0, min(200.0, self._rev_llr + delta_ll))
-            if self._rev_llr > 2.0 or delta_ll >= -0.05:
+            if self._rev_llr > 2.0 and delta_ll >= -0.25:
                 self._rev_confirm_m += self.bin_ds_m
                 k_map_rev = -float(self.kappa_map[peak_rev])
                 if abs(k_map_rev) >= 0.25 and (kappa_now * k_map_rev) > 0.04:
                     self._rev_turn_rad += min(abs(kappa_now), abs(k_map_rev) + 0.5) * self.bin_ds_m
-            else:
+            elif is_fwd_contradiction:
                 self._rev_confirm_m = max(0.0, self._rev_confirm_m - 2.0 * self.bin_ds_m)
-                self._rev_turn_rad = max(0.0, self._rev_turn_rad - 0.12)
+                self._rev_turn_rad = max(0.0, self._rev_turn_rad - 0.08)
 
-            # Trigger ONLY when ALL THREE hold:
-            #   1. Strong cumulative Bayes factor (LLR >= 22.0 -> >3.5 billion : 1 odds for REVERSE)
-            #   2. Sustained monotonic backward distance >= ww_min_confirm_m (3.0 m)
+            # Trigger ONLY when ALL hold:
+            #   1. Strong cumulative Bayes factor (LLR >= 26.0)
+            #   2. Sustained reverse distance >= ww_min_confirm_m (3.0 m)
             #   3. Confirmed reversed cornering >= ww_min_turn_rad (1.05 rad ~ 60 deg)
+            #   4. Clean reverse pose estimate & minimal front room for accurate target yaw
             if (
-                self._rev_llr >= 22.0
+                self._rev_llr >= 26.0
                 and self._rev_confirm_m >= self.ww_min_confirm_m
                 and self._rev_turn_rad >= self.ww_min_turn_rad
+                and self.rev_confidence >= 0.65
+                and abs(head_res_rev) < 0.50
+                and front_clear_m >= 0.25
             ):
                 self._slow_ww_active = True
                 self._slow_ww_target_yaw = _wrap_pi(float(self.heading_map[peak_rev]) + self._yaw_offset)
             else:
                 self._slow_ww_active = False
         else:
-            # Forward evidence dominates or brief dodge/bump
-            if delta_ll < -0.25 or self.rev_confidence < 0.55:
+            # Decay on clear forward evidence; hold through brief slip/wall-approach dips
+            if is_fwd_contradiction:
                 self._rev_llr = max(0.0, self._rev_llr + min(-1.5, delta_ll))
-                self._rev_confirm_m = max(0.0, self._rev_confirm_m - 3.0 * self.bin_ds_m)
-                self._rev_turn_rad = max(0.0, self._rev_turn_rad - 0.15)
-            else:
-                self._rev_confirm_m = max(0.0, self._rev_confirm_m - 0.5 * self.bin_ds_m)
+                self._rev_confirm_m = max(0.0, self._rev_confirm_m - 2.0 * self.bin_ds_m)
+                self._rev_turn_rad = max(0.0, self._rev_turn_rad - 0.08)
+            elif is_clean and delta_ll > 0.0 and self.rev_confidence >= 0.45:
+                self._rev_llr = max(0.0, min(200.0, self._rev_llr + 0.5 * delta_ll))
+            elif self.rev_confidence < 0.35:
+                self._rev_confirm_m = max(0.0, self._rev_confirm_m - 0.25 * self.bin_ds_m)
             self._slow_ww_active = False
             self._slow_ww_target_yaw = None
 
         # 5. Slow online yaw-offset drift compensation & curvature map refinement when highly confident
-        if is_clean and self.confidence >= 0.68 and abs_head_res < 0.40:
+        # Frozen while reverse evidence is active so wrong-way driving never corrupts the map or yaw offset.
+        if is_clean and not_rev_dominant and self.confidence >= 0.68 and abs_head_res < 0.40:
             # Slowly track any real-world IMU yaw drift (rate ~ 0.015 per 5 cm -> adapts over ~3 m)
             self._yaw_offset = _wrap_pi(self._yaw_offset + 0.015 * head_res)
 
@@ -975,9 +1001,11 @@ class ImuTrackFlowMapper:
         if paused:
             self._was_paused = True
             self._slow_ww_active = False
+            self._last_abs_head_res = math.pi
             if is_recovering or is_wrong_way:
                 self._rev_confirm_m = 0.0
                 self._rev_turn_rad = 0.0
+                self._rev_llr = 0.0
             if self.locked and self._belief is not None:
                 # Diffuse belief slightly while recovering so it can re-lock smoothly afterward
                 M = self.lap_bins
@@ -1116,6 +1144,21 @@ class ImuTrackFlowMapper:
         s_bin_cur = (self._s_bin_est + (self._sub_ds / self.bin_ds_m)) % M
         s_m = s_bin_cur * self.bin_ds_m
         conf = self.confidence
+        # Check the CURRENT frame's live yaw against the map heading (not the stale last-bin residual)
+        # so an instantaneous spin drops forward_veto to False on frame 1 before the car moves 5 cm.
+        live_head_err = self._last_abs_head_res
+        if self.last_input is not None and self.heading_map is not None:
+            live_yaw = float(self.last_input[1])
+            map_h = float(self.heading_map[int(round(s_bin_cur)) % M])
+            live_head_err = abs(_wrap_pi((live_yaw - self._yaw_offset) - map_h))
+        fwd_veto = bool(
+            self.locked
+            and conf >= 0.72
+            and self._last_abs_head_res < 0.35
+            and live_head_err < 0.35
+            and self._rev_llr < 5.0
+            and conf > self.rev_confidence + 0.12
+        )
 
         if _TF_CPP_AVAILABLE and _TF_CPP_LIB is not None:
             v_ptr = (
@@ -1154,6 +1197,7 @@ class ImuTrackFlowMapper:
                     rev_confidence=float(self.rev_confidence),
                     rev_confirm_m=float(self._rev_confirm_m),
                     rev_turn_rad=float(self._rev_turn_rad),
+                    forward_veto=fwd_veto,
                 )
 
         # Speed-adaptive time-to-corner lookahead shift: starts turn-in & outside setup earlier at high speed
@@ -1222,6 +1266,7 @@ class ImuTrackFlowMapper:
             rev_confidence=float(self.rev_confidence),
             rev_confirm_m=float(self._rev_confirm_m),
             rev_turn_rad=float(self._rev_turn_rad),
+            forward_veto=fwd_veto,
         )
 
     def get_telemetry_dict(self) -> Dict[str, Any]:

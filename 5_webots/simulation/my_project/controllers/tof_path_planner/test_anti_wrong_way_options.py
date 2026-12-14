@@ -867,7 +867,60 @@ def test_regression_fixes():
         f"SmD_Cone should match open baseline when L1 is offline (0.0): open={tgts_open[0][0]:.3f}, off={tgts_off[0][0]:.3f}"
     )
 
-    print("  -> Regression Fixes (R1-R15): PASSED")
+    # R16: Tier-0 KnownTrack primary detection + forward veto + TrackFlow veto on off-axis corner exit
+    aww_t0 = AntiWrongWayWatchdog(mode="OPTION_1_BREADCRUMB")
+    for i in range(40):
+        aww_t0.breadcrumb_watchdog.add_point(0.0, i * 0.05, 0.0, 1.5, i * 0.03, state="DRIVE")
+    # Facing wrong way (pi) with KnownTrack forward veto -> Tier-1 must be vetoed
+    for k in range(8):
+        st_v = aww_t0.update(
+            0.0, 2.0, math.pi, v_est=1.0, yaw_rate=0.0, now_s=2.0 + k * 0.02,
+            hazard_mask=haz_clear, state="DRIVE", dt=0.02, record_breadcrumbs=False,
+            known_track_forward_veto=True,
+        )
+        assert not st_v.is_wrong_way, "KnownTrack forward veto must block false Tier-1 trigger!"
+    # Tier-0 KnownTrack wrong-way triggers after 0.15 s even with empty breadcrumbs
+    aww_t0.reset()
+    triggered_t0 = False
+    for k in range(12):
+        st_t0 = aww_t0.update(
+            0.0, 0.0, math.pi, v_est=1.2, yaw_rate=0.0, now_s=3.0 + k * 0.02,
+            hazard_mask=haz_clear, state="DRIVE", dt=0.02, record_breadcrumbs=False,
+            known_track_wrong_way=True, known_track_target_yaw=0.0,
+        )
+        if st_t0.is_wrong_way:
+            assert st_t0.detected_by_option == "TIER_0_KNOWN_TRACK"
+            assert abs(st_t0.target_recovery_yaw) < 1e-6
+            triggered_t0 = True
+            break
+    assert triggered_t0, "Tier-0 KnownTrack wrong-way must trigger after 0.15 s confirmation!"
+
+    # R17: CORRECTIVE_180 holds velocity-consistent steering while braking out of REVERSE -> FORWARD
+    #      and never flips turn direction when heading_err jitters across +/-180 deg.
+    rec_180_v = StuckRecoveryManager()
+    rec_180_v.trigger_corrective_180(target_yaw=0.0, steer_sign=1.0, current_yaw=math.pi, front_clearance_m=0.50)
+    assert rec_180_v.corrective_substate == "FORWARD" and rec_180_v.corrective_steer_dir == 1.0
+    # Rolling backward at -0.8 m/s while in FORWARD substate must keep reverse steer (-angle) to continue +yaw turn
+    _, v_c, s_c = rec_180_v.update(
+        dt=0.016, current_v=-0.80, cached_tofs={"tof_front_left_15.4deg": 0.60, "tof_front_right_15.4deg": 0.60},
+        current_yaw=math.radians(170.0),
+    )
+    assert v_c > 0.0 and s_c < 0.0, f"CORRECTIVE_180[FORWARD] while v=-0.8 must hold reverse steer < 0, got v={v_c}, s={s_c}"
+    # Once v crosses >= -0.10, flips to forward steer (+angle)
+    _, v_c2, s_c2 = rec_180_v.update(
+        dt=0.016, current_v=0.05, cached_tofs={"tof_front_left_15.4deg": 0.60, "tof_front_right_15.4deg": 0.60},
+        current_yaw=math.radians(170.0),
+    )
+    assert v_c2 > 0.0 and s_c2 > 0.0, f"CORRECTIVE_180[FORWARD] at v=+0.05 must command forward steer > 0, got s={s_c2}"
+    # Near +/-180 deg in compute_reverse_steer, must keep preferred_sign (+1 -> reverse steer -angle) on both sides of pi
+    s_rev_pos = rec_180_v.compute_reverse_steer(0.5, 0.5, current_yaw=math.radians(178.0), target_yaw=0.0, current_v=-0.5, preferred_sign=1.0)
+    s_rev_neg = rec_180_v.compute_reverse_steer(0.5, 0.5, current_yaw=math.radians(-178.0), target_yaw=0.0, current_v=-0.5, preferred_sign=1.0)
+    assert s_rev_pos < 0.0 and s_rev_neg < 0.0, f"Reverse steer flipped across +/-180 deg! pos={s_rev_pos}, neg={s_rev_neg}"
+    # Still rolling forward at +0.30 m/s in reverse stroke must hold forward steer (+angle)
+    s_rev_fwd = rec_180_v.compute_reverse_steer(0.5, 0.5, current_yaw=math.radians(178.0), target_yaw=0.0, current_v=0.30, preferred_sign=1.0)
+    assert s_rev_fwd > 0.0, f"Reverse steer while still moving forward (+0.30 m/s) must hold forward steer > 0, got {s_rev_fwd}"
+
+    print("  -> Regression Fixes (R1-R17): PASSED")
 
 
 if __name__ == "__main__":

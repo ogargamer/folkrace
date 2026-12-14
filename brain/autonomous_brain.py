@@ -982,6 +982,15 @@ class AutonomousBrain:
 
         # 8. Anti-Wrong-Way Watchdog (Detection before recovery arbitration; recording deferred until post-recovery speed/state settle)
         if getattr(self.watchdog, "mode", "DISABLED") != "DISABLED":
+            known_ww = False
+            known_fwd_veto = False
+            known_tgt_yaw = None
+            if self.known_track is not None:
+                known_err = self.known_track.heading_error()
+                if known_err is not None:
+                    known_ww = abs(known_err) >= math.radians(115.0)
+                    known_fwd_veto = abs(known_err) <= math.radians(65.0)
+                    known_tgt_yaw = wrap_to_pi(nav_pose[2] - known_err)
             aww_status = self.watchdog.update(
                 x=nav_pose[0],
                 y=nav_pose[1],
@@ -1003,6 +1012,10 @@ class AutonomousBrain:
                     wrap_to_pi(flow_q.wrong_way_target_yaw + flow_frame)
                     if flow_q.wrong_way_target_yaw is not None else None
                 ),
+                track_flow_forward_veto=flow_q.forward_veto,
+                known_track_wrong_way=known_ww,
+                known_track_target_yaw=known_tgt_yaw,
+                known_track_forward_veto=known_fwd_veto,
             )
             self.last_aww_status = aww_status
 

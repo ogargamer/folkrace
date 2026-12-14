@@ -71,7 +71,9 @@ class KnownTrack:
         self.step_m = float(np.hypot(step[:, 0], step[:, 1]).mean())
         self.heading = np.arctan2(-step[:, 0], step[:, 1])
         near = (np.arange(self.n)[:, None] + np.arange(-cfg.KNOWN_PLACES_BEHIND, cfg.KNOWN_LEVEL_PLACES)) % self.n
-        self.level_view = np.ptp(places[:, 2][near], axis=1) < 0.03  # no ramp in sight from this place
+        self.level_view = np.ptp(places[:, 2][near], axis=1) < 0.03  # no ramp in sight ahead from this place
+        near_rev = (np.arange(self.n)[:, None] + np.arange(-cfg.KNOWN_LEVEL_PLACES + 1, cfg.KNOWN_PLACES_BEHIND + 1)) % self.n
+        self.level_view_rev = np.ptp(places[:, 2][near_rev], axis=1) < 0.03  # no ramp in sight behind from this place
         self.pillars = np.array(d["pillars"], dtype=float).reshape(-1, 3)
         self.start: Pose = (d["start"][0], d["start"][1], _wrap(d["start"][2] - 0.5 * math.pi))
         self.line = line
@@ -219,6 +221,12 @@ class KnownTrack:
             return None
         return lx.copy(), ly.copy(), pts[:, 2].copy(), pts[:, 3].copy()
 
+    def heading_error(self) -> Optional[float]:
+        """Signed yaw error (rad) relative to the map's forward direction at `self.place`, or None when not locked."""
+        if not self.good:
+            return None
+        return _wrap(float(self.state[2]) - float(self.heading[self.place]))
+
     def unknown(self) -> Tuple[np.ndarray, np.ndarray]:
         """Where something stands that is not on the map (x, y in the ToF frame's pose): other robots, moved things.
         Seen two frames in a row, as single returns can jump."""
@@ -241,7 +249,15 @@ class KnownTrack:
               motion: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """What each zone would see from each pose (m, 4: x, y, yaw[, -]): range, and per zone the direction of the
         seen surface (nx, ny). Every zone returns the nearest thing on any of its rays."""
-        near = np.arange(place - cfg.KNOWN_PLACES_BEHIND, place + cfg.KNOWN_PLACES_AHEAD + 1) % self.n
+        align = np.cos(poses[:, 2] - self.heading[place])
+        if float(align.min()) >= 0.35:
+            behind, ahead = cfg.KNOWN_PLACES_BEHIND, cfg.KNOWN_PLACES_AHEAD
+        elif float(align.max()) <= -0.35:
+            behind, ahead = cfg.KNOWN_PLACES_AHEAD, cfg.KNOWN_PLACES_BEHIND
+        else:
+            half = (cfg.KNOWN_PLACES_AHEAD + cfg.KNOWN_PLACES_BEHIND) // 2
+            behind, ahead = half, half
+        near = np.arange(place - behind, place + ahead + 1) % self.n
         ends = np.stack([self.left[near], self.right[near]])
         a = ends[:, :-1].reshape(-1, 2)
         e = (ends[:, 1:] - ends[:, :-1]).reshape(-1, 2)
@@ -316,7 +332,9 @@ class KnownTrack:
         s = self._spread(np.minimum(r, see))
         # a longer view than the map allows is always a misfit, except over the walls of a ramp; a shorter one may
         # be another robot
-        wrong_far = self.level_view[self.place] & (see < cfg.KNOWN_MAX_RANGE_M) & (err > cfg.KNOWN_GATE * s) & (r > cfg.OPP_MIN_RANGE_M)
+        facing_fwd = math.cos(float(self.state[2]) - float(self.heading[self.place])) >= 0.0
+        level_ahead = self.level_view[self.place] if facing_fwd else self.level_view_rev[self.place]
+        wrong_far = level_ahead & (see < cfg.KNOWN_MAX_RANGE_M) & (err > cfg.KNOWN_GATE * s) & (r > cfg.OPP_MIN_RANGE_M)
         fits = use & (np.abs(err) < cfg.KNOWN_GATE * s)
         other = use & ~fits & (err < 0.0)
         votes = fits.sum() + wrong_far.sum() + cfg.KNOWN_SHORT_VOTE * other.sum()

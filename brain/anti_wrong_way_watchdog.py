@@ -180,6 +180,8 @@ class BreadcrumbWatchdog:
         self.last_y: Optional[float] = None
         self.last_yaw: Optional[float] = None
         self.last_in_lane_opposing_count: int = 0
+        self.last_confirmed_min_abs_xv: float = 999.0
+        self.last_confirmed_max_heading_deg: float = 0.0
         self._last_add_time_s: Optional[float] = None
         self._was_frozen: bool = False
         self._seeded_needs_timestamp: bool = False
@@ -208,6 +210,8 @@ class BreadcrumbWatchdog:
         self.last_y = None
         self.last_yaw = None
         self.last_in_lane_opposing_count = 0
+        self.last_confirmed_min_abs_xv = 999.0
+        self.last_confirmed_max_heading_deg = 0.0
         self._last_add_time_s = None
         self._was_frozen = False
         self._seeded_needs_timestamp = False
@@ -446,6 +450,8 @@ class BreadcrumbWatchdog:
         """
         self._stamp_seeded_if_needed(now_s)
         self.last_in_lane_opposing_count = 0
+        self.last_confirmed_min_abs_xv = 999.0
+        self.last_confirmed_max_heading_deg = 0.0
         if len(self.breadcrumbs) < 5:
             return False, 0.0, 0.0, []
 
@@ -462,6 +468,8 @@ class BreadcrumbWatchdog:
 
         sightline_rays: List[Dict[str, Any]] = []
         confirmed_candidates: List[Breadcrumb] = []
+        confirmed_abs_xvs: List[float] = []
+        confirmed_heading_degs: List[float] = []
         in_lane_opp = 0
 
         eff_min_confirmed = max(1, int(min_confirmed if min_confirmed is not None else self.min_confirmed))
@@ -537,10 +545,14 @@ class BreadcrumbWatchdog:
 
             if is_clear and is_opposing:
                 confirmed_candidates.append(bc)
+                confirmed_abs_xvs.append(abs(xv))
+                confirmed_heading_degs.append(math.degrees(heading_diff))
 
         self.last_in_lane_opposing_count = in_lane_opp
 
         if len(confirmed_candidates) >= eff_min_confirmed:
+            self.last_confirmed_min_abs_xv = min(confirmed_abs_xvs)
+            self.last_confirmed_max_heading_deg = max(confirmed_heading_degs)
             count_confirmed = len(confirmed_candidates)
             confidence = min(1.0, 0.70 + 0.10 * count_confirmed)
             # Circular mean of confirmed breadcrumb yaws for noise-robust target recovery heading
@@ -765,6 +777,7 @@ class AntiWrongWayWatchdog:
     """
 
     CONFIRM_STEPS_THRESHOLD = 5  # Require >= 5 consecutive steps (~83 ms @ 60 Hz)
+    KNOWN_TRACK_CONFIRM_S = 0.15  # Continuous wall-verified wrong-way duration before Tier-0 fires
 
     def __init__(
         self,
@@ -787,6 +800,7 @@ class AntiWrongWayWatchdog:
         self.consecutive_ww_steps = 0
         self.confirm_time_s = float(confirm_time_s)
         self.ww_confirm_s = 0.0
+        self._known_ww_confirm_s = 0.0
         self.post_recovery_cooldown_duration_s = float(post_recovery_cooldown_s)
         self.post_recovery_cooldown_s = 0.0
         self._last_update_s: Optional[float] = None
@@ -810,6 +824,7 @@ class AntiWrongWayWatchdog:
         self.latest_status = WrongWayStatus()
         self.consecutive_ww_steps = 0
         self.ww_confirm_s = 0.0
+        self._known_ww_confirm_s = 0.0
         self.post_recovery_cooldown_s = 0.0
         self._last_update_s = None
         self._was_in_rec_180 = False
@@ -892,6 +907,10 @@ class AntiWrongWayWatchdog:
         track_flow_wrong_way: bool = False,
         track_flow_ww_conf: float = 0.0,
         track_flow_target_yaw: Optional[float] = None,
+        track_flow_forward_veto: bool = False,
+        known_track_wrong_way: bool = False,
+        known_track_target_yaw: Optional[float] = None,
+        known_track_forward_veto: bool = False,
         **kwargs,
     ) -> WrongWayStatus:
         """
@@ -924,6 +943,7 @@ class AntiWrongWayWatchdog:
         if is_rec_180 != self._was_in_rec_180:
             self.consecutive_ww_steps = 0
             self.ww_confirm_s = 0.0
+            self._known_ww_confirm_s = 0.0
             if self._was_in_rec_180 and not is_rec_180:
                 self.post_recovery_cooldown_s = self.post_recovery_cooldown_duration_s
             self._was_in_rec_180 = is_rec_180
@@ -960,9 +980,48 @@ class AntiWrongWayWatchdog:
                 dt=dt_step,
             )
 
+        # Update Tier-0 KnownTrack wrong-way confirmation timer
+        if is_rec_180 or self.post_recovery_cooldown_s > 0.0:
+            self._known_ww_confirm_s = 0.0
+        elif known_track_wrong_way:
+            self._known_ww_confirm_s = min(1.0, self._known_ww_confirm_s + dt_step)
+        else:
+            self._known_ww_confirm_s = max(0.0, self._known_ww_confirm_s - 2.0 * dt_step)
+
+        tier0_confirmed = (
+            known_track_wrong_way
+            and self._known_ww_confirm_s >= self.KNOWN_TRACK_CONFIRM_S
+            and not is_rec_180
+            and self.post_recovery_cooldown_s <= 0.0
+        )
+
+        # Veto false Tier-1 breadcrumb triggers when wall-verified KnownTrack or locked forward TrackFlow
+        # confirms the robot is driving forward.
+        tier1_vetoed = False
+        if is_ww:
+            if known_track_forward_veto:
+                tier1_vetoed = True
+            elif track_flow_forward_veto and abs(yaw_rate) < 3.0:
+                if (
+                    self.breadcrumb_watchdog.last_confirmed_max_heading_deg < 145.0
+                    or self.breadcrumb_watchdog.last_confirmed_min_abs_xv > 0.65
+                ):
+                    tier1_vetoed = True
+
         status.sightline_rays = rays
         status.overlap_score = score
-        if is_ww:
+        if tier0_confirmed:
+            # Tier-0 primary: wall-verified pre-race track map confirms wrong-way heading
+            status.is_wrong_way = True
+            status.confidence = 0.99
+            status.detected_by_option = "TIER_0_KNOWN_TRACK"
+            status.target_recovery_yaw = (
+                float(known_track_target_yaw)
+                if known_track_target_yaw is not None
+                else wrap_to_pi(yaw + math.pi)
+            )
+            status.corrective_action = "CORRECTIVE_180"
+        elif is_ww and not tier1_vetoed:
             status.is_wrong_way = True
             status.confidence = score
             status.detected_by_option = "OPTION_1_BREADCRUMB"
@@ -970,13 +1029,14 @@ class AntiWrongWayWatchdog:
             status.corrective_action = "CORRECTIVE_180"
         elif (
             track_flow_wrong_way
+            and not known_track_forward_veto
             and not is_rec_180
             and not in_recovery
             and self.post_recovery_cooldown_s <= 0.0
         ):
             # Tier-2 slow backup: IMU Track Flow reverse shadow filter confirmed
             # sustained wrong-way driving (>= 3.0 m & >= 60 deg reversed cornering)
-            # when Tier-1 breadcrumbs expired or were occluded.
+            # when Tier-0 map is unavailable/lost and Tier-1 breadcrumbs expired or were occluded.
             status.is_wrong_way = True
             status.confidence = float(max(0.0, min(1.0, track_flow_ww_conf)))
             status.detected_by_option = "TIER_2_TRACK_FLOW"
@@ -1016,8 +1076,8 @@ class AntiWrongWayWatchdog:
             self.consecutive_ww_steps = 0
             self.ww_confirm_s = 0.0
         elif status.is_wrong_way:
-            if status.detected_by_option == "TIER_2_TRACK_FLOW":
-                # Already confirmed over >= 3.0 m & >= 60 deg reversed cornering; fire immediately
+            if status.detected_by_option in ("TIER_0_KNOWN_TRACK", "TIER_2_TRACK_FLOW"):
+                # Already confirmed by wall-verified KnownTrack (>= 0.15 s) or TrackFlow SPRT; fire immediately
                 self.consecutive_ww_steps = self.CONFIRM_STEPS_THRESHOLD
                 self.ww_confirm_s = self.confirm_time_s
             else:

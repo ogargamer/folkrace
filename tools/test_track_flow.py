@@ -648,6 +648,55 @@ def test_wrong_way_target_in_local_frame():
     print("  -> PASSED")
 
 
+def test_tier2_detects_wrong_way_through_tight_corners():
+    print("\n[Test 13] Tier-2 detects wrong-way even when corner walls drop front_clear_m < 0.70 m...")
+    closed, s_nodes, L, yaws = _load_closed_polyline(FIG8_CSV)
+    mapper = ImuTrackFlowMapper()
+    dt = 1.0 / 60.0
+    v = 2.4
+    s = 0.0
+    t = 0.0
+    x_od, y_od = float(closed[0, 0]), float(closed[0, 1])
+    prev_yaw = float(yaws[0])
+
+    # 2.3 clean forward laps (with realistic corner front_clear_m dipping to 0.45 m)
+    for _ in range(int(2.3 * L / (v * dt))):
+        t += dt
+        s += v * dt
+        _, _, yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        gyro_z = _wrap_pi(yaw_gt - prev_yaw) / dt
+        prev_yaw = yaw_gt
+        x_od += -v * math.sin(yaw_gt) * dt
+        y_od += v * math.cos(yaw_gt) * dt
+        f_clear = 0.45 if abs(gyro_z) > 1.2 else 2.0
+        q = mapper.update(v, yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=f_clear)
+        assert not q.wrong_way_detected, f"False Tier-2 trigger on forward Figure-8 with tight corners at s={s:.2f}m!"
+
+    # Now drive backwards with corner walls dropping front_clear_m to 0.40 m on every turn
+    rev_dist = 0.0
+    detected_dist = None
+    prev_yaw = _wrap_pi(prev_yaw + math.pi)
+    for _ in range(int(0.85 * L / (v * dt))):
+        t += dt
+        s -= v * dt
+        rev_dist += v * dt
+        _, _, fwd_yaw_gt = _sample_track_pose(closed, s_nodes, L, yaws, s)
+        rev_yaw_gt = _wrap_pi(fwd_yaw_gt + math.pi)
+        gyro_z = _wrap_pi(rev_yaw_gt - prev_yaw) / dt
+        prev_yaw = rev_yaw_gt
+        x_od += -v * math.sin(rev_yaw_gt) * dt
+        y_od += v * math.cos(rev_yaw_gt) * dt
+        f_clear = 0.40 if abs(gyro_z) > 1.0 else 1.8
+        q = mapper.update(v, rev_yaw_gt, gyro_z, x_od, y_od, dt, sim_time_s=t, front_clear_m=f_clear)
+        if q.wrong_way_detected:
+            detected_dist = rev_dist
+            break
+
+    assert detected_dist is not None, "Tier-2 failed to detect wrong-way when corner walls brought front_clear_m < 0.70 m!"
+    print(f"  -> Tight-corner reversed Figure-8 detected at {detected_dist:.2f}m")
+    print("  -> PASSED")
+
+
 if __name__ == "__main__":
     test_standard_circuit()
     test_figure8_track()
@@ -661,4 +710,5 @@ if __name__ == "__main__":
     test_restart_keeps_lock()
     test_stop_during_lap1()
     test_wrong_way_target_in_local_frame()
+    test_tier2_detects_wrong_way_through_tight_corners()
     print("\nALL IMU TRACK FLOW TESTS PASSED!")
