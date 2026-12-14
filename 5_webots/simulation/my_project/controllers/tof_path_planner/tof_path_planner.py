@@ -2187,7 +2187,8 @@ def run_opponent_driver(robot: any, role: str) -> None:
         except Exception:
             base_genes = {}
 
-    frozen_genes = {**base_genes, **profile["genes"]}
+    # They drive as they always did, so that results stay comparable
+    frozen_genes = {**base_genes, "brake_for_moving": 0, **profile["genes"]}
     base_v_max = float(frozen_genes.get("v_cruise_max", 2.0))
     decim = int(profile.get("planner_decimation", 2))
     phase = int(profile.get("planner_phase", 0)) % max(1, decim)

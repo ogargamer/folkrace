@@ -261,6 +261,10 @@ if CPP_AVAILABLE and _lib is not None:
         ]
         _lib.sl_mpc_follow_line.restype = ctypes.c_int
 
+    if hasattr(_lib, "sl_mpc_set_unknown_velocity"):
+        _lib.sl_mpc_set_unknown_velocity.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+        _lib.sl_mpc_set_unknown_velocity.restype = None
+
     _lib.sl_mpc_get_best_line.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_double),
@@ -1261,15 +1265,18 @@ class CppCurvilinearSLMPC:
         }
 
     def follow_line(self, line: Any, params: Any, v_current: float, steer_current: float,
-                    x0: float, y0: float, psi0: float, unknown: Any) -> Optional[Dict[str, Any]]:
+                    x0: float, y0: float, psi0: float, unknown: Any,
+                    unknown_v: Tuple[float, float] = (0.0, 0.0)) -> Optional[Dict[str, Any]]:
         """Steers along a given line (x, y, curvature, speed in the costmap's frame, C-ordered float64 arrays).
-        unknown: x and y of things the map does not know, same frame.
+        unknown: x and y of things the map does not know, same frame. unknown_v: how they move (m/s to the right, ahead).
 
         None when the way along it is not free in the live costmap or the shield would step in: call plan() then.
         """
         if not hasattr(_lib, "sl_mpc_follow_line"):
             return None
         t0 = time.perf_counter()
+        if hasattr(_lib, "sl_mpc_set_unknown_velocity"):
+            _lib.sl_mpc_set_unknown_velocity(self._handle, *unknown_v)
         ptr = [a.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) for a in (*line, *unknown)]
         steer, speed = ctypes.c_double(0.0), ctypes.c_double(0.0)
         ok = _lib.sl_mpc_follow_line(

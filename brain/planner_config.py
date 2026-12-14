@@ -522,6 +522,40 @@ LINE_COSTMAP_M: float = 0.60            # so far ahead the line must be free in 
 LINE_CLEAR_M: float = 0.14              # room around returns the map does not explain, from the car's middle line
 LINE_SPEED_SCALE: float = 1.10          # on the speeds of the line
 
+# Robots ahead (brain/robot_ahead.py). The two switches can also be genes of the same name in small letters.
+BRAKE_FOR_MOVING: int = 1               # 1 = brake instead of reversing while the thing close ahead moves
+KNOWN_ROBOT_MOVES: int = 1              # 1 = on the known line, a robot ahead is expected to drive on
+# Does it move? Compared with ToF frames so many frames ago; this many of them must show the place differently
+MOVING_LOOK_BACK = (6, 8, 9, 10, 12)
+MOVING_MIN_VOTES: int = 3
+MOVING_MIN_CHANGE_M: float = 0.12       # by at least this much
+MOVING_ZONE_RAD: float = 0.14           # zones this near to the direction of the place are asked
+MOVING_HALF_WIDTH_M: float = 0.16       # only the nearest thing straight ahead is tested
+MOVING_MIN_RANGE_M: float = 0.03
+MOVING_MAX_RANGE_M: float = 1.00
+MOVING_NEAR_M: float = 0.90             # further away the car does not brake for it
+MOVING_HOLD_S: float = 0.25             # a proof is good for this long
+MOVING_MAX_BRAKE_S: float = 1.0         # after braking this long the car reverses after all...
+MOVING_FORGET: float = 0.5              # ...and this share of the time since then is taken off again
+MOVING_STOP_GAP_M: float = 0.10         # room left in front when braking for it
+MOVING_MIN_SPEED_MPS: float = 0.60      # but never slower than this: it drives on, and so do we
+# The robot ahead along the lap
+LAP_ROBOT_PLACES_BEHIND: int = 6
+LAP_ROBOT_PILLAR_PLACES: int = 5        # so many places along the lap a pillar takes the room beside it away
+LAP_ROBOT_WALL_M: float = 0.04          # returns this close to a wall are the wall
+LAP_ROBOT_SIZE_M: float = 0.25          # returns within this way along the lap are one robot
+LAP_ROBOT_GATE_M: float = 0.50          # further from the expected place it is another one
+LAP_ROBOT_GAIN_WAY: float = 0.40
+LAP_ROBOT_GAIN_SIDE: float = 0.30
+LAP_ROBOT_GAIN_SPEED: float = 0.05
+LAP_ROBOT_FIRST_SPEED: float = 0.70     # share of our own speed it is given when first seen
+LAP_ROBOT_MAX_MPS: float = 3.5
+LAP_ROBOT_LOST_S: float = 0.70          # forgotten after this long out of sight
+LAP_ROBOT_TRUST_S: float = 0.30         # its speed is used only when it was seen this recently
+LAP_ROBOT_BEHIND_M: float = 0.30        # forgotten when it is this far behind us
+LAP_ROBOT_SPEED_SCALE: float = 0.80     # the planner is told this share of its speed...
+LAP_ROBOT_SPEED_LESS: float = 0.10      # ...less this much (m/s)
+
 
 # ==============================================================================
 # 9. BEST GENOME AUTO-LOADING (SHARED BY PI 4, BRAIN & WEBOTS PLANNERS)

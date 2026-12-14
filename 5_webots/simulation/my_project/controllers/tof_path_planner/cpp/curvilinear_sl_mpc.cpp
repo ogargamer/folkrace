@@ -1981,6 +1981,7 @@ public:
   //   lx, ly, lk, lv: points ahead (sensor frame), curvature (+ = left), speed
   //   ox, oy: things the map does not know; the costmap is only asked close by,
   //   further out it draws the known walls too wide
+  //   (they may drive on meanwhile: unknown_vx, unknown_vy)
   //   prm: LineParam below
   // --------------------------------------------------------------------------
   enum LineParam {
@@ -1996,6 +1997,8 @@ public:
     LP_CLEAR_M,      // room needed around unknown things, from the car's middle line
     LP_COUNT
   };
+
+  double unknown_vx = 0.0, unknown_vy = 0.0; // how the unknown things move, set before every follow_line
 
   int follow_line(int n, const double *lx, const double *ly, const double *lk,
                   const double *lv, double v0, double delta_0, double x0,
@@ -2075,7 +2078,8 @@ public:
                     probe_vehicle_capsule(x, y, psi, shield_bumper_offset_m);
         const double fx = -std::sin(psi), fy = std::cos(psi);
         for (int o = 0; o < n_obs && free; ++o) {
-          double rx = ox[o] - x, ry = oy[o] - y;
+          const double later = (k + 1) * step; // a robot has driven on by then
+          double rx = ox[o] + unknown_vx * later - x, ry = oy[o] + unknown_vy * later - y;
           double along = std::max(-0.09, std::min(0.09, rx * fx + ry * fy));
           free = std::hypot(rx - along * fx, ry - along * fy) > prm[LP_CLEAR_M];
         }
@@ -2245,6 +2249,14 @@ sl_mpc_plan_projected(void *handle, double xg, double yg, double theta_g,
                        steer_current, yaw_rate_current, out_cmd_steer_rad,
                        out_cmd_speed_mps, out_best_cost, out_osqp_iters,
                        out_status_code, x0, y0, psi0);
+}
+
+SL_MPC_API void sl_mpc_set_unknown_velocity(void *handle, double vx, double vy) {
+  if (handle) {
+    auto *planner = static_cast<CurvilinearSLMPCNative *>(handle);
+    planner->unknown_vx = vx;
+    planner->unknown_vy = vy;
+  }
 }
 
 SL_MPC_API int sl_mpc_follow_line(void *handle, int n, const double *lx,

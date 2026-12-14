@@ -43,6 +43,7 @@ try:
     from .track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from .traction_estimator import OnlineTractionEstimator
     from .known_track import KnownTrack, line_params
+    from .robot_ahead import LapRobot, MovingThingTest
 except ImportError:
     from pose_tracker import PoseTracker, wrap_to_pi
     from cpp_smart_hybrid_costmap import CppSmartHybridCostmap, SENSOR_NAMES
@@ -56,10 +57,15 @@ except ImportError:
     from track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from traction_estimator import OnlineTractionEstimator
     from known_track import KnownTrack, line_params
+    from robot_ahead import LapRobot, MovingThingTest
 
 try:
     from .planner_config import (
+        BRAKE_FOR_MOVING,
         KNOWN_LINE_PAUSE_S,
+        KNOWN_ROBOT_MOVES,
+        MOVING_MIN_SPEED_MPS,
+        MOVING_STOP_GAP_M,
         GRID_X_MIN,
         GRID_X_MAX,
         GRID_Y_MIN,
@@ -141,7 +147,11 @@ try:
     )
 except ImportError:
     from planner_config import (
+        BRAKE_FOR_MOVING,
         KNOWN_LINE_PAUSE_S,
+        KNOWN_ROBOT_MOVES,
+        MOVING_MIN_SPEED_MPS,
+        MOVING_STOP_GAP_M,
         GRID_X_MIN,
         GRID_X_MAX,
         GRID_Y_MIN,
@@ -283,6 +293,10 @@ class AutonomousBrain:
         self.last_flow_query = TrackFlowQuery()
         self.known_track: Optional[KnownTrack] = None  # use_known_track(); None = drive without a map
         self._line_params = line_params({})
+        self.moving_test = MovingThingTest()
+        self.lap_robot = LapRobot()
+        self.brake_for_moving = bool(BRAKE_FOR_MOVING)
+        self.known_robot_moves = bool(KNOWN_ROBOT_MOVES)
         self._line_wait_s = 0.0
         self.traction_estimator = OnlineTractionEstimator(
             enabled=TRACTION_EST_ENABLED,
@@ -363,7 +377,8 @@ class AutonomousBrain:
         if line is None:
             return None
         line[3][:] *= self._line_params[-1]
-        plan = self.planner.follow_line(line, self._line_params, v, steer, *anchor, self.known_track.unknown())
+        robot_v = self.lap_robot.velocity() if self.known_robot_moves else (0.0, 0.0)
+        plan = self.planner.follow_line(line, self._line_params, v, steer, *anchor, self.known_track.unknown(), robot_v)
         if plan is None:
             self._line_wait_s = KNOWN_LINE_PAUSE_S
             return None
@@ -399,6 +414,8 @@ class AutonomousBrain:
         self.max_steer_rad = max(0.30, min(MAX_STEERING_RAD, float(genes.get("max_steering_rad", MAX_STEERING_RAD))))
         self.contact_push_s = float(genes.get("contact_push_s", 0.0))
         self._line_params = line_params(genes)
+        self.brake_for_moving = bool(int(genes.get("brake_for_moving", BRAKE_FOR_MOVING)))
+        self.known_robot_moves = bool(int(genes.get("known_robot_moves", KNOWN_ROBOT_MOVES)))
         self._push_time_s = 0.0
 
         self.flow_outer_setup_bias = float(genes.get("flow_outer_setup_bias", FLOW_OUTER_SETUP_BIAS))
@@ -628,6 +645,8 @@ class AutonomousBrain:
         self.track_flow.reset()
         if self.known_track is not None:
             self.known_track.reset()
+        self.moving_test.reset()
+        self.lap_robot.reset()
         self._line_wait_s = 0.0
         self.last_flow_query = TrackFlowQuery()
         if hasattr(self.costmap, "set_track_flow"):
@@ -773,19 +792,23 @@ class AutonomousBrain:
         # Zones that tof_health filled in or held are guesses, so they go in as offline.
         tof_pose = self.pose_tracker.pose_history[0]
         since_tof = math.hypot(self.pose_tracker.x - tof_pose[0], self.pose_tracker.y - tof_pose[1])
+        true_tofs = [r if r == h else 0.0 for r, h in zip(raw16, tof_health.ranges)]
         self.opponent_detector.update(
-            [r if r == h else 0.0 for r, h in zip(raw16, tof_health.ranges)], tof_pose, v_est, dt, pitch_rad, blocked=is_reversing,
+            true_tofs, tof_pose, v_est, dt, pitch_rad, blocked=is_reversing,
             place=(wrap_to_pi(tof_pose[2] - flow_frame), flow_q.s_m - since_tof, flow_q.confidence, flow_q.lap_length_m),
         )
+
+        self.moving_test.update(true_tofs, tof_pose, dt)
 
         # 2d. Own place on the map made before the race, if there is one
         chip_motion = self._chip_motion(tof_age_s, v_est, gyro_z_rad_s, dt)
         if self.known_track is not None:
             self.known_track.update(
-                [r if r == h else 0.0 for r, h in zip(raw16, tof_health.ranges)], tof_pose,
+                true_tofs, tof_pose,
                 wrap_to_pi(tof_pose[2] - flow_frame), v_est, None if chip_motion is None else np.reshape(chip_motion, (4, 3)),
                 pitch=pitch_rad, odom_now=(self.pose_tracker.x, self.pose_tracker.y, self.pose_tracker.yaw),
             )
+        self.lap_robot.update(self.known_track, v_est, dt)
 
         # Phase-aware & traffic-gated gap bias direction:
         # - Attenuate smoothly when an obstacle/opponent is very close ahead (f_tof < 0.75 m)
@@ -1033,6 +1056,15 @@ class AutonomousBrain:
         )
 
         wants_reverse = shield_reverse or is_wall_contact or is_stall
+        if (
+            self.brake_for_moving and (wants_reverse or raw_shield_reverse) and not is_vel_stall
+            and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE
+            and self.moving_test.brake_instead(f_tof, dt)
+        ):
+            # A robot, not a wall: it drives on, so stay behind it instead of reversing
+            wants_reverse = False
+            stop_v = math.sqrt(2.0 * WALL_BRAKE_DECEL * max(0.0, f_tof - MOVING_STOP_GAP_M))
+            raw_target_speed = max(MOVING_MIN_SPEED_MPS, min(max(0.0, v_est), stop_v))
         if self.contact_push_s > 0.0:
             if wants_reverse and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
                 # A light robot gives way when pushed, a wall stops the car: push on only while it still moves
