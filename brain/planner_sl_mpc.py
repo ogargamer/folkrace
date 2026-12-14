@@ -265,6 +265,11 @@ if CPP_AVAILABLE and _lib is not None:
         _lib.sl_mpc_set_unknown_velocity.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
         _lib.sl_mpc_set_unknown_velocity.restype = None
 
+    if hasattr(_lib, "sl_mpc_set_guide"):
+        _P_DBL = ctypes.POINTER(ctypes.c_double)
+        _lib.sl_mpc_set_guide.argtypes = [ctypes.c_void_p, ctypes.c_int, _P_DBL, _P_DBL, _P_DBL, _P_DBL, _P_DBL]
+        _lib.sl_mpc_set_guide.restype = None
+
     _lib.sl_mpc_get_best_line.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_double),
@@ -310,6 +315,8 @@ class CppCurvilinearSLMPC:
     High-Performance Native C++ Curvilinear SL-MPC Planner.
     100% Drop-In Compatible with CurvilinearSLMPC.
     """
+
+    _guided = False  # set_guide()
 
     def __init__(
         self,
@@ -839,6 +846,9 @@ class CppCurvilinearSLMPC:
         if not targets:
             targets = [(0.0, 1.20, 0.40)]
 
+        if self._guided:  # the known line decides where to go, not one of two gaps
+            targets = targets[:1]
+
         prim_target = targets[0]
         alt_target = targets[1] if len(targets) >= 2 else None
 
@@ -1263,6 +1273,20 @@ class CppCurvilinearSLMPC:
             "opt_alt_ms": round(t_alt_ms, 2),
             "opt_shield_ms": round(t_shield_ms, 2),
         }
+
+    def set_guide(self, line: Any, params: Any = None) -> bool:
+        """The line plan() keeps to instead of heading for the gap: x, y, curvature, speed in the costmap's frame as
+        C-ordered float64 arrays, params in the order of GuideParam. None = no line. False = this library cannot."""
+        self._guided = False
+        if not hasattr(_lib, "sl_mpc_set_guide"):
+            return False
+        if line is None:
+            _lib.sl_mpc_set_guide(self._handle, 0, None, None, None, None, None)
+            return False
+        ptr = [a.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) for a in (*line, params)]
+        _lib.sl_mpc_set_guide(self._handle, len(line[0]), *ptr)
+        self._guided = len(line[0]) >= 4
+        return self._guided
 
     def follow_line(self, line: Any, params: Any, v_current: float, steer_current: float,
                     x0: float, y0: float, psi0: float, unknown: Any,

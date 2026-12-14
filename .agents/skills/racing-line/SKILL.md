@@ -13,7 +13,7 @@ Run from the repo root, with any Track Studio world (`5_webots/simulation/my_pro
 python tools/make_track_map.py 5_webots/simulation/my_project/worlds/track_main.wbt --picture scratch/line_main.png
 ```
 
-It takes minutes, not seconds. It writes the map `5_webots/optimization/ga_planner_optimizer/data/<name>_map.json` and the picture: walls (bridge walls dashed), pillars (circled), the line coloured by planned speed, and the start. Look at the picture before reporting.
+It takes a while (a search over the whole lap). It writes the map `5_webots/optimization/ga_planner_optimizer/data/<name>_map.json` and the picture: walls (bridge walls dashed), pillars (circled), the line coloured by planned speed, and the start. Look at the picture before reporting.
 
 The output gives the expected lap time against the middle of the track, and how far the middle of the car stays from walls and pillars. `BAD LINE` (exit 1, no map written) means the search failed: the line left the track, ran into a wall or turns tighter than the car can.
 
@@ -31,4 +31,10 @@ A picture does not show that the line can be driven. This runs the robot without
 python tools/run_webots_known_track_tests.py --world track_main --solo --runs 4 --duration 30
 ```
 
-Compare lap times and the wall and pillar columns with the `today` case. The runner reads the map of the world from the `data` folder.
+Compare lap times and the wall and pillar columns with the `today` case, and look at how much of the time the robot was on the line.
+
+## How the robot uses the map
+
+The champion launchers (`1_launchers/1_champion_preview.py`, `2_fast_champion_drive.py`) load the map of the world they open, if there is one; `--no-map` drives without.
+
+The line guides the normal planner: it is the reference the optimiser keeps to, inside the free corridor it sees live, so rivals and moved pillars are driven round and the shield still decides. `LINE_GUIDE` in `brain/planner_config.py` switches back to the separate follower, which takes over on a free line and hands back when blocked (`--set line_guide=0` in the runner).

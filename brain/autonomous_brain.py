@@ -42,7 +42,7 @@ try:
     from .opponent_detector import OpponentDetector
     from .track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from .traction_estimator import OnlineTractionEstimator
-    from .known_track import KnownTrack, line_params
+    from .known_track import KnownTrack, guide_params, line_params
     from .robot_ahead import LapRobot, MovingThingTest
 except ImportError:
     from pose_tracker import PoseTracker, wrap_to_pi
@@ -56,13 +56,14 @@ except ImportError:
     from opponent_detector import OpponentDetector
     from track_flow_mapper import ImuTrackFlowMapper, TrackFlowQuery
     from traction_estimator import OnlineTractionEstimator
-    from known_track import KnownTrack, line_params
+    from known_track import KnownTrack, guide_params, line_params
     from robot_ahead import LapRobot, MovingThingTest
 
 try:
     from .planner_config import (
         BRAKE_FOR_MOVING,
         KNOWN_LINE_PAUSE_S,
+        LINE_GUIDE,
         KNOWN_ROBOT_MOVES,
         MOVING_MIN_SPEED_MPS,
         MOVING_STOP_GAP_M,
@@ -149,6 +150,7 @@ except ImportError:
     from planner_config import (
         BRAKE_FOR_MOVING,
         KNOWN_LINE_PAUSE_S,
+        LINE_GUIDE,
         KNOWN_ROBOT_MOVES,
         MOVING_MIN_SPEED_MPS,
         MOVING_STOP_GAP_M,
@@ -293,6 +295,8 @@ class AutonomousBrain:
         self.last_flow_query = TrackFlowQuery()
         self.known_track: Optional[KnownTrack] = None  # use_known_track(); None = drive without a map
         self._line_params = line_params({})
+        self._guide_params = guide_params({})
+        self.line_guide = bool(LINE_GUIDE)
         self.moving_test = MovingThingTest()
         self.lap_robot = LapRobot()
         self.brake_for_moving = bool(BRAKE_FOR_MOVING)
@@ -367,6 +371,16 @@ class AutonomousBrain:
     def use_known_track(self, path: Optional[str], position: str = "matched") -> None:
         """Drive with a map and racing line from tools/make_track_map.py. None = without."""
         self.known_track = KnownTrack(path, position) if path else None
+        self.planner.set_guide(None)
+
+    def _guide_with_line(self) -> bool:
+        """Hands the planner the line ahead to keep to. False = it plans as without a map."""
+        line = None
+        if self.known_track.good and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
+            line = self.known_track.ahead()
+        if line is not None:
+            line[3][:] *= self._line_params[-1]
+        return self.planner.set_guide(line, self._guide_params)
 
     def _known_line(self, v: float, steer: float, anchor: Tuple[float, float, float], dt: float) -> Optional[Dict[str, Any]]:
         """The plan along the known racing line, None when there is no line, no sure place on it or no free way along it."""
@@ -414,6 +428,8 @@ class AutonomousBrain:
         self.max_steer_rad = max(0.30, min(MAX_STEERING_RAD, float(genes.get("max_steering_rad", MAX_STEERING_RAD))))
         self.contact_push_s = float(genes.get("contact_push_s", 0.0))
         self._line_params = line_params(genes)
+        self._guide_params = guide_params(genes)
+        self.line_guide = bool(int(genes.get("line_guide", LINE_GUIDE)))
         self.brake_for_moving = bool(int(genes.get("brake_for_moving", BRAKE_FOR_MOVING)))
         self.known_robot_moves = bool(int(genes.get("known_robot_moves", KNOWN_ROBOT_MOVES)))
         self._push_time_s = 0.0
@@ -879,10 +895,14 @@ class AutonomousBrain:
 
         # 6. Curvilinear SL-MPC Trajectory Optimization
         t_plan_0 = time.perf_counter()
-        plan_res = None
+        plan_res, guided = None, False
         if self.known_track is not None:
-            plan_res = self._known_line(v_3, steer_3, (dx_3, dy_3, delta_yaw_3), dt)
-        on_line = plan_res is not None
+            if self.line_guide:
+                guided = self._guide_with_line()
+            else:
+                self.planner.set_guide(None)
+                plan_res = self._known_line(v_3, steer_3, (dx_3, dy_3, delta_yaw_3), dt)
+        on_line = guided or plan_res is not None
         plan_res = plan_res or self.planner.plan(
             xg=xg,
             yg=yg,

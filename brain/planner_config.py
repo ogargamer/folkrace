@@ -509,7 +509,14 @@ KNOWN_LINE_POINTS: int = 60             # points of the line given to the planne
 KNOWN_LINE_MAX_OFF_M: float = 0.50      # further from the line, or turned away from it more than this: no line
 KNOWN_LINE_MAX_TURN_RAD: float = 1.0
 KNOWN_LINE_PAUSE_S: float = 0.10        # after the way along the line was blocked, it must be free this long
-# How the line is followed (planner C++ follow_line). Each can also be a gene of the same name in small letters.
+# How the line is used. Each LINE_ parameter can also be a gene of the same name in small letters.
+LINE_GUIDE: int = 1                     # 1 = the line guides plan(); 0 = its own follower (follow_line) takes over
+LINE_CTE_GAIN: float = 12.0             # guide: on q_cte, how hard it keeps to the line
+LINE_HEADING_GAIN: float = 3.0          # guide: on q_heading
+LINE_MARGIN_M: float = 0.02             # guide: the target stays this far inside the free corridor
+LINE_BLOCKED_SPEED: float = 0.80        # guide: share of the line's speed where something stands on the line
+LINE_GRIP: float = 20.0                 # guide: cornering the optimiser may plan with; the line's speeds keep the limit
+# LINE_CONVERGE_*, LINE_STEER_LEAD_S and LINE_CLEAR_M are the follower's alone
 LINE_CONVERGE_M: float = 0.22           # half of an offset is steered away on this way...
 LINE_CONVERGE_S: float = 0.06           # ...plus this much per m/s
 LINE_STEER_LEAD_S: float = 0.02

@@ -111,8 +111,9 @@ class LineSolver:
         self.set_room()
 
     def set_room(self) -> None:
-        """How far each point may be shifted right (lo) and left (hi). The distance to the walls alone does not tell this:
-        a line that has gone through a wall is far from every wall again."""
+        """How far each point may be shifted right (lo) and left (hi): to the wall along the normal, less the gap.
+        The search goes by these alone. Measuring the distance to the walls for every line costs far more, and does not
+        tell a line that has gone through a wall; it is only used to check the result."""
         a, b = self.walls[:, :-1], self.walls[:, 1:]
         same = np.ones(a.shape[1], dtype=bool)
         same[a.shape[1] // 2] = False  # the piece that would join the left wall to the right one
@@ -175,9 +176,8 @@ class LineSolver:
 
     def penalty(self, p: np.ndarray, kappa: np.ndarray, sides: Tuple[float, ...]) -> np.ndarray:
         """Too close to walls and pillars, or tighter than the car can turn."""
-        c = 400.0 * (np.maximum(0.0, self.a.wall_gap - self.wall_distance(p)) ** 2).sum(-1)
         off = ((p - self.ref) * self.normal).sum(-1)
-        c = c + 400.0 * (np.maximum(0.0, off - self.hi) ** 2 + np.maximum(0.0, self.lo - off) ** 2).sum(-1)
+        c = 400.0 * (np.maximum(0.0, off - self.hi) ** 2 + np.maximum(0.0, self.lo - off) ** 2).sum(-1)
         c = c + 0.5 * (np.maximum(0.0, np.abs(kappa) - 1.0 / self.a.min_radius) ** 2).mean(-1)
         for (x, y, r), side in zip(self.pillars, sides):
             i = int(np.argmin(np.hypot(*(self.geo["mid"] - (x, y)).T)))
@@ -350,7 +350,7 @@ def main() -> int:
     ap.add_argument("world")
     ap.add_argument("--out", help="map file (default: data/<world name>_map.json)")
     ap.add_argument("--picture")
-    ap.add_argument("--wall-gap", type=float, default=0.17, help="middle of the car to the wall, m")
+    ap.add_argument("--wall-gap", type=float, default=0.14, help="middle of the car to the wall, m")
     ap.add_argument("--pillar-gap", type=float, default=0.26, help="middle of the car to the edge of a pillar, m")
     ap.add_argument("--lat-accel", type=float, default=6.6, help="cornering, m/s2")
     ap.add_argument("--accel", type=float, default=6.0, help="m/s2")

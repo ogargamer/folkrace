@@ -517,6 +517,7 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
     start_pos, start_rot = world_start_pose(vehicle)
     vehicle.reset(start_pos=start_pos, start_rot=start_rot)
     obs_manager.reset()
+    use_world_map(robot, vehicle)
     track_tracker.reset(start_pos[:2])
 
     gui_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -797,6 +798,17 @@ def run_champion_preview(robot: any, vehicle: FolkraceVehicle) -> None:
 # ==============================================================================
 # MODE 2B: FAST CHAMPION PURE DRIVE (MAX REAL-TIME PERFORMANCE)
 # ==============================================================================
+def use_world_map(robot: any, vehicle: FolkraceVehicle) -> None:
+    """Gives the robot the map and racing line of the loaded world (tools/make_track_map.py), if there is one.
+    FOLKRACE_MAP=0 drives without."""
+    name = os.path.splitext(os.path.basename(robot.getWorldPath()))[0]
+    path = os.path.join(DATA_DIR, f"{name}_map.json")
+    use = os.environ.get("FOLKRACE_MAP", "1") != "0" and os.path.exists(path)
+    vehicle.brain.use_known_track(path if use else None)
+    print(f"[Map] {os.path.basename(path)}: the robot knows the track and the racing line." if use
+          else "[Map] Driving without a map.", flush=True)
+
+
 def run_fast_champion_drive(robot: any, vehicle: FolkraceVehicle) -> None:
     """
     Ultra-lean driving loop: full 3D simulation visualization with zero GUI/UDP/HUD overhead.
@@ -853,6 +865,7 @@ def run_fast_champion_drive(robot: any, vehicle: FolkraceVehicle) -> None:
     start_pos, start_rot = world_start_pose(vehicle)
     vehicle.reset(start_pos=start_pos, start_rot=start_rot)
     obs_manager.reset()
+    use_world_map(robot, vehicle)
 
     sim_time = 0.0
     last_print_time = 0.0

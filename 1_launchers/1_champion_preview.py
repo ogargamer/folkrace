@@ -181,7 +181,9 @@ def main():
     parser.add_argument("--telemetry-hz", "--hz", type=int, default=60, help="Initial streaming frequency for GUI and Webots terminal telemetry (1-60 Hz, default: 60)")
     parser.add_argument("--world", default="track_main", help="World to drive, e.g. track_real_logs (default: track_main)")
 
+    parser.add_argument("--no-map", action="store_true", help="Drive without the map and racing line of the world (tools/make_track_map.py)")
     args = parser.parse_args()
+    os.environ["FOLKRACE_MAP"] = "0" if args.no_map else "1"
     track = 2 if args.reverse else args.track
     global WORLD_PATH
     WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", f"{args.world}.wbt")

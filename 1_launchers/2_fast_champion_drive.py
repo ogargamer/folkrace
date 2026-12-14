@@ -14,6 +14,9 @@
     python 1_launchers/2_fast_champion_drive.py --track 1 (Track 1: Forward opponents)
     python 1_launchers/2_fast_champion_drive.py --reverse (Track 2: Reverse opponents)
     python 1_launchers/2_fast_champion_drive.py --world track_real_logs (the track of the real logs)
+    python 1_launchers/2_fast_champion_drive.py --no-map  (without the map and racing line of the world)
+
+  If the world has a map (tools/make_track_map.py), the robot drives knowing the track and the racing line.
 ================================================================================
 """
 
@@ -101,6 +104,7 @@ def parse_args():
         help="Shortcut for --track 2 (reverse opponents)",
     )
     parser.add_argument("--world", default="track_main", help="World to drive, e.g. track_real_logs (default: track_main)")
+    parser.add_argument("--no-map", action="store_true", help="Drive without the map and racing line of the world")
     return parser.parse_args()
 
 
@@ -136,6 +140,7 @@ def main():
     env["PYTHONUNBUFFERED"] = "1"
     env["WEBOTS_CONTROLLER_MODE"] = "fast_drive"
     env["FOLKRACE_OBS_DIRECTION"] = "-1" if track == 2 else "1"
+    env["FOLKRACE_MAP"] = "0" if args.no_map else "1"
 
     cmd = [
         webots_cmd,

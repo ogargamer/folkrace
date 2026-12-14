@@ -41,6 +41,13 @@ def _wrap(a: float) -> float:
     return (a + math.pi) % (2.0 * math.pi) - math.pi
 
 
+def guide_params(genes: Dict[str, float]) -> np.ndarray:
+    """How the line guides the planner, in the order of GuideParam in cpp/curvilinear_sl_mpc.cpp."""
+    names = ("SPEED_LEAD_S", "SPEED_TAU_S", "LAT_ACCEL", "WHEELBASE_M", "UNDERSTEER", "COSTMAP_M", "CTE_GAIN",
+             "HEADING_GAIN", "MARGIN_M", "BLOCKED_SPEED", "GRIP")
+    return np.array([float(genes.get(f"line_{n.lower()}", getattr(cfg, f"LINE_{n}"))) for n in names])
+
+
 def line_params(genes: Dict[str, float]) -> np.ndarray:
     """How the line is followed, in the order of LineParam in cpp/curvilinear_sl_mpc.cpp, then the speed scale."""
     names = ("CONVERGE_M", "CONVERGE_S", "STEER_LEAD_S", "SPEED_LEAD_S", "SPEED_TAU_S", "LAT_ACCEL", "WHEELBASE_M",

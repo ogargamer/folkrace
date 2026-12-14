@@ -1329,6 +1329,63 @@ public:
   }
 
   // --------------------------------------------------------------------------
+  // KNOWN TRACK: the racing line as plan()'s reference (brain/known_track.py).
+  // plan() then keeps to the line instead of heading for the gap. The free
+  // corridor is still measured live around it, so what stands on the line is
+  // driven round, and the shield has the last word as always.
+  // --------------------------------------------------------------------------
+  static constexpr int GUIDE_MAX = 128;
+  static constexpr int GUIDE_FIRST_K = 3; // nearer points of the horizon lie at the edge of the obstacle map
+  enum GuideParam {
+    GP_SPEED_LEAD_S,  // the line's speed is taken this much further ahead
+    GP_SPEED_TAU_S,   // speed error that the motor control turns into 1 m/s2
+    GP_LAT_ACCEL,     // cornering the line is driven with
+    GP_WHEELBASE_M,   // tan(steer) = curvature * (wheelbase + understeer * v^2)
+    GP_UNDERSTEER,
+    GP_REACH_M,       // so far ahead a taken line slows the car
+    GP_CTE_GAIN,      // on q_cte while there is a line
+    GP_HEADING_GAIN,  // on q_heading
+    GP_MARGIN_M,      // the target stays this far inside the free corridor
+    GP_BLOCKED_SPEED, // share of the line's speed where the line is taken
+    GP_GRIP,          // cornering the optimiser may plan with: the line's speeds keep the real limit
+    GP_COUNT
+  };
+  int guide_n = 0; // 0 = no line
+  double guide_x[GUIDE_MAX], guide_y[GUIDE_MAX], guide_k[GUIDE_MAX],
+      guide_v[GUIDE_MAX], guide_s[GUIDE_MAX];
+  double guide_prm[GP_COUNT] = {};
+
+  struct LinePoint {
+    double x, y, tx, ty, kappa, v;
+  };
+
+  void set_guide(int n, const double *x, const double *y, const double *k,
+                 const double *v, const double *prm) {
+    guide_n = n >= 4 ? std::min(n, GUIDE_MAX) : 0;
+    for (int i = 0; i < guide_n; ++i) {
+      guide_x[i] = x[i];
+      guide_y[i] = y[i];
+      guide_k[i] = k[i];
+      guide_v[i] = v[i];
+      guide_s[i] = i ? guide_s[i - 1] + std::hypot(x[i] - x[i - 1], y[i] - y[i - 1]) : 0.0;
+    }
+    if (guide_n)
+      std::copy(prm, prm + GP_COUNT, guide_prm);
+  }
+
+  LinePoint line_point(double s) const {
+    int j = 0;
+    while (j < guide_n - 2 && guide_s[j + 1] < s)
+      ++j;
+    const double len = std::max(1e-6, guide_s[j + 1] - guide_s[j]);
+    const double f = std::max(0.0, std::min(1.0, (s - guide_s[j]) / len));
+    const double ex = guide_x[j + 1] - guide_x[j], ey = guide_y[j + 1] - guide_y[j];
+    return {guide_x[j] + f * ex, guide_y[j] + f * ey, ex / len, ey / len,
+            guide_k[j] + f * (guide_k[j + 1] - guide_k[j]),
+            guide_v[j] + f * (guide_v[j + 1] - guide_v[j])};
+  }
+
+  // --------------------------------------------------------------------------
   // MAIN OPTION 2 SL-MPC PLAN FUNCTION
   // --------------------------------------------------------------------------
   int plan(double xg, double yg, double theta_g, double /*aperture_width*/,
@@ -1345,6 +1402,26 @@ public:
     double v_nom_floor = std::min(v_nom_min, std::max(0.75, v_cruise_min));
     double v_nom = std::max(v_bar, v_nom_floor);
     double dt_val = this->dt;
+
+    // Own place beside the known line: way along it, metres left of it, heading against it
+    const bool guided = guide_n >= 4;
+    double s0 = 0.0, e_y0 = 0.0, e_psi0 = 0.0;
+    if (guided) {
+      double best = 1e18;
+      for (int j = 0; j < std::min(guide_n - 1, 24); ++j) {
+        const double ex = guide_x[j + 1] - guide_x[j], ey = guide_y[j + 1] - guide_y[j];
+        const double len = std::max(1e-6, std::hypot(ex, ey));
+        const double f = std::max(
+            0.0, std::min(1.0, ((x0 - guide_x[j]) * ex + (y0 - guide_y[j]) * ey) / (len * len)));
+        const double d = std::hypot(x0 - guide_x[j] - f * ex, y0 - guide_y[j] - f * ey);
+        if (d < best) {
+          best = d;
+          s0 = guide_s[j] + f * len;
+          e_y0 = (ex * (y0 - guide_y[j]) - ey * (x0 - guide_x[j])) / len;
+          e_psi0 = std::remainder(psi0 - std::atan2(-ex, ey), 2.0 * PI_CONST);
+        }
+      }
+    }
 
     // Tangent vector at start:
     // Aligned with the vehicle's projected heading (psi0):
@@ -1381,6 +1458,10 @@ public:
     double abs_turn_angle = std::abs(turn_angle_left);
     double turn_sev =
         std::max(0.0, std::min(1.0, (abs_turn_angle - 0.14) / 0.45));
+    if (guided) { // the line knows its corners, the gap's direction says nothing about them
+      turn_angle_left = 0.0;
+      turn_sev = 0.0;
+    }
 
     // Corner braking ceiling from target gap curvature and local spline
     // curvature
@@ -1439,7 +1520,7 @@ public:
 
     // Preferred bypass side
     double pref_side =
-        ((xg - x0) < 0.0) ? 1.0 : (((xg - x0) > 0.0) ? -1.0 : 0.0);
+        guided ? 0.0 : (((xg - x0) < 0.0) ? 1.0 : (((xg - x0) > 0.0) ? -1.0 : 0.0));
 
     // Sample corridor bounds for each MPC horizon step k with continuous
     // sub-stepping
@@ -1451,14 +1532,23 @@ public:
 
     // Front-bumper clearance margin based on gap angle
     double angle_to_gap = std::atan2(xg - x0, std::max(0.35, yg - y0));
-    double rel_gap_err = fix_yaw_sign ? (angle_to_gap + psi0) : (angle_to_gap - psi0);
+    double rel_gap_err = guided ? e_psi0
+                         : fix_yaw_sign ? (angle_to_gap + psi0) : (angle_to_gap - psi0);
     double yaw_clearance_margin = LF_CONST * std::abs(std::sin(rel_gap_err));
 
     double min_near_corridor_w = 1.30;
+    // The reference: the known line, or a curve to the gap
+    auto ref_at = [&](double s) {
+      if (guided) {
+        const LinePoint p = line_point(s0 + s);
+        return HermiteState{p.x, p.y, -p.ty, p.tx};
+      }
+      return eval_hermite(s / std::max(L_guide, 0.01), x0, y0, T0_x, T0_y, xg, yg, T1_x, T1_y);
+    };
+    const double ref_end = guided ? 1e9 : L_guide;
     for (int k = 0; k <= N; ++k) {
-      double sk = std::min(L_guide, k * v_nom * dt_val);
-      double uk = sk / std::max(L_guide, 0.01);
-      step_states[k] = eval_hermite(uk, x0, y0, T0_x, T0_y, xg, yg, T1_x, T1_y);
+      double sk = std::min(ref_end, k * v_nom * dt_val);
+      step_states[k] = ref_at(sk);
 
       double d_min_k, d_max_k;
       bool hit_r = false, hit_l = false, any_f = true;
@@ -1469,10 +1559,8 @@ public:
       // Sub-step continuous collision envelope: focused on immediate near-field
       // horizon (k <= 6)
       if (k >= 1 && k <= 6) {
-        double sk_prev = std::min(L_guide, (k - 1) * v_nom * dt_val);
-        double u_mid = (0.5 * (sk_prev + sk)) / std::max(L_guide, 0.01);
-        HermiteState s_mid =
-            eval_hermite(u_mid, x0, y0, T0_x, T0_y, xg, yg, T1_x, T1_y);
+        double sk_prev = std::min(ref_end, (k - 1) * v_nom * dt_val);
+        HermiteState s_mid = ref_at(0.5 * (sk_prev + sk));
         double d_min_mid, d_max_mid;
         bool hit_r_mid = false, hit_l_mid = false, any_f_mid = true;
         find_corridor_bounds(s_mid.gx, s_mid.gy, s_mid.nx, s_mid.ny, pref_side,
@@ -1520,11 +1608,22 @@ public:
       d_min_k += yaw_clearance_margin;
       d_max_k -= yaw_clearance_margin;
 
-      d_min_bounds[k] = std::max(-0.60, std::min(-0.04, d_min_k));
-      d_max_bounds[k] = std::max(0.04, std::min(0.60, d_max_k));
-      if (d_min_bounds[k] > d_max_bounds[k]) {
-        d_min_bounds[k] = -0.10;
-        d_max_bounds[k] = 0.10;
+      if (guided) {
+        // The corridor may lie wholly beside the line: that is how something on it is driven round
+        d_min_bounds[k] = std::max(-0.60, std::min(0.60, d_min_k));
+        d_max_bounds[k] = std::max(-0.60, std::min(0.60, d_max_k));
+        if (d_max_bounds[k] - d_min_bounds[k] < 0.02) {
+          const double mid = 0.5 * (d_min_bounds[k] + d_max_bounds[k]);
+          d_min_bounds[k] = mid - 0.01;
+          d_max_bounds[k] = mid + 0.01;
+        }
+      } else {
+        d_min_bounds[k] = std::max(-0.60, std::min(-0.04, d_min_k));
+        d_max_bounds[k] = std::max(0.04, std::min(0.60, d_max_k));
+        if (d_min_bounds[k] > d_max_bounds[k]) {
+          d_min_bounds[k] = -0.10;
+          d_max_bounds[k] = 0.10;
+        }
       }
     }
 
@@ -1550,11 +1649,16 @@ public:
     // Compute local speed ceiling at each stage k:
     double v_ref_k[N + 1];
     bool blocked_ahead = false;
+    double v_limit_k[N + 1]; // known line: what the corridor allows, the line's speeds are its own
     for (int k = 0; k <= N; ++k) {
       double sk = std::min(L_guide, k * v_nom * dt_val);
       double uk = sk / std::max(L_guide, 0.01);
 
-      if (use_corridor_flow) {
+      if (guided) {
+        if (!blocked_ahead && k >= GUIDE_FIRST_K &&
+            (!corridor_any_free[k] || raw_corridor_width[k] < 0.14))
+          blocked_ahead = true;
+      } else if (use_corridor_flow) {
         // Corridor-aware blockage: only latch blocked if the actual free
         // corridor disappears (< 14cm), NOT when raw Hermite centerline grazes
         // a corner/robot while a wide passable gap sits right beside it!
@@ -1573,10 +1677,22 @@ public:
         }
       }
 
-      double kappa_k =
-          std::max(kappa_turn, eval_hermite_curvature(uk, x0, y0, T0_x, T0_y,
-                                                      xg, yg, T1_x, T1_y));
-      double v_corner_k = std::sqrt(lat_limit_eff / std::max(kappa_k, 0.08));
+      double v_corner_k;
+      if (guided) {
+        const double s = k * v_nom * dt_val;
+        v_corner_k = line_point(s0 + s).v;
+        const double margin = guide_prm[GP_MARGIN_M];
+        const bool taken = k >= GUIDE_FIRST_K && s < guide_prm[GP_REACH_M] &&
+                           (d_min_bounds[k] > -margin || d_max_bounds[k] < margin);
+        v_limit_k[k] = blocked_ahead ? v_cruise_min
+                       : taken       ? v_corner_k * guide_prm[GP_BLOCKED_SPEED]
+                                     : 1e3;
+      } else {
+        double kappa_k =
+            std::max(kappa_turn, eval_hermite_curvature(uk, x0, y0, T0_x, T0_y,
+                                                        xg, yg, T1_x, T1_y));
+        v_corner_k = std::sqrt(lat_limit_eff / std::max(kappa_k, 0.08));
+      }
 
       // Smooth speed moderation in genuinely narrow overtaking corridors (< 0.48m)
       if (use_corridor_flow && narrow_corridor_v_gain > 0.0 &&
@@ -1587,7 +1703,7 @@ public:
         v_corner_k *= std::max(0.35, scale);
       }
 
-      if (blocked_ahead) {
+      if (blocked_ahead && !guided) {
         v_ref_k[k] = v_cruise_min;
       } else {
         v_ref_k[k] = std::min(v_cruise_max, std::max(v_cruise_min, v_corner_k));
@@ -1595,7 +1711,14 @@ public:
     }
 
     // Backward dynamic braking pass (kinematic reachability)
-    for (int k = N - 1; k >= 0; --k) {
+    if (guided) { // brake for what the corridor asks only: the line's speeds already brake for its corners
+      for (int k = N - 1; k >= 0; --k)
+        v_limit_k[k] = std::min(v_limit_k[k],
+                                std::sqrt(v_limit_k[k + 1] * v_limit_k[k + 1] + 2.0 * a_decel * v_nom * dt_val));
+      for (int k = 0; k <= N; ++k)
+        v_ref_k[k] = std::max(v_cruise_min, std::min(v_ref_k[k], v_limit_k[k]));
+    }
+    for (int k = N - 1; k >= 0 && !guided; --k) {
       double ds_step = v_nom * dt_val;
       double v_brake_limit =
           std::sqrt(v_ref_k[k + 1] * v_ref_k[k + 1] + 2.0 * a_decel * ds_step);
@@ -1605,7 +1728,7 @@ public:
     }
 
     // Method 3A: Predictive Curvature Braking Ceiling from IMU Track Flow
-    if (flow_confidence > 0.15 && flow_speed_blend > 1e-4 && flow_v_limit_mps < v_cruise_max) {
+    if (!guided && flow_confidence > 0.15 && flow_speed_blend > 1e-4 && flow_v_limit_mps < v_cruise_max) {
       double w_spd = std::max(0.0, std::min(1.0, flow_speed_blend * flow_confidence));
       double v_flow_cap = std::max(v_cruise_min, flow_v_limit_mps);
       for (int k = 0; k <= N; ++k) {
@@ -1651,9 +1774,17 @@ public:
 
     // Friction envelope limits
     double lat_accel_max = 0.95 * mu_friction * GRAVITY_G_CONST;
+    if (guided)
+      lat_accel_max = std::max(lat_accel_max, guide_prm[GP_GRIP]);
     double max_Fx = mu_friction * VEHICLE_MASS_CONST * GRAVITY_G_CONST;
     double c1 = MPC_FRICTION_OCTAGON_C1_CONST;
     double s_fx = 1.0 / std::max(max_Fx, 1e-3);
+
+    // The speed the car can have at each step: the grip limits on the steering must be for that,
+    // not for the line's speed while the car is still far below it
+    double v_can_k[N + 1];
+    for (int k = 0; k <= N; ++k)
+      v_can_k[k] = std::min(std::max(v_ref_k[k], v_bar - k * a_decel * dt_val), v_bar + 6.0 * k * dt_val);
 
     // Update Diamond entries in A_data
     for (int idx = 0; idx < NUM_DIAMOND_FX_ENTRIES; ++idx) {
@@ -1662,7 +1793,7 @@ public:
     }
     for (int idx = 0; idx < NUM_DIAMOND_DELTA_ENTRIES; ++idx) {
       const auto &e = A_DIAMOND_DELTA_ENTRIES[idx];
-      double vk_nom = std::max(v_ref_k[e.k], v_bar - e.k * a_decel * dt_val);
+      double vk_nom = guided ? v_can_k[e.k] : std::max(v_ref_k[e.k], v_bar - e.k * a_decel * dt_val);
       double s_fy_k = c1 * (vk_nom * vk_nom) /
                       std::max(0.10, lat_accel_max * WHEELBASE_CONST);
       A_data[e.p] = e.sy * s_fy_k;
@@ -1680,6 +1811,16 @@ public:
         ((flow_outer_setup_bias > 1e-4 && std::abs(flow_approach_setup) > 0.05) ||
          (flow_apex_bias > 1e-4 && std::abs(flow_kappa_near) > 0.25));
 
+    double p_saved[2 * 31];
+    if (guided) {
+      for (int k = 0; k <= N; ++k) {
+        p_saved[2 * k] = P_data[4 * k + 0];
+        p_saved[2 * k + 1] = P_data[4 * k + 1];
+        P_data[4 * k + 0] *= guide_prm[GP_CTE_GAIN];
+        P_data[4 * k + 1] *= guide_prm[GP_HEADING_GAIN];
+      }
+    }
+
     double center_const_offset = 0.0;
     for (int k = 0; k <= N; ++k) {
       int ix = k * nx;
@@ -1687,8 +1828,16 @@ public:
       double w_v_k = (vk_target < 2.2) ? (r_acc * 3.0) : r_acc;
       q_vec[ix + 3] += -w_v_k * vk_target;
       P_data[VX_P_INDICES[k]] = w_v_k;
-      if (k >= 1 && (center_bias > 0.0 || has_flow_lat ||
-                     (corner_outer_bias > 0.0 && turn_sev > 1e-4 && k <= 12))) {
+      if (guided) {
+        // Stay on the line, or as near to it as the free corridor allows
+        const double lo = d_min_bounds[k] + guide_prm[GP_MARGIN_M];
+        const double hi = d_max_bounds[k] - guide_prm[GP_MARGIN_M];
+        const double d_target_k = lo <= hi ? std::max(lo, std::min(hi, 0.0)) : 0.5 * (lo + hi);
+        const double p_d_k = P_data[4 * k + 0];
+        q_vec[ix + 1] += -p_d_k * d_target_k;
+        center_const_offset += 0.5 * p_d_k * d_target_k * d_target_k;
+      } else if (k >= 1 && (center_bias > 0.0 || has_flow_lat ||
+                            (corner_outer_bias > 0.0 && turn_sev > 1e-4 && k <= 12))) {
         double d_center_k = 0.5 * (d_min_bounds[k] + d_max_bounds[k]);
         double d_target_k = center_bias * d_center_k;
         if (corner_outer_bias > 0.0 && turn_sev > 1e-4 && k <= 12) {
@@ -1757,13 +1906,22 @@ public:
       e_psi_0 -= 2.0 * PI_CONST;
     while (e_psi_0 < -PI_CONST)
       e_psi_0 += 2.0 * PI_CONST;
-    double x_init[7] = {0.0, 0.0, e_psi_0, v_bar, 0.0, r_0, delta_0};
+    double x_init[7] = {0.0, e_y0, e_psi_0, v_bar, 0.0, r_0, delta_0};
     for (int i = 0; i < 7; ++i) {
       l_arr[i] = x_init[i];
       u_arr[i] = x_init[i];
     }
 
-    // Dynamics: l=0, u=0 (already 0)
+    // Dynamics: l=0, u=0 (already 0). Along the known line the reference turns under the car.
+    if (guided) {
+      for (int k = 0; k < N; ++k) {
+        const double turn = -line_point(s0 + (k + 0.5) * v_nom * dt_val).kappa *
+                            std::max(v_bar, 0.5) * dt_val;
+        const int row = 7 + k * nx;
+        l_arr[row + 2] = u_arr[row + 2] = turn;
+        l_arr[row + 1] = u_arr[row + 1] = 0.5 * dt_val * v_bar * turn;
+      }
+    }
 
     // Slack Corridor
     int row_corr = 7 + N * nx;
@@ -1792,7 +1950,7 @@ public:
     int row_trac = row_steer + N;
     for (int k = 1; k <= N; ++k) {
       int idx = k - 1;
-      double vk_nom = std::max(v_ref, v_bar - k * a_decel * dt_val);
+      double vk_nom = guided ? v_can_k[k] : std::max(v_ref, v_bar - k * a_decel * dt_val);
       double delta_k_max =
           std::max(8.0 * PI_CONST / 180.0,
                    std::min(MAX_STEERING_RAD_CONST,
@@ -1833,6 +1991,12 @@ public:
 
     // 5. Update OSQP problem data and solve
     load_shared_solver(P_data, q_vec, A_data, l_arr, u_arr);
+    if (guided) {
+      for (int k = 0; k <= N; ++k) {
+        P_data[4 * k + 0] = p_saved[2 * k];
+        P_data[4 * k + 1] = p_saved[2 * k + 1];
+      }
+    }
 
     // Load instance-specific warm start to prevent dual-solve
     // cross-contamination
@@ -1932,14 +2096,29 @@ public:
       double mpc_v_2 = solver.solution->x[2 * nx + 3];
       double mpc_delta_2 = solver.solution->x[2 * nx + 6];
 
-      run_shield_rollout_and_cascade(cmd_steer, cmd_speed, xg, v_bar, delta_0,
+      double side_x = xg; // the shield leans to this side when it evades
+      if (guided) {
+        // The line's speed, ahead of time like the motors need it, unless the corridor asks for less
+        const double lead = v_bar * guide_prm[GP_SPEED_LEAD_S];
+        const double v_now = line_point(s0 + lead).v;
+        const double v_next = line_point(s0 + lead + std::max(v_bar, 0.5) * 0.05).v;
+        const double acc = std::max(-7.0, std::min(7.0, (v_next - v_now) / 0.05));
+        double v_cmd = std::min(v_now + guide_prm[GP_SPEED_TAU_S] * acc, v_limit_k[0]);
+        const double lever = guide_prm[GP_WHEELBASE_M] + guide_prm[GP_UNDERSTEER] * v_bar * v_bar;
+        const double kappa = std::abs(std::tan(cmd_steer)) / lever;
+        v_cmd = std::min(v_cmd, std::sqrt(guide_prm[GP_LAT_ACCEL] / std::max(0.05, kappa)));
+        cmd_speed = std::max(v_cruise_min, std::min(v_cruise_max, v_cmd));
+        side_x = line_point(s0 + 1.0).x;
+      }
+
+      run_shield_rollout_and_cascade(cmd_steer, cmd_speed, side_x, v_bar, delta_0,
                                      true, mpc_x_2, mpc_y_2, mpc_psi_2, mpc_v_2,
                                      mpc_delta_2, x0, y0, psi0);
 
       // The ESP32 turns speed error into braking force as a_x = v_err / tau, so a
       // one-step target (v - a*dt) only asks for ~14% of the planned deceleration.
       // Shield evasions keep their own absolute speed targets.
-      if (is_braking && !shield_active) {
+      if (is_braking && !shield_active && !guided) {
         cmd_speed = std::max(
             v_cruise_min,
             std::min(cmd_speed, v_bar + (fx_0 / VEHICLE_MASS_CONST) * ESP32_SPEED_FF_TAU_S));
@@ -2249,6 +2428,13 @@ sl_mpc_plan_projected(void *handle, double xg, double yg, double theta_g,
                        steer_current, yaw_rate_current, out_cmd_steer_rad,
                        out_cmd_speed_mps, out_best_cost, out_osqp_iters,
                        out_status_code, x0, y0, psi0);
+}
+
+SL_MPC_API void sl_mpc_set_guide(void *handle, int n, const double *x,
+                                 const double *y, const double *kappa,
+                                 const double *v, const double *params) {
+  if (handle)
+    static_cast<CurvilinearSLMPCNative *>(handle)->set_guide(n, x, y, kappa, v, params);
 }
 
 SL_MPC_API void sl_mpc_set_unknown_velocity(void *handle, double vx, double vy) {
