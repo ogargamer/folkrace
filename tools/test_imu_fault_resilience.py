@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""
+Focused regression tests for ESP32_Main IMU fault resilience (session_20261214_220401.flog, f#138..668):
+  1. Reproduces frozen BNO08x impact reading (a_fwd=-10.76 m/s^2, gyro_z=-0.187 rad/s) in sensor fusion
+     and verifies wheel-only odometry fallback when imu_valid=False (stale > 50 ms).
+  2. Verifies end-to-end fusion + ElectronicDifferential4WD recovery for target_v=+1.19 and target_v=0.0
+     with frozen IMU and biased v_curr=-0.74.
+  3. Verifies C++ firmware invariants: non-blocking BNO08xIMU::update() (no delay(), INT-gated SPI sends,
+     hardware RST state machine), FLAG_IMU_ONLINE freshness gating, and C++/Python ABS guard parity.
+"""
+
+import math
+import os
+import re
+import sys
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PLANNER_DIR = os.path.join(REPO_ROOT, "5_webots", "simulation", "my_project", "controllers", "tof_path_planner")
+for p in (REPO_ROOT, PLANNER_DIR):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from brain.planner_config import (
+    WHEEL_RADIUS,
+    TRACK_REAR,
+    TRACK_FRONT,
+    WHEELBASE,
+    MOTOR_DIR,
+)
+from electronic_diff_4wd import ElectronicDifferential4WD
+
+WHEEL_BIT_FL = 1 << 0
+WHEEL_BIT_FR = 1 << 1
+WHEEL_BIT_RL = 1 << 2
+WHEEL_BIT_RR = 1 << 3
+WHEEL_MASK_ALL = WHEEL_BIT_FL | WHEEL_BIT_FR | WHEEL_BIT_RL | WHEEL_BIT_RR
+
+
+class IMUEncoderFusionMirror:
+    """1:1 mirror of 3_esp32/ESP32_Main/src/sensor_fusion.cpp (including imu_valid fallback)."""
+
+    def __init__(
+        self,
+        wheel_radius=WHEEL_RADIUS,
+        track_rear=TRACK_REAR,
+        track_front=TRACK_FRONT,
+        wheelbase=WHEELBASE,
+        motor_dir=MOTOR_DIR,
+        dt=0.0025,
+    ):
+        self.R_w = wheel_radius
+        self.W_r = track_rear
+        self.W_f = track_front
+        self.L = wheelbase
+        self.motor_dir = motor_dir
+        self.dt = dt
+        self.reset()
+
+    def reset(self):
+        self.v_est = 0.0
+        self.yaw_est = 0.0
+        self.total_distance_m = 0.0
+        self.slip_ratio = 0.0
+
+    def update(
+        self,
+        fl_rpm,
+        fr_rpm,
+        rl_rpm,
+        rr_rpm,
+        gyro_z_rad_s,
+        accel_fwd_m_s2,
+        steer_rad,
+        dt=None,
+        front_vtrq_avg=0.0,
+        rear_vtrq_avg=0.0,
+        wheel_health_mask=WHEEL_MASK_ALL,
+        imu_valid=True,
+    ):
+        step_dt = dt if (dt is not None and dt > 0.0) else self.dt
+        use_imu = bool(imu_valid) and math.isfinite(gyro_z_rad_s) and math.isfinite(accel_fwd_m_s2)
+
+        fl_ok = (wheel_health_mask & WHEEL_BIT_FL) != 0
+        fr_ok = (wheel_health_mask & WHEEL_BIT_FR) != 0
+        rl_ok = (wheel_health_mask & WHEEL_BIT_RL) != 0
+        rr_ok = (wheel_health_mask & WHEEL_BIT_RR) != 0
+        has_front = fl_ok or fr_ok
+        has_rear = rl_ok or rr_ok
+
+        rpm_to_mps = (2.0 * math.pi / 60.0) * self.R_w * self.motor_dir
+        v_fl = fl_rpm * rpm_to_mps
+        v_fr = fr_rpm * rpm_to_mps
+        v_rl = rl_rpm * rpm_to_mps
+        v_rr = rr_rpm * rpm_to_mps
+
+        cos_steer = math.cos(steer_rad)
+        v_fl_proj = v_fl * cos_steer
+        v_fr_proj = v_fr * cos_steer
+
+        if rl_ok and rr_ok:
+            v_rear_avg = 0.5 * (v_rl + v_rr)
+        elif rl_ok:
+            v_rear_avg = v_rl
+        elif rr_ok:
+            v_rear_avg = v_rr
+        else:
+            v_rear_avg = 0.0
+
+        if fl_ok and fr_ok:
+            v_front_avg = 0.5 * (v_fl_proj + v_fr_proj)
+        elif fl_ok:
+            v_front_avg = v_fl_proj
+        elif fr_ok:
+            v_front_avg = v_fr_proj
+        else:
+            v_front_avg = 0.0
+
+        if not has_rear and has_front:
+            v_rear_avg = v_front_avg
+        if not has_front and has_rear:
+            v_front_avg = v_rear_avg
+
+        v_kin_base = v_rear_avg if has_rear else v_front_avg
+        eff_gyro_z = gyro_z_rad_s if use_imu else ((v_kin_base * math.tan(steer_rad)) / max(0.05, self.L))
+
+        w = []
+        if rl_ok:
+            w.append(v_rl + 0.5 * self.W_r * eff_gyro_z)
+        if rr_ok:
+            w.append(v_rr - 0.5 * self.W_r * eff_gyro_z)
+        if fl_ok:
+            w.append(v_fl_proj + 0.5 * self.W_f * eff_gyro_z)
+        if fr_ok:
+            w.append(v_fr_proj - 0.5 * self.W_f * eff_gyro_z)
+        w.sort()
+        n = len(w)
+
+        if has_front and has_rear:
+            v_trq_avg = 0.5 * (front_vtrq_avg + rear_vtrq_avg)
+        elif has_front:
+            v_trq_avg = front_vtrq_avg
+        elif has_rear:
+            v_trq_avg = rear_vtrq_avg
+        else:
+            v_trq_avg = 0.0
+
+        if n == 4:
+            if v_trq_avg > 0.35:
+                v_wheel_ref = w[1]
+            elif v_trq_avg < -0.35:
+                v_wheel_ref = w[2]
+            else:
+                v_wheel_ref = 0.5 * (w[1] + w[2])
+        elif n == 3:
+            if v_trq_avg > 0.35:
+                v_wheel_ref = w[1] if (abs(w[1]) > 0.30 and abs(w[0]) < 0.05) else w[0]
+            elif v_trq_avg < -0.35:
+                v_wheel_ref = w[2] if (abs(w[2] - w[1]) < 1.50) else w[1]
+            else:
+                v_wheel_ref = w[1]
+        elif n == 2:
+            if v_trq_avg > 0.35:
+                v_wheel_ref = w[1] if (abs(w[1]) > 0.30 and abs(w[0]) < 0.05) else w[0]
+            elif v_trq_avg < -0.35:
+                v_wheel_ref = w[1] if (abs(w[1] - w[0]) < 1.50) else w[0]
+            else:
+                v_wheel_ref = 0.5 * (w[0] + w[1])
+        elif n == 1:
+            v_wheel_ref = w[0]
+        else:
+            v_wheel_ref = self.v_est
+
+        diff_error = 0.0
+        if use_imu:
+            if rl_ok and rr_ok:
+                diff_error = abs((v_rr - v_rl) / max(0.01, self.W_r) - gyro_z_rad_s)
+            elif fl_ok and fr_ok:
+                diff_error = abs((v_fr_proj - v_fl_proj) / max(0.01, self.W_f) - gyro_z_rad_s)
+        axle_discrepancy = abs(v_front_avg - v_rear_avg) if (has_front and has_rear) else 0.0
+        accel_mismatch = 0.0
+        if use_imu:
+            wheel_accel = (v_wheel_ref - self.v_est) / max(1e-4, step_dt)
+            accel_mismatch = abs(wheel_accel - accel_fwd_m_s2)
+
+        slip_indicator = min(
+            1.0,
+            (diff_error / 4.0) * 0.40
+            + (axle_discrepancy / 0.50) * 0.35
+            + (accel_mismatch / 8.0) * 0.25,
+        )
+        self.slip_ratio = slip_indicator
+
+        if has_front and has_rear:
+            min_axle_vtrq = min(abs(front_vtrq_avg), abs(rear_vtrq_avg))
+            max_axle_vtrq = max(abs(front_vtrq_avg), abs(rear_vtrq_avg))
+        elif has_front:
+            min_axle_vtrq = max_axle_vtrq = abs(front_vtrq_avg)
+        elif has_rear:
+            min_axle_vtrq = max_axle_vtrq = abs(rear_vtrq_avg)
+        else:
+            min_axle_vtrq = max_axle_vtrq = 0.0
+
+        trq_t = min(1.0, max(0.0, (min_axle_vtrq - 0.80) / (2.20 - 0.80)))
+        beta_trq = 0.20 - trq_t * (0.20 - 0.035)
+        beta_slip = 0.20 - 0.165 * slip_indicator
+        beta = min(beta_trq, beta_slip)
+
+        if not use_imu:
+            if n == 0 or (abs(v_wheel_ref) < 0.02 and max_axle_vtrq < 0.50):
+                self.v_est = 0.0
+            else:
+                self.v_est = v_wheel_ref
+        else:
+            is_crash_impact = abs(v_wheel_ref) < 0.20 and abs(accel_fwd_m_s2) > 20.0
+            if abs(v_wheel_ref) < 0.02 and abs(accel_fwd_m_s2) < 0.20 and max_axle_vtrq < 0.50:
+                self.v_est = 0.0
+            elif is_crash_impact:
+                self.v_est = 0.0
+            else:
+                v_pred = self.v_est + accel_fwd_m_s2 * step_dt
+                v_pred_clamped = min(v_wheel_ref + 1.50, max(v_wheel_ref - 1.50, v_pred))
+                self.v_est = (1.0 - beta) * v_pred_clamped + beta * v_wheel_ref
+
+        self.total_distance_m += self.v_est * step_dt
+        self.yaw_est += eff_gyro_z * step_dt
+        return {
+            "v_est": self.v_est,
+            "v_wheels": v_wheel_ref,
+            "slip_ratio": slip_indicator,
+            "slip_accel_mismatch": accel_mismatch,
+            "yaw_rate": eff_gyro_z,
+        }
+
+
+def test_fusion_reproduces_bug_when_stale_undetected_and_recovers_with_imu_valid_false():
+    """Reproduces stationary v_est -> -0.742 m/s under frozen a_fwd=-10.76 and verifies wheel-only fallback."""
+    # First confirm the exact flight-log failure signature if imu_valid were erroneously left True
+    f_bug = IMUEncoderFusionMirror()
+    for _ in range(400):
+        out_bug = f_bug.update(0.0, 0.0, 0.0, 0.0, -0.187, -10.76, 0.0, dt=0.0025, imu_valid=True)
+    assert abs(out_bug["v_est"] - (-0.742)) < 0.02, f"Expected flight-log -0.742 m/s drift, got {out_bug['v_est']:.3f}"
+    assert out_bug["slip_ratio"] >= 0.99, f"Expected pinned slip_ratio=1.0, got {out_bug['slip_ratio']:.3f}"
+
+    # Now switch imu_valid=False (50 ms staleness detected): v_est must snap cleanly to 0.0 m/s
+    out_rec = f_bug.update(0.0, 0.0, 0.0, 0.0, -0.187, -10.76, 0.0, dt=0.0025, imu_valid=False)
+    assert out_rec["v_est"] == 0.0, f"Wheel-only fallback failed to zero stationary v_est: {out_rec['v_est']:.3f}"
+    assert out_rec["slip_ratio"] == 0.0, f"Stale IMU accel must not inflate slip_ratio: {out_rec['slip_ratio']:.3f}"
+    assert out_rec["slip_accel_mismatch"] == 0.0
+
+    # Wheel-only odometry while driving forward at 1.2 m/s with IMU still offline
+    mps_to_rpm = 60.0 / (2.0 * math.pi * WHEEL_RADIUS * MOTOR_DIR)
+    rpm_12 = 1.2 * mps_to_rpm
+    out_drive = f_bug.update(rpm_12, rpm_12, rpm_12, rpm_12, -0.187, -10.76, 0.0, dt=0.0025, imu_valid=False)
+    assert abs(out_drive["v_est"] - 1.2) < 1e-3, f"Expected wheel-only v_est=1.2 m/s, got {out_drive['v_est']:.3f}"
+
+
+def test_end_to_end_impact_freeze_and_recovery_sequence():
+    """Simulates f#138..668: impact freeze -> 50 ms staleness -> target_v=+1.19 launch -> target_v=0.0 stop."""
+    fusion = IMUEncoderFusionMirror()
+    ediff = ElectronicDifferential4WD()
+    dt = 0.0025  # 400 Hz
+    mps_to_rpm = 60.0 / (2.0 * math.pi * WHEEL_RADIUS * MOTOR_DIR)
+
+    # Phase 1: 50 ms (20 ticks) after impact before staleness trips (frozen a_fwd=-10.76, wheels stopped)
+    v_est = 0.0
+    for _ in range(20):
+        diff = ediff.update(
+            target_v=1.19, target_steer_rad=0.15,
+            gyro_z_rad_s=-0.187, dt=dt, mu=0.95,
+            v_curr=v_est, accel_fwd=-10.76, imu_valid=True,
+        )
+        f_out = fusion.update(0.0, 0.0, 0.0, 0.0, -0.187, -10.76, diff["steer_rad"], dt=dt, imu_valid=True)
+        v_est = f_out["v_est"]
+    # Even during the 50 ms pre-staleness transient, forward launch must NOT be pinned at 0
+    assert diff["rate_limited_v"] > 0.25, f"Trapped during 50 ms pre-staleness transient: {diff['rate_limited_v']:.3f}"
+
+    # Phase 2: Staleness > 50 ms -> imu_valid=False, frozen IMU values zeroed, planner commands +1.19 m/s
+    sim_v = 0.0
+    for _ in range(120):
+        rpm = sim_v * mps_to_rpm
+        f_out = fusion.update(rpm, rpm, rpm, rpm, 0.0, 0.0, ediff.current_steer_rad, dt=dt, imu_valid=False)
+        v_est = f_out["v_est"]
+        diff = ediff.update(
+            target_v=1.19, target_steer_rad=0.15,
+            gyro_z_rad_s=math.nan, dt=dt, mu=0.95,
+            v_curr=v_est, accel_fwd=math.nan, imu_valid=False,
+        )
+        # Simple vehicle acceleration response to positive commanded wheel speed
+        sim_v += max(-8.0, min(6.0, (diff["rate_limited_v"] - sim_v) * 6.0)) * dt
+    assert sim_v > 0.80, f"Robot failed to accelerate forward with IMU offline: sim_v={sim_v:.3f}"
+    assert diff["delta_gyro_rad"] == 0.0 and diff["delta_omega_tv"] == 0.0
+
+    # Phase 3: Planner commands BRAKING/STOPPED (target_v=0.0) while wheels come to a stop
+    for _ in range(160):
+        sim_v = max(0.0, sim_v - 6.0 * dt)
+        rpm = sim_v * mps_to_rpm
+        f_out = fusion.update(rpm, rpm, rpm, rpm, 0.0, 0.0, ediff.current_steer_rad, dt=dt, imu_valid=False)
+        diff = ediff.update(
+            target_v=0.0, target_steer_rad=0.15,
+            gyro_z_rad_s=math.nan, dt=dt, mu=0.95,
+            v_curr=f_out["v_est"], accel_fwd=math.nan, imu_valid=False,
+        )
+    assert diff["rate_limited_v"] == 0.0
+    assert diff["omega_FL"] == 0.0 and diff["omega_FR"] == 0.0
+    assert diff["omega_RL"] == 0.0 and diff["omega_RR"] == 0.0
+
+
+def test_firmware_nonblocking_and_staleness_invariants():
+    """Verify ESP32_Main C++ source retains non-blocking IMU recovery, freshness checks, and ABS guard."""
+    imu_cpp = open(os.path.join(REPO_ROOT, "3_esp32", "ESP32_Main", "src", "imu_bno08x.cpp"), encoding="utf-8").read()
+    main_cpp = open(os.path.join(REPO_ROOT, "3_esp32", "ESP32_Main", "src", "main.cpp"), encoding="utf-8").read()
+    ediff_cpp = open(os.path.join(REPO_ROOT, "3_esp32", "ESP32_Main", "src", "electronic_diff.cpp"), encoding="utf-8").read()
+
+    # 1. Zero blocking delay() inside BNO08xIMU::update(), stepRecovery(), or handleSerialCommand()
+    for fn_name in ("BNO08xIMU::stepRecovery", "BNO08xIMU::update", "BNO08xIMU::handleSerialCommand"):
+        m = re.search(rf"{re.escape(fn_name)}\s*\([^)]*\)\s*\{{", imu_cpp)
+        assert m, f"Could not find {fn_name} in imu_bno08x.cpp"
+        # Walk balanced braces to extract full function body
+        depth = 0
+        body_start = m.end() - 1
+        idx = body_start
+        while idx < len(imu_cpp):
+            if imu_cpp[idx] == "{":
+                depth += 1
+            elif imu_cpp[idx] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            idx += 1
+        body = imu_cpp[body_start:idx + 1]
+        code_only = re.sub(r"//[^\n]*|/\*.*?\*/", "", body, flags=re.S)
+        assert "delay(" not in code_only, f"Blocking delay() found inside {fn_name}!"
+        assert "softReset(" not in code_only, f"Blocking softReset() found inside {fn_name}!"
+
+    # 2. INT-gated SPI send + hardware RST recovery state machine present
+    assert "trySendFeatureReportRateUs" in imu_cpp
+    assert "digitalRead(int_pin_) != LOW" in imu_cpp
+    assert "RECOVERY_RST_LOW" in imu_cpp and "RECOVERY_WAIT_BOOT" in imu_cpp
+    assert "kUpdateTimeBudgetUs" in imu_cpp
+
+    # 3. main.cpp gates FLAG_IMU_ONLINE on isFresh(), zeroes stale fields, and passes imu_valid
+    assert "s_imu.isFresh()" in main_cpp
+    assert "imu_online ? FLAG_IMU_ONLINE : 0" in main_cpp
+    assert "inputs.imu_valid" in main_cpp
+    assert "wheel_mask, imu_valid" in main_cpp
+    assert "ediff_gyro_z = imu_valid ? gyro_z : NAN" in main_cpp
+
+    # 4. electronic_diff.cpp guards ABS floor/ceiling to same-sign deceleration
+    assert "prev_v > 0.0f && effective_target_v < v_curr && effective_target_v >= 0.0f" in ediff_cpp
+    assert "prev_v < 0.0f && effective_target_v > v_curr && effective_target_v < 0.0f" in ediff_cpp
+
+
+def main():
+    tests = [
+        test_fusion_reproduces_bug_when_stale_undetected_and_recovers_with_imu_valid_false,
+        test_end_to_end_impact_freeze_and_recovery_sequence,
+        test_firmware_nonblocking_and_staleness_invariants,
+    ]
+    for fn in tests:
+        fn()
+        print(f"PASS {fn.__name__}")
+    print(f"\nAll {len(tests)} IMU fault resilience tests passed.")
+
+
+if __name__ == "__main__":
+    main()

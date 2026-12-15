@@ -207,6 +207,128 @@ def test_smart_abs_layer2_reactive_torque_relief():
     assert abs(lock["vtrq_min_RR"] - norm["vtrq_min_RR"]) < 1e-4
 
 
+def test_biased_negative_vcurr_forward_launch_not_trapped():
+    """Frozen-IMU biased v_curr=-0.74 with target_v=+1.19 must NOT trap rate_limited_v at 0 or -0.30."""
+    # Case 1: Starting from standstill (rate_limited_speed == 0.0)
+    ed = ElectronicDifferential4WD()
+    out = _run_steady(
+        ed, steps=80,
+        target_v=1.19, target_steer_rad=0.0,
+        gyro_z_rad_s=-0.187, dt=1.0 / 400.0, mu=0.95,
+        v_curr=-0.74, accel_fwd=-10.76,
+    )
+    assert out["rate_limited_v"] > 0.35, (
+        f"Forward launch trapped by negative v_curr=-0.74: rate_limited_v={out['rate_limited_v']:.3f}"
+    )
+    for w in ("v_FL", "v_FR", "v_RL", "v_RR"):
+        assert out[w] > 0.35, f"Wheel {w} not commanding forward launch: {out[w]:.3f}"
+
+    # Case 2: Starting from negative rate_limited_speed (-0.31 m/s) and commanding forward (+1.19)
+    ed_rev = ElectronicDifferential4WD()
+    ed_rev.rate_limited_speed = -0.31
+    out_rev = _run_steady(
+        ed_rev, steps=120,
+        target_v=1.19, target_steer_rad=0.0,
+        gyro_z_rad_s=-0.187, dt=1.0 / 400.0, mu=0.95,
+        v_curr=-0.74, accel_fwd=-10.76,
+    )
+    assert out_rev["rate_limited_v"] > 0.35, (
+        f"Forward recovery from -0.31 trapped by negative v_curr=-0.74: rate_limited_v={out_rev['rate_limited_v']:.3f}"
+    )
+
+    # Case 3: Symmetric opposite-sign case (v_curr=+0.74, target_v=-1.19 from standstill)
+    ed_sym = ElectronicDifferential4WD()
+    out_sym = _run_steady(
+        ed_sym, steps=80,
+        target_v=-1.19, target_steer_rad=0.0,
+        gyro_z_rad_s=0.0, dt=1.0 / 400.0, mu=0.95,
+        v_curr=0.74, accel_fwd=10.76,
+    )
+    assert out_sym["rate_limited_v"] < -0.35, (
+        f"Reverse launch trapped by positive v_curr=+0.74: rate_limited_v={out_sym['rate_limited_v']:.3f}"
+    )
+
+
+def test_biased_negative_vcurr_standstill_braking_no_negative_rpm():
+    """During standstill braking (target_v=0.0) with biased v_curr=-0.74, wheels must stop at 0 RPM."""
+    # Case 1: Starting from standstill with non-zero steer and frozen gyro_z=-0.187 (no RL=+38/RR=-38 TV spin)
+    ed_zero = ElectronicDifferential4WD()
+    out_zero = _run_steady(
+        ed_zero, steps=60,
+        target_v=0.0, target_steer_rad=0.25,
+        gyro_z_rad_s=-0.187, dt=1.0 / 400.0, mu=0.95,
+        v_curr=-0.74, accel_fwd=-10.76,
+    )
+    assert abs(out_zero["rate_limited_v"]) < 1e-6, f"Expected 0.0 m/s, got {out_zero['rate_limited_v']:.3f}"
+    assert out_zero["delta_omega_tv"] == 0.0, f"Rear TV must not fire at standstill: {out_zero['delta_omega_tv']:.3f}"
+    for w in ("omega_FL", "omega_FR", "omega_RL", "omega_RR"):
+        assert out_zero[w] == 0.0, f"Expected zero {w} at standstill, got {out_zero[w]:.3f}"
+
+    # Case 2: Previously reversing at -0.31 m/s, now BRAKING/STOPPED (target_v=0.0) with biased v_curr=-0.74
+    ed_hold = ElectronicDifferential4WD()
+    ed_hold.rate_limited_speed = -0.31
+    out_hold = _run_steady(
+        ed_hold, steps=80,
+        target_v=0.0, target_steer_rad=0.0,
+        gyro_z_rad_s=-0.187, dt=1.0 / 400.0, mu=0.95,
+        v_curr=-0.74, accel_fwd=-10.76,
+    )
+    assert abs(out_hold["rate_limited_v"]) < 1e-6, (
+        f"Standstill braking pinned negative by abs_ceil: rate_limited_v={out_hold['rate_limited_v']:.3f}"
+    )
+    for w in ("omega_FL", "omega_FR", "omega_RL", "omega_RR"):
+        assert out_hold[w] == 0.0, f"Negative RPM forced during standstill braking: {w}={out_hold[w]:.3f}"
+
+
+def test_imu_stale_disables_gyro_assist_and_rear_tv():
+    """When IMU is stale (imu_valid=False or NaN gyro_z), gyro assist, Rear TV, and false US cutoff disable cleanly."""
+    # First excite gyro countersteer and Rear TV with valid IMU
+    ed = ElectronicDifferential4WD()
+    active = _run_steady(
+        ed, steps=40,
+        target_v=2.0, target_steer_rad=math.radians(15.0),
+        gyro_z_rad_s=5.0, dt=1.0 / 400.0, mu=0.95,
+        v_curr=2.0, accel_fwd=0.0, imu_valid=True,
+    )
+    assert abs(active["delta_gyro_rad"]) > 0.05, "Expected active gyro countersteer before IMU fault"
+    assert abs(active["delta_omega_tv"]) > 0.5, "Expected active Rear TV before IMU fault"
+
+    # Now IMU goes stale (both via imu_valid=False and via NaN gyro_z matching ESP32 C++ path)
+    stale = _run_steady(
+        ed, steps=60,
+        target_v=2.0, target_steer_rad=math.radians(15.0),
+        gyro_z_rad_s=-0.187, dt=1.0 / 400.0, mu=0.95,
+        v_curr=2.0, accel_fwd=-10.76, imu_valid=False,
+    )
+    # Compare against falsely treating zeroed gyro_z=0 as valid (which triggers false understeer cutoff)
+    ed_fake_us = ElectronicDifferential4WD()
+    fake_us = _run_steady(
+        ed_fake_us, steps=60,
+        target_v=2.0, target_steer_rad=math.radians(15.0),
+        gyro_z_rad_s=0.0, dt=1.0 / 400.0, mu=0.95,
+        v_curr=2.0, accel_fwd=0.0, imu_valid=True,
+    )
+    assert abs(stale["delta_gyro_rad"]) < 1e-5, f"Gyro assist should unwind to 0 when IMU stale, got {stale['delta_gyro_rad']}"
+    assert stale["delta_omega_tv"] == 0.0 and stale["delta_vtrq_tv"] == 0.0, "Rear TV must disable when IMU stale"
+    assert stale["slip_state"] == "NORMAL", f"Must not falsely latch understeer/oversteer when IMU stale: {stale['slip_state']}"
+    assert stale["vtrq_max_FR"] > fake_us["vtrq_max_FR"] * 2.0, (
+        f"Front drive should not suffer false US cutoff when IMU stale: stale={stale['vtrq_max_FR']:.2f}V vs fake_us={fake_us['vtrq_max_FR']:.2f}V"
+    )
+
+    # NaN gyro_z path (exact C++ convention)
+    ed_nan = ElectronicDifferential4WD()
+    out_nan = _run_steady(
+        ed_nan, steps=40,
+        target_v=2.0, target_steer_rad=math.radians(20.0),
+        gyro_z_rad_s=math.nan, dt=1.0 / 400.0, mu=0.95,
+        v_curr=2.0, accel_fwd=math.nan,
+    )
+    assert out_nan["delta_gyro_rad"] == 0.0
+    assert out_nan["delta_omega_tv"] == 0.0
+    assert out_nan["slip_state"] == "NORMAL"
+    assert math.isfinite(out_nan["v_FL"]) and math.isfinite(out_nan["vtrq_max_FR"])
+
+
 def main():
     tests = [
         test_kamm_lateral_load_vs_steer_angle,
@@ -215,6 +337,9 @@ def main():
         test_front_lr_lateral_load_split,
         test_smart_abs_layer1_preventive_slip_floor,
         test_smart_abs_layer2_reactive_torque_relief,
+        test_biased_negative_vcurr_forward_launch_not_trapped,
+        test_biased_negative_vcurr_standstill_braking_no_negative_rpm,
+        test_imu_stale_disables_gyro_assist_and_rear_tv,
     ]
     for fn in tests:
         fn()

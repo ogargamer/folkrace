@@ -34,6 +34,7 @@ struct SharedSensorInputs {
   bool override_active;       // Manual override flag
   bool fake_data_mode;        // Synthetic benchmark mode
   bool raw_servo_mode;        // Servo driven by raw PRAW pulses (steering calibration)
+  bool imu_valid;             // True only when IMU reports are fresh (within 50 ms)
 };
 
 struct SharedControlOutputs {
@@ -467,12 +468,14 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     uint32_t gyro_seq = 0;
     uint64_t gyro_ts_us = 0;
     float accel_fwd;
+    bool imu_valid = false;
     float fl_rpm, fr_rpm, rl_rpm, rr_rpm;
 
     if (inputs.fake_data_mode) {
       // -----------------------------------------------------------------
       // SYNTHETIC BENCHMARK SIGNAL GENERATOR (Fake Data Mode)
       // -----------------------------------------------------------------
+      imu_valid = true;
       float t_sec = (float)cycle_counter * CONTROL_LOOP_DT_S;
       target_v = 1.5f + 3.0f * sinf(t_sec * 0.5f);
       target_steer = 0.45f * sinf(t_sec * 1.2f);
@@ -496,10 +499,16 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       target_v = inputs.override_active ? inputs.target_v : 0.0f;
       target_steer =
           inputs.override_active ? inputs.target_steer_rad : 0.0f;
-      gyro_z = inputs.gyro_z;
-      gyro_seq = inputs.gyro_seq;
-      gyro_ts_us = inputs.gyro_timestamp_us;
-      accel_fwd = inputs.accel_fwd;
+      imu_valid = inputs.imu_valid;
+      if (imu_valid && inputs.gyro_timestamp_us > 0ULL &&
+          (uint64_t)now_us > inputs.gyro_timestamp_us &&
+          (((uint64_t)now_us - inputs.gyro_timestamp_us) > BNO08xIMU::DEFAULT_STALE_TIMEOUT_US)) {
+        imu_valid = false;
+      }
+      gyro_z = imu_valid ? inputs.gyro_z : 0.0f;
+      gyro_seq = imu_valid ? inputs.gyro_seq : 0U;
+      gyro_ts_us = imu_valid ? inputs.gyro_timestamp_us : 0ULL;
+      accel_fwd = imu_valid ? inputs.accel_fwd : 0.0f;
       fl_rpm = s_stm32Link.getFL_RPM(); // mapped + signed (+ = chassis forward)
       fr_rpm = s_stm32Link.getFR_RPM();
       rl_rpm = s_stm32Link.getRL_RPM();
@@ -512,12 +521,13 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       constexpr float kRampSpeedLimitMps = 3.0f;  // Backstop: BRIDGE_SPEED_LIMIT_MPS in planner_config.py (the Pi holds the lower incline limit)
       constexpr float kPitchLpfTauS      = 0.050f;
       constexpr float kPitchAlpha = CONTROL_LOOP_DT_S / (kPitchLpfTauS + CONTROL_LOOP_DT_S);
+      const float pitch_in_deg = imu_valid ? inputs.pitch_deg : 0.0f;
 
       if (!s_pitch_filt_init) {
-        s_pitch_filt_deg = inputs.pitch_deg;
+        s_pitch_filt_deg = pitch_in_deg;
         s_pitch_filt_init = true;
       } else {
-        s_pitch_filt_deg += kPitchAlpha * (inputs.pitch_deg - s_pitch_filt_deg);
+        s_pitch_filt_deg += kPitchAlpha * (pitch_in_deg - s_pitch_filt_deg);
       }
 
       float abs_pitch_deg = fabsf(s_pitch_filt_deg);
@@ -685,10 +695,12 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       rl_rpm * kRpmToWheelMps,
       rr_rpm * kRpmToWheelMps
     };
+    const float ediff_gyro_z = imu_valid ? gyro_z : NAN;
+    const float ediff_accel_fwd = imu_valid ? accel_fwd : NAN;
     ElectronicDiffOutputs diff =
-        s_ediff.update(target_v, target_steer, gyro_z, CONTROL_LOOP_DT_S,
+        s_ediff.update(target_v, target_steer, ediff_gyro_z, CONTROL_LOOP_DT_S,
                        s_road_mu.load(std::memory_order_relaxed), s_last_v_est,
-                       gyro_seq, gyro_ts_us, wheel_mask, accel_fwd, wheel_v_act);
+                       gyro_seq, gyro_ts_us, wheel_mask, ediff_accel_fwd, wheel_v_act);
 
     // 4. Command Single Steering Servo on LEDC PWM (GPIO 21 @ 333 Hz)
     float servo_pulse_cmd =
@@ -704,7 +716,7 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     FusionOutputs fusion =
         s_fusion.update(fl_rpm, fr_rpm, rl_rpm, rr_rpm, gyro_z, accel_fwd,
                         diff.steer_rad, CONTROL_LOOP_DT_S, front_vtrq_avg,
-                        rear_vtrq_avg, wheel_mask);
+                        rear_vtrq_avg, wheel_mask, imu_valid);
     s_last_v_est = fusion.v_est;
 
     // 6. Measure Compute Latency (Cycles -> Microseconds @ 240 MHz)
@@ -1638,7 +1650,9 @@ static void ioTask(void *pvParameters) {
     inputs.raw_servo_mode = s_manual_servo_direct && s_manual_servo_raw_abs;
 
     if (!s_fake_data_active) {
-      if (s_imu.isInitialized()) {
+      const bool imu_fresh = s_imu.isFresh();
+      inputs.imu_valid = imu_fresh;
+      if (imu_fresh) {
         const auto &imu_data = s_imu.getData();
         inputs.gyro_z = imu_data.gyro_z;
         inputs.gyro_seq = imu_data.gyro_seq;
@@ -1658,6 +1672,8 @@ static void ioTask(void *pvParameters) {
         inputs.pitch_deg = 0.0f;
         inputs.yaw_deg = 0.0f;
       }
+    } else {
+      inputs.imu_valid = true;
     }
 
     inputs.fl_rpm = s_stm32Link.getFL_RPM(); // mapped + signed (+ = chassis forward)
@@ -1686,12 +1702,14 @@ static void ioTask(void *pvParameters) {
       pkt.seq = s_telem_seq++;
       pkt.timestamp_us = (uint32_t)esp_timer_get_time();
 
-      pkt.yaw_deg_x10 = (int16_t)(in.yaw_deg * 10.0f);
-      pkt.pitch_deg_x10 = (int16_t)(in.pitch_deg * 10.0f);
-      pkt.roll_deg_x10 = (int16_t)(in.roll_deg * 10.0f);
-      pkt.gyro_z_mrad_s = (int16_t)(in.gyro_z * 1000.0f);
-      pkt.accel_fwd_cm_s2 = (int16_t)(in.accel_fwd * 100.0f);
-      pkt.accel_lat_cm_s2 = (int16_t)(in.accel_lat * 100.0f);
+      const bool imu_online = s_fake_data_active ? s_imu.isInitialized() : s_imu.isFresh();
+      const bool imu_telem_valid = s_fake_data_active || (imu_online && in.imu_valid);
+      pkt.yaw_deg_x10 = imu_telem_valid ? (int16_t)(in.yaw_deg * 10.0f) : 0;
+      pkt.pitch_deg_x10 = imu_telem_valid ? (int16_t)(in.pitch_deg * 10.0f) : 0;
+      pkt.roll_deg_x10 = imu_telem_valid ? (int16_t)(in.roll_deg * 10.0f) : 0;
+      pkt.gyro_z_mrad_s = imu_telem_valid ? (int16_t)(in.gyro_z * 1000.0f) : 0;
+      pkt.accel_fwd_cm_s2 = imu_telem_valid ? (int16_t)(in.accel_fwd * 100.0f) : 0;
+      pkt.accel_lat_cm_s2 = imu_telem_valid ? (int16_t)(in.accel_lat * 100.0f) : 0;
 
       pkt.steer_cmd_deg_x10 = (int16_t)(c.driver_steer_deg * 10.0f);
       pkt.steer_act_deg_x10 = (int16_t)(c.steer_deg * 10.0f);
@@ -1713,7 +1731,7 @@ static void ioTask(void *pvParameters) {
       pkt.flags =
           (in.override_active ? FLAG_OVERRIDE_ACTIVE : 0) |
           (s_fake_data_active ? FLAG_BENCH_FAKE_DATA : 0) |
-          (s_imu.isInitialized() ? FLAG_IMU_ONLINE : 0) |
+          (imu_online ? FLAG_IMU_ONLINE : 0) |
           (s_stm32Link.isFrontConnected() ? FLAG_STM32_FRONT_ONLINE : 0) |
           (s_stm32Link.isRearConnected() ? FLAG_STM32_REAR_ONLINE : 0) |
           (s_cli_override_active ? FLAG_MANUAL_OVERRIDE : 0) |
@@ -1773,7 +1791,7 @@ static void ioTask(void *pvParameters) {
     static uint32_t s_last_imu_stream_ms = 0;
     if (s_imu_usb_stream && (now - s_last_imu_stream_ms >= 20)) {
       s_last_imu_stream_ms = now;
-      if (s_imu.isInitialized()) {
+      if (s_imu.isFresh()) {
         const auto &d = s_imu.getData();
         Serial.printf(
             "{\"imu\":1,\"online\":1,\"qw\":%.4f,\"qx\":%.4f,\"qy\":%.4f,"
