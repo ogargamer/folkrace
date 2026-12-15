@@ -47,3 +47,10 @@ Do not hide these, and start them only when the user asks:
 - **Recovery Steering Rules** (`RECOVERY_STEER_ANGLE_RAD` in `brain/planner_config.py`, reduced at speed to stay within grip, see `brain/stuck_recovery_manager.py`):
   - Opening on **Left (`X < 0`)**: driving forward steer Left (`+`); reversing steer Right (`-`).
   - Opening on **Right (`X > 0`)**: driving forward steer Right (`-`); reversing steer Left (`+`).
+
+## 4. Simulation Pitfalls & Disproven Planner Ideas
+- **Sim realism & determinism:** Realistic steering delay and ToF noise were added 2026-12-13 (older GA scores/genomes are not comparable; the real car still has suspension and slightly higher steering delay). Supervisor `loadState()` undoes `setVisibility()`—keep `_hide_deck_from_tofs` in `vehicle_harness.py`. Always use our own seeded per-trial RNG, never Webots `noise` fields. Multi-run single-process runners accumulate `1e-16` drift, so compare averages. Benchmark timing-sensitive planner changes on an idle PC (time budget changes commands).
+- **Do not re-try (disproven in Webots):**
+  - Target hold frames / switch-back blocks (all slower; replaced by `path_scout.hpp`; on a Webots tie, prefer less switching).
+  - Passing-side selection, shifting the racing line around rivals, pushing rivals, or shrinking unexplained-return clearance (`MovingThingTest` + `LapRobot` in `brain/robot_ahead.py` are on by default; rebuild `.so` on Pi to deploy).
+  - ToF per-chip latency correction (`set_sensor_motion` / `tof_age_s`) for driving speed (no gain; 11-deg beam width dominates).

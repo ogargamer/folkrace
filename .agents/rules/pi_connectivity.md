@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: Reach and deploy to the Raspberry Pi 4 only through tools/pi_connect.py.
+---
+
 # Raspberry Pi Connectivity Rule
 
 The Pi's IP changes per network (phone hotspot) and it needs time to boot and join Wi-Fi. Reach it only through the one script below, never with a hand-typed `ssh robot` / fixed IP.

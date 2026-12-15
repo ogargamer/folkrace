@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: Never copy parameter values into docs or rules; point to the defining symbol and file.
+---
+
 # Parameters in Docs
 
 Rules, skills, READMEs and other docs never state a parameter's value. Name the parameter and the file that defines it. Copied values go stale and then mislead whoever reads them.
