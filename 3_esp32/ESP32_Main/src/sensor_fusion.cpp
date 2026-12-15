@@ -41,10 +41,12 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     float dt,
     float front_vtrq_avg,
     float rear_vtrq_avg,
-    uint8_t wheel_health_mask
+    uint8_t wheel_health_mask,
+    bool imu_valid
 ) {
     FusionOutputs out;
     float step_dt = (dt > 0.0f) ? dt : dt_;
+    const bool use_imu = imu_valid && std::isfinite(gyro_z_rad_s) && std::isfinite(accel_fwd_m_s2);
 
     const bool fl_ok = (wheel_health_mask & WHEEL_BIT_FL) != 0;
     const bool fr_ok = (wheel_health_mask & WHEEL_BIT_FR) != 0;
@@ -89,13 +91,18 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     out.v_rear_avg = v_rear_avg;
     out.v_front_avg = v_front_avg;
 
-    // 4. Project each healthy wheel onto chassis centerline (sign: +gyro_z = left turn)
+    // 4. Project each healthy wheel onto chassis centerline (sign: +gyro_z = left turn).
+    // When IMU is stale/offline, derive kinematic yaw rate from healthy wheels + steer.
+    const float v_kin_base = has_rear ? v_rear_avg : v_front_avg;
+    const float eff_gyro_z = use_imu
+                                 ? gyro_z_rad_s
+                                 : ((v_kin_base * tanf(steer_rad)) / fmaxf(0.05f, L_));
     float w[4];
     int n = 0;
-    if (rl_ok) w[n++] = v_rl + 0.5f * W_r_ * gyro_z_rad_s;
-    if (rr_ok) w[n++] = v_rr - 0.5f * W_r_ * gyro_z_rad_s;
-    if (fl_ok) w[n++] = v_fl_proj + 0.5f * W_f_ * gyro_z_rad_s;
-    if (fr_ok) w[n++] = v_fr_proj - 0.5f * W_f_ * gyro_z_rad_s;
+    if (rl_ok) w[n++] = v_rl + 0.5f * W_r_ * eff_gyro_z;
+    if (rr_ok) w[n++] = v_rr - 0.5f * W_r_ * eff_gyro_z;
+    if (fl_ok) w[n++] = v_fl_proj + 0.5f * W_f_ * eff_gyro_z;
+    if (fr_ok) w[n++] = v_fr_proj - 0.5f * W_f_ * eff_gyro_z;
 
     // Insertion sort ascending over n <= 4 healthy wheels
     for (int i = 1; i < n; i++) {
@@ -157,16 +164,21 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
 
     // 6. Dynamic Slip Estimation (only across healthy pairs/axles)
     float diff_error = 0.0f;
-    if (rl_ok && rr_ok) {
-        float rear_diff_yaw_rate = (v_rr - v_rl) / fmaxf(0.01f, W_r_);
-        diff_error = fabsf(rear_diff_yaw_rate - gyro_z_rad_s);
-    } else if (fl_ok && fr_ok) {
-        float front_diff_yaw_rate = (v_fr_proj - v_fl_proj) / fmaxf(0.01f, W_f_);
-        diff_error = fabsf(front_diff_yaw_rate - gyro_z_rad_s);
+    if (use_imu) {
+        if (rl_ok && rr_ok) {
+            float rear_diff_yaw_rate = (v_rr - v_rl) / fmaxf(0.01f, W_r_);
+            diff_error = fabsf(rear_diff_yaw_rate - gyro_z_rad_s);
+        } else if (fl_ok && fr_ok) {
+            float front_diff_yaw_rate = (v_fr_proj - v_fl_proj) / fmaxf(0.01f, W_f_);
+            diff_error = fabsf(front_diff_yaw_rate - gyro_z_rad_s);
+        }
     }
     float axle_discrepancy = (has_front && has_rear) ? fabsf(v_front_avg - v_rear_avg) : 0.0f;
-    float wheel_accel = (v_wheel_ref - v_est_) / fmaxf(1e-4f, step_dt);
-    float accel_mismatch = fabsf(wheel_accel - accel_fwd_m_s2);
+    float accel_mismatch = 0.0f;
+    if (use_imu) {
+        float wheel_accel = (v_wheel_ref - v_est_) / fmaxf(1e-4f, step_dt);
+        accel_mismatch = fabsf(wheel_accel - accel_fwd_m_s2);
+    }
 
     float slip_indicator = fminf(1.0f,
         (diff_error / 4.0f) * 0.40f +
@@ -197,27 +209,36 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     float beta_slip = 0.20f - 0.165f * slip_indicator;
     float beta = fminf(beta_trq, beta_slip);
 
-    bool is_crash_impact = (fabsf(v_wheel_ref) < 0.20f && fabsf(accel_fwd_m_s2) > 20.0f);
-
-    if (fabsf(v_wheel_ref) < 0.02f && fabsf(accel_fwd_m_s2) < 0.20f && max_axle_vtrq < 0.50f) {
-        v_est_ = 0.0f;
-    } else if (is_crash_impact) {
-        v_est_ = 0.0f;
+    if (!use_imu) {
+        // Wheel-only odometry fallback when IMU is stale or offline
+        if (n == 0 || (fabsf(v_wheel_ref) < 0.02f && max_axle_vtrq < 0.50f)) {
+            v_est_ = 0.0f;
+        } else {
+            v_est_ = v_wheel_ref;
+        }
     } else {
-        float v_pred = v_est_ + accel_fwd_m_s2 * step_dt;
-        float envelope_margin = 1.50f;
-        float v_pred_clamped = fminf(v_wheel_ref + envelope_margin,
-                                     fmaxf(v_wheel_ref - envelope_margin, v_pred));
+        bool is_crash_impact = (fabsf(v_wheel_ref) < 0.20f && fabsf(accel_fwd_m_s2) > 20.0f);
 
-        v_est_ = (1.0f - beta) * v_pred_clamped + beta * v_wheel_ref;
+        if (fabsf(v_wheel_ref) < 0.02f && fabsf(accel_fwd_m_s2) < 0.20f && max_axle_vtrq < 0.50f) {
+            v_est_ = 0.0f;
+        } else if (is_crash_impact) {
+            v_est_ = 0.0f;
+        } else {
+            float v_pred = v_est_ + accel_fwd_m_s2 * step_dt;
+            float envelope_margin = 1.50f;
+            float v_pred_clamped = fminf(v_wheel_ref + envelope_margin,
+                                         fmaxf(v_wheel_ref - envelope_margin, v_pred));
+
+            v_est_ = (1.0f - beta) * v_pred_clamped + beta * v_wheel_ref;
+        }
     }
 
     // 8. Distance and Heading Integration
     total_distance_m_ += v_est_ * step_dt;
-    yaw_est_ += gyro_z_rad_s * step_dt;
+    yaw_est_ += eff_gyro_z * step_dt;
 
     out.v_est = v_est_;
-    out.yaw_rate = gyro_z_rad_s;
+    out.yaw_rate = eff_gyro_z;
     out.yaw_est = yaw_est_;
     out.total_distance_m = total_distance_m_;
 
