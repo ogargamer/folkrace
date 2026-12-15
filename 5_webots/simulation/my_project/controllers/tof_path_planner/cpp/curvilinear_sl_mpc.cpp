@@ -1346,8 +1346,20 @@ public:
     GP_CTE_GAIN,      // on q_cte while there is a line
     GP_HEADING_GAIN,  // on q_heading
     GP_MARGIN_M,      // the target stays this far inside the free corridor
-    GP_BLOCKED_SPEED, // share of the line's speed where the line is taken
-    GP_GRIP,          // cornering the optimiser may plan with: the line's speeds keep the real limit
+    GP_BLOCKED_SPEED,      // share of the line's speed where the line is taken
+    GP_GRIP,               // cornering the optimiser may plan with: the line's speeds keep the real limit
+    GP_REJOIN_MODE,        // 0 = direct fixed-line pull (legacy), 1 = 3-lookahead Frenet Hermite rejoin
+    GP_STEER_RATE_GAIN,    // multiplier on QP steering-rate penalty P_vdelta
+    GP_HORIZON_EXP,        // horizon ramp exponent on P_d[k] (0 = flat)
+    GP_STRAIGHT_CTE_FLOOR, // fraction of CTE weight kept on straights in [0, 1] (1.0 = constant)
+    GP_CURV_SCAN_M,        // lookahead distance (m) to detect upcoming corner curvature
+    GP_KAPPA_LEAD_S,       // curvature feedforward phase lead (s)
+    GP_LOOKAHEAD_1_M,      // near Frenet Hermite rejoin distance (m)
+    GP_LOOKAHEAD_2_M,      // mid Frenet Hermite rejoin distance (m)
+    GP_LOOKAHEAD_3_M,      // far Frenet Hermite rejoin distance (m)
+    GP_LOOKAHEAD_W1,       // weight on lookahead 1
+    GP_LOOKAHEAD_W2,       // weight on lookahead 2
+    GP_LOOKAHEAD_W3,       // weight on lookahead 3
     GP_COUNT
   };
   int guide_n = 0; // 0 = no line
@@ -1812,12 +1824,64 @@ public:
          (flow_apex_bias > 1e-4 && std::abs(flow_kappa_near) > 0.25));
 
     double p_saved[2 * 31];
+    double p_vdelta_saved[30];
+    const bool use_frenet_rejoin = guided && (guide_prm[GP_REJOIN_MODE] >= 0.5);
+
+    // Curvature-scheduled CTE scaling: relax lateral pull on straights, tighten approaching/in corners
+    double curv_cte_scale = 1.0;
+    if (guided && guide_prm[GP_STRAIGHT_CTE_FLOOR] < 0.999) {
+      const double L_scan = std::max(0.30, guide_prm[GP_CURV_SCAN_M]);
+      double k_max_ahead = 0.0;
+      for (double sc = 0.0; sc <= L_scan + 1e-4; sc += 0.10) {
+        k_max_ahead = std::max(k_max_ahead, std::abs(line_point(s0 + sc).kappa));
+      }
+      const double w_floor = std::max(0.0, std::min(1.0, guide_prm[GP_STRAIGHT_CTE_FLOOR]));
+      const double c_blend = std::min(1.0, 0.90 * k_max_ahead);
+      curv_cte_scale = w_floor + (1.0 - w_floor) * c_blend;
+    }
+
+    // Multi-lookahead Frenet Hermite rejoin distances and normalized weights
+    double fh_L[3] = {0.45, 1.00, 1.80};
+    double fh_w[3] = {0.25, 0.45, 0.30};
+    if (use_frenet_rejoin) {
+      const double k_ahead = std::max(std::abs(line_point(s0).kappa),
+                                      std::abs(line_point(s0 + 0.50).kappa));
+      const double k_shrink = 1.0 / (1.0 + 0.45 * k_ahead);
+      fh_L[0] = std::max(0.25, std::min(2.50, guide_prm[GP_LOOKAHEAD_1_M] * k_shrink));
+      fh_L[1] = std::max(0.25, std::min(2.50, guide_prm[GP_LOOKAHEAD_2_M] * k_shrink));
+      fh_L[2] = std::max(0.25, std::min(2.50, guide_prm[GP_LOOKAHEAD_3_M] * k_shrink));
+      fh_w[0] = std::max(0.0, guide_prm[GP_LOOKAHEAD_W1]);
+      fh_w[1] = std::max(0.0, guide_prm[GP_LOOKAHEAD_W2]);
+      fh_w[2] = std::max(0.0, guide_prm[GP_LOOKAHEAD_W3]);
+      double ws = fh_w[0] + fh_w[1] + fh_w[2];
+      if (ws < 1e-6) {
+        fh_w[0] = 0.25;
+        fh_w[1] = 0.45;
+        fh_w[2] = 0.30;
+        ws = 1.0;
+      }
+      for (int m = 0; m < 3; ++m)
+        fh_w[m] /= ws;
+    }
+
     if (guided) {
+      const double h_exp = std::max(0.0, guide_prm[GP_HORIZON_EXP]);
+      const double sr_gain = std::max(0.05, guide_prm[GP_STEER_RATE_GAIN]);
       for (int k = 0; k <= N; ++k) {
-        p_saved[2 * k] = P_data[4 * k + 0];
+        p_saved[2 * k + 0] = P_data[4 * k + 0];
         p_saved[2 * k + 1] = P_data[4 * k + 1];
-        P_data[4 * k + 0] *= guide_prm[GP_CTE_GAIN];
-        P_data[4 * k + 1] *= guide_prm[GP_HEADING_GAIN];
+        double w_h = 1.0;
+        if (h_exp > 1e-4) {
+          const double frac = static_cast<double>(k) / static_cast<double>(N);
+          w_h = (h_exp + 1.0) * std::pow(frac, h_exp);
+        }
+        const double w_psi = (h_exp > 1e-4) ? (0.4 + 0.6 * w_h) : 1.0;
+        P_data[4 * k + 0] *= guide_prm[GP_CTE_GAIN] * w_h * curv_cte_scale;
+        P_data[4 * k + 1] *= guide_prm[GP_HEADING_GAIN] * w_psi;
+      }
+      for (int k = 0; k < N; ++k) {
+        p_vdelta_saved[k] = P_data[4 * 31 + 2 * k + 1];
+        P_data[4 * 31 + 2 * k + 1] *= sr_gain;
       }
     }
 
@@ -1829,13 +1893,39 @@ public:
       q_vec[ix + 3] += -w_v_k * vk_target;
       P_data[VX_P_INDICES[k]] = w_v_k;
       if (guided) {
-        // Stay on the line, or as near to it as the free corridor allows
+        // Stay on the line (or 3-lookahead Frenet Hermite rejoin curve), clamped inside the free corridor
         const double lo = d_min_bounds[k] + guide_prm[GP_MARGIN_M];
         const double hi = d_max_bounds[k] - guide_prm[GP_MARGIN_M];
-        const double d_target_k = lo <= hi ? std::max(lo, std::min(hi, 0.0)) : 0.5 * (lo + hi);
+        double d_pref = 0.0;
+        double e_psi_pref = 0.0;
+        if (use_frenet_rejoin) {
+          const double sk = k * v_nom * dt_val;
+          const double slope0 = std::max(-0.50, std::min(0.50, e_psi0));
+          for (int m = 0; m < 3; ++m) {
+            if (fh_w[m] <= 1e-6)
+              continue;
+            const double Lm = fh_L[m];
+            const double u = std::min(1.0, sk / Lm);
+            const double u2 = u * u, u3 = u2 * u;
+            const double h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+            const double h10 = u3 - 2.0 * u2 + u;
+            d_pref += fh_w[m] * (h00 * e_y0 + h10 * (Lm * slope0));
+            if (sk < Lm) {
+              const double dh00 = 6.0 * u2 - 6.0 * u;
+              const double dh10 = 3.0 * u2 - 4.0 * u + 1.0;
+              e_psi_pref += fh_w[m] * ((dh00 * e_y0) / Lm + dh10 * slope0);
+            }
+          }
+        }
+        const double d_target_k = lo <= hi ? std::max(lo, std::min(hi, d_pref)) : 0.5 * (lo + hi);
         const double p_d_k = P_data[4 * k + 0];
         q_vec[ix + 1] += -p_d_k * d_target_k;
         center_const_offset += 0.5 * p_d_k * d_target_k * d_target_k;
+        if (std::abs(e_psi_pref) > 1e-6) {
+          const double p_psi_k = P_data[4 * k + 1];
+          q_vec[ix + 2] += -p_psi_k * e_psi_pref;
+          center_const_offset += 0.5 * p_psi_k * e_psi_pref * e_psi_pref;
+        }
       } else if (k >= 1 && (center_bias > 0.0 || has_flow_lat ||
                             (corner_outer_bias > 0.0 && turn_sev > 1e-4 && k <= 12))) {
         double d_center_k = 0.5 * (d_min_bounds[k] + d_max_bounds[k]);
@@ -1914,8 +2004,9 @@ public:
 
     // Dynamics: l=0, u=0 (already 0). Along the known line the reference turns under the car.
     if (guided) {
+      const double k_lead = std::max(0.0, v_bar * std::max(0.0, guide_prm[GP_KAPPA_LEAD_S]));
       for (int k = 0; k < N; ++k) {
-        const double turn = -line_point(s0 + (k + 0.5) * v_nom * dt_val).kappa *
+        const double turn = -line_point(s0 + k_lead + (k + 0.5) * v_nom * dt_val).kappa *
                             std::max(v_bar, 0.5) * dt_val;
         const int row = 7 + k * nx;
         l_arr[row + 2] = u_arr[row + 2] = turn;
@@ -1993,8 +2084,11 @@ public:
     load_shared_solver(P_data, q_vec, A_data, l_arr, u_arr);
     if (guided) {
       for (int k = 0; k <= N; ++k) {
-        P_data[4 * k + 0] = p_saved[2 * k];
+        P_data[4 * k + 0] = p_saved[2 * k + 0];
         P_data[4 * k + 1] = p_saved[2 * k + 1];
+      }
+      for (int k = 0; k < N; ++k) {
+        P_data[4 * 31 + 2 * k + 1] = p_vdelta_saved[k];
       }
     }
 

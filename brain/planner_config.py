@@ -519,6 +519,18 @@ LINE_HEADING_GAIN: float = 3.0          # guide: on q_heading
 LINE_MARGIN_M: float = 0.02             # guide: the target stays this far inside the free corridor
 LINE_BLOCKED_SPEED: float = 0.80        # guide: share of the line's speed where something stands on the line
 LINE_GRIP: float = 20.0                 # guide: cornering the optimiser may plan with; the line's speeds keep the limit
+LINE_REJOIN_MODE: int = 1               # guide: 0 = direct fixed-line pull (legacy), 1 = 3-lookahead Frenet Hermite rejoin
+LINE_STEER_RATE_GAIN: float = 30.0      # guide: multiplier on QP steering-rate penalty P_vdelta
+LINE_HORIZON_EXP: float = 1.5           # guide: horizon ramp exponent on P_d[k] (0 = flat)
+LINE_STRAIGHT_CTE_FLOOR: float = 0.12   # guide: fraction of CTE weight kept on straights (1.0 = constant)
+LINE_CURV_SCAN_M: float = 1.20          # guide: lookahead distance (m) to detect upcoming corner curvature
+LINE_KAPPA_LEAD_S: float = 0.04         # guide: curvature feedforward phase lead (s)
+LINE_LOOKAHEAD_1_M: float = 0.45        # guide: near Frenet Hermite rejoin distance (m)
+LINE_LOOKAHEAD_2_M: float = 1.00        # guide: mid Frenet Hermite rejoin distance (m)
+LINE_LOOKAHEAD_3_M: float = 1.80        # guide: far Frenet Hermite rejoin distance (m)
+LINE_LOOKAHEAD_W1: float = 0.25         # guide: weight on lookahead 1
+LINE_LOOKAHEAD_W2: float = 0.45         # guide: weight on lookahead 2
+LINE_LOOKAHEAD_W3: float = 0.30         # guide: weight on lookahead 3
 # LINE_CONVERGE_*, LINE_STEER_LEAD_S and LINE_CLEAR_M are the follower's alone
 LINE_CONVERGE_M: float = 0.22           # half of an offset is steered away on this way...
 LINE_CONVERGE_S: float = 0.06           # ...plus this much per m/s

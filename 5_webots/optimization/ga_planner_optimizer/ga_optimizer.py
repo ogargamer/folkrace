@@ -154,6 +154,9 @@ QUICK_GENES: Tuple[str, ...] = (
 RACE_GENES: Tuple[str, ...] = (
     "line_speed_scale", "line_lat_accel", "line_speed_lead_s", "line_speed_tau_s", "line_cte_gain",
     "line_heading_gain", "line_margin_m", "line_blocked_speed", "line_costmap_m",
+    "line_steer_rate_gain", "line_horizon_exp", "line_straight_cte_floor", "line_curv_scan_m", "line_kappa_lead_s",
+    "line_lookahead_1_m", "line_lookahead_2_m", "line_lookahead_3_m",
+    "line_lookahead_w1", "line_lookahead_w2", "line_lookahead_w3",
     "q_cte", "q_heading", "r_steer", "r_steer_rate", "r_accel",
     "v_cruise_min", "v_corner_factor", "brake_decel_scale", "blind_turn_kappa",
     "flow_speed_blend", "flow_v_corner_scale", "wall_turn_room_m", "wall_turn_radius_m",
