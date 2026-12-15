@@ -10,11 +10,12 @@ constexpr float kGyroYawRefTauS = 0.055f;         // 55 ms chassis + servo yaw-r
 constexpr float kGyroYawRefUnwindTauS = 0.020f;   // 20 ms fast unwind when straightening out
 constexpr float kTvYawRefTauS = 0.012f;           // 12 ms short-lag uncapped yaw target for Rear TV
 constexpr float kYawAccelLpfTauS = 0.00531f;      // ~30 Hz 1st-order LPF on clock-beat yaw accel
-constexpr float kGyroDeadbandRadS = 0.28f;        // IMU yaw-rate noise deadband for servo countersteer
-constexpr float kGyroKpSteer = 0.105f;            // Proportional gyro countersteer gain (rad / (rad/s))
-constexpr float kGyroKdSteer = 0.004f;            // Derivative yaw damper gain (rad / (rad/s^2))
+constexpr float kGyroDeadbandRadS = 0.38f;        // IMU yaw-rate soft deadband for servo countersteer
+constexpr float kGyroKpSteer = 0.105f;            // Proportional gyro countersteer gain at <= v_ref (rad / (rad/s))
+constexpr float kGyroKdSteer = 0.004f;            // Derivative yaw damper gain at <= v_ref (rad / (rad/s^2))
+constexpr float kGyroGainScaleVRefMps = 0.88f;    // 1/v gain-scheduling knee (keeps open-loop Kp*v/L ~ 0.70, ~3 dB margin)
 constexpr float kGyroKdRecoveryScale = 0.15f;     // Attenuate D-term during spin recovery so it won't unwind countersteer
-constexpr float kGyroMaxRateRadS = 12.0f;         // Countersteer slew cap (rad/s) to reject landing/shock spikes
+constexpr float kGyroMaxRateRadS = 12.0f;         // Countersteer slew cap (rad/s) kept high to avoid phase lag
 constexpr float kGyroFullSpeedMps = 0.60f;        // Speed where gyro assist reaches 100% authority
 
 // Reactive slip telemetry latch timers (used for telemetry diagnostics)
@@ -405,7 +406,10 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         float excess_db = copysignf(fabsf(excess_yaw) - kGyroDeadbandRadS, excess_yaw);
         float d_weight = fminf(1.0f, fabsf(excess_db) / 0.25f);
         float kd_scale = (excess_yaw * gyro_z_dot_filt_ >= 0.0f) ? 1.0f : kGyroKdRecoveryScale;
-        float pd_raw = -(kGyroKpSteer * excess_db) - (d_weight * kd_scale * kGyroKdSteer * gyro_z_dot_filt_);
+        float gyro_speed_scale = (speed_abs > kGyroGainScaleVRefMps) ? (kGyroGainScaleVRefMps / speed_abs) : 1.0f;
+        float pd_raw = gyro_speed_scale * (
+            -(kGyroKpSteer * excess_db) - (d_weight * kd_scale * kGyroKdSteer * gyro_z_dot_filt_)
+        );
         if (excess_yaw > 0.0f) {
             pd_raw = fminf(0.0f, pd_raw);
         } else {

@@ -369,6 +369,45 @@ def test_abs_floors_capped_at_measured_wheel_speed_and_ramp_cap():
         assert out_nocap[w] <= 2.49 + 1e-6, f"Un-capped ABS floor accelerated {w} above measured 2.49: {out_nocap[w]:.3f}"
 
 
+def test_gyro_speed_scheduling_and_soft_deadband():
+    """High-speed 1/v gyro scheduling keeps open-loop gain < 0.75 while soft deadband ignores bump chatter."""
+    # 1. Straight-line yaw chatter within 0.38 rad/s soft deadband produces zero servo deflection
+    ed_db = ElectronicDifferential4WD()
+    out_db = _run_steady(
+        ed_db, steps=40,
+        target_v=2.5, target_steer_rad=0.0, gyro_z_rad_s=0.35,
+        dt=1.0 / 400.0, mu=1.0, v_curr=2.5, accel_fwd=0.0,
+    )
+    assert out_db["delta_gyro_rad"] == 0.0, f"Expected zero gyro assist inside deadband, got {out_db['delta_gyro_rad']:.4f}"
+
+    # 2. High-speed open-loop DC gain K_loop = |delta_gyro / excess_db| * (v / L) stays bounded < 0.75
+    for v_test in (2.2, 3.5):
+        ed_hi = ElectronicDifferential4WD()
+        out_hi = _run_steady(
+            ed_hi, steps=80,
+            target_v=v_test, target_steer_rad=0.0, gyro_z_rad_s=2.0,
+            dt=1.0 / 400.0, mu=1.0, v_curr=v_test, accel_fwd=0.0,
+        )
+        excess_db = 2.0 - 0.38
+        kp_eff = abs(out_hi["delta_gyro_rad"]) / excess_db
+        k_loop = kp_eff * (v_test / ed_hi.L)
+        assert k_loop < 0.75, f"Open-loop gyro gain too high at v={v_test} m/s: K_loop={k_loop:.3f}"
+        assert out_hi["delta_gyro_rad"] < -math.radians(2.0), (
+            f"Oversteer assist too weak at v={v_test} m/s: {math.degrees(out_hi['delta_gyro_rad']):.2f} deg"
+        )
+
+    # 3. Genuine spin/oversteer (excess_yaw = 3.0 rad/s at 2.0 m/s) still produces decisive countersteer
+    ed_os = ElectronicDifferential4WD()
+    out_os = _run_steady(
+        ed_os, steps=80,
+        target_v=2.0, target_steer_rad=0.0, gyro_z_rad_s=3.0,
+        dt=1.0 / 400.0, mu=1.0, v_curr=2.0, accel_fwd=0.0,
+    )
+    assert out_os["delta_gyro_rad"] < -math.radians(6.5), (
+        f"Expected decisive countersteer on 3.0 rad/s oversteer, got {math.degrees(out_os['delta_gyro_rad']):.2f} deg"
+    )
+
+
 def main():
     tests = [
         test_kamm_lateral_load_vs_steer_angle,
@@ -381,6 +420,7 @@ def main():
         test_biased_negative_vcurr_standstill_braking_no_negative_rpm,
         test_imu_stale_disables_gyro_assist_and_rear_tv,
         test_abs_floors_capped_at_measured_wheel_speed_and_ramp_cap,
+        test_gyro_speed_scheduling_and_soft_deadband,
     ]
     for fn in tests:
         fn()

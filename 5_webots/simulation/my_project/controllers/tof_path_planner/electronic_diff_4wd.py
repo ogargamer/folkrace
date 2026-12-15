@@ -48,11 +48,12 @@ GYRO_YAW_REF_TAU_S = 0.055                # 55 ms chassis + servo yaw-rate build
 GYRO_YAW_REF_UNWIND_TAU_S = 0.020         # 20 ms fast unwind when straightening out
 TV_YAW_REF_TAU_S = 0.012                  # 12 ms short-lag uncapped yaw target for Rear TV
 YAW_ACCEL_LPF_TAU_S = 0.00531             # ~30 Hz 1st-order LPF on yaw accel
-GYRO_DEADBAND_RAD_S = 0.28                # IMU yaw-rate noise deadband for servo countersteer
-GYRO_KP_STEER = 0.105                     # Proportional gyro countersteer gain (rad / (rad/s))
-GYRO_KD_STEER = 0.004                     # Derivative yaw damper gain (rad / (rad/s^2))
+GYRO_DEADBAND_RAD_S = 0.38                # IMU yaw-rate soft deadband for servo countersteer
+GYRO_KP_STEER = 0.105                     # Proportional gyro countersteer gain at <= v_ref (rad / (rad/s))
+GYRO_KD_STEER = 0.004                     # Derivative yaw damper gain at <= v_ref (rad / (rad/s^2))
+GYRO_GAIN_SCALE_VREF_MPS = 0.88           # 1/v gain-scheduling knee (keeps open-loop Kp*v/L ~ 0.70, ~3 dB margin)
 GYRO_KD_RECOVERY_SCALE = 0.15             # Attenuate D-term during spin recovery
-GYRO_MAX_RATE_RAD_S = 12.0                # Countersteer slew cap (rad/s)
+GYRO_MAX_RATE_RAD_S = 12.0                # Countersteer slew cap (rad/s) kept high to avoid phase lag
 GYRO_FULL_SPEED_MPS = 0.60                # Speed where gyro assist reaches 100% authority
 
 # Reactive slip telemetry latch timers
@@ -354,7 +355,10 @@ class ElectronicDifferential4WD:
             excess_db = math.copysign(abs(excess_yaw) - GYRO_DEADBAND_RAD_S, excess_yaw)
             d_weight = min(1.0, abs(excess_db) / 0.25)
             kd_scale = 1.0 if (excess_yaw * self.gyro_z_dot_filt >= 0.0) else GYRO_KD_RECOVERY_SCALE
-            pd_raw = -(GYRO_KP_STEER * excess_db) - (d_weight * kd_scale * GYRO_KD_STEER * self.gyro_z_dot_filt)
+            gyro_speed_scale = (GYRO_GAIN_SCALE_VREF_MPS / speed_abs) if speed_abs > GYRO_GAIN_SCALE_VREF_MPS else 1.0
+            pd_raw = gyro_speed_scale * (
+                -(GYRO_KP_STEER * excess_db) - (d_weight * kd_scale * GYRO_KD_STEER * self.gyro_z_dot_filt)
+            )
             if excess_yaw > 0.0:
                 pd_raw = min(0.0, pd_raw)
             else:
