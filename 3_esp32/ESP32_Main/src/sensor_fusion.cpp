@@ -5,6 +5,17 @@
 #define PI_F 3.14159265358979323846f
 #endif
 
+namespace {
+constexpr float kFusionAccelMaxMps2  = 11.28f;  // ~1.15 g physical longitudinal accel bound (matches electronic_diff kEnvAccelMaxMps2)
+constexpr float kImpactAccelMps2     = 20.0f;   // Shock/impact threshold (wall crash or hard crest/landing spike)
+constexpr float kHardCrashAccelMps2  = 25.0f;   // Opposing horizontal crash threshold that resets v_est even with wheelspin
+constexpr float kEnvelopeMarginMps   = 0.60f;   // Max |v_pred - v_wheel_ref| deviation (tightened from 1.50 m/s)
+constexpr float kImpactWheelBeta     = 0.35f;   // Wheel-reference blend weight when rejecting a non-stopping shock spike
+constexpr float kPitchRateSpikeRadS  = 2.0f;    // Pitch rate (rad/s) where crest/landing transitions raise wheel trust
+constexpr float kPitchRateFullRadS   = 6.0f;    // Pitch rate (rad/s) for maximum wheel trust boost
+constexpr float kPitchSpikeWheelBeta = 0.45f;   // Wheel-reference blend ceiling during high pitch-rate spikes
+} // namespace
+
 IMUEncoderFusion::IMUEncoderFusion(
     float wheel_radius,
     float track_rear,
@@ -42,7 +53,9 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     float front_vtrq_avg,
     float rear_vtrq_avg,
     uint8_t wheel_health_mask,
-    bool imu_valid
+    bool imu_valid,
+    float pitch_rate_rad_s,
+    float accel_z_m_s2
 ) {
     FusionOutputs out;
     float step_dt = (dt > 0.0f) ? dt : dt_;
@@ -174,10 +187,14 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
         }
     }
     float axle_discrepancy = (has_front && has_rear) ? fabsf(v_front_avg - v_rear_avg) : 0.0f;
+    const bool is_impact = use_imu && (fabsf(accel_fwd_m_s2) > kImpactAccelMps2);
+    const float accel_for_fusion = is_impact
+                                       ? 0.0f
+                                       : fmaxf(-kFusionAccelMaxMps2, fminf(kFusionAccelMaxMps2, accel_fwd_m_s2));
     float accel_mismatch = 0.0f;
-    if (use_imu) {
+    if (use_imu && !is_impact) {
         float wheel_accel = (v_wheel_ref - v_est_) / fmaxf(1e-4f, step_dt);
-        accel_mismatch = fabsf(wheel_accel - accel_fwd_m_s2);
+        accel_mismatch = fabsf(wheel_accel - accel_for_fusion);
     }
 
     float slip_indicator = fminf(1.0f,
@@ -209,6 +226,16 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     float beta_slip = 0.20f - 0.165f * slip_indicator;
     float beta = fminf(beta_trq, beta_slip);
 
+    // Trust wheel reference more while pitch is spiking (crest transition / landing)
+    if (use_imu && std::isfinite(pitch_rate_rad_s)) {
+        float pitch_t = fminf(1.0f, fmaxf(0.0f,
+            (fabsf(pitch_rate_rad_s) - kPitchRateSpikeRadS) / (kPitchRateFullRadS - kPitchRateSpikeRadS)));
+        if (pitch_t > 0.0f) {
+            float beta_pitch = beta + pitch_t * (kPitchSpikeWheelBeta - beta);
+            beta = fmaxf(beta, beta_pitch);
+        }
+    }
+
     if (!use_imu) {
         // Wheel-only odometry fallback when IMU is stale or offline
         if (n == 0 || (fabsf(v_wheel_ref) < 0.02f && max_axle_vtrq < 0.50f)) {
@@ -217,19 +244,32 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
             v_est_ = v_wheel_ref;
         }
     } else {
-        bool is_crash_impact = (fabsf(v_wheel_ref) < 0.20f && fabsf(accel_fwd_m_s2) > 20.0f);
+        // Directional crash impact check:
+        // Only reset v_est to 0 when the shock opposes the direction of travel (e.g. accel_fwd < -20 while
+        // moving forward, or > +20 while reversing) and is predominantly horizontal rather than a vertical landing.
+        // Same-direction crest spikes (+21..+54 m/s^2 forward) and vertical landings never zero speed or inflate v_est.
+        const float v_dir = (fabsf(v_est_) > 0.15f) ? v_est_ : v_wheel_ref;
+        const bool impact_opposes_motion =
+            (fabsf(v_dir) <= 0.15f) || ((v_dir * accel_fwd_m_s2) < 0.0f);
+        const bool impact_is_vertical =
+            std::isfinite(accel_z_m_s2) && (fabsf(accel_z_m_s2) > fabsf(accel_fwd_m_s2));
+        const bool is_stopping_impact = is_impact && impact_opposes_motion && !impact_is_vertical;
+        const bool is_crash_impact =
+            is_stopping_impact &&
+            (fabsf(v_wheel_ref) < 0.20f || fabsf(accel_fwd_m_s2) > kHardCrashAccelMps2);
 
         if (fabsf(v_wheel_ref) < 0.02f && fabsf(accel_fwd_m_s2) < 0.20f && max_axle_vtrq < 0.50f) {
             v_est_ = 0.0f;
         } else if (is_crash_impact) {
             v_est_ = 0.0f;
         } else {
-            float v_pred = v_est_ + accel_fwd_m_s2 * step_dt;
-            float envelope_margin = 1.50f;
-            float v_pred_clamped = fminf(v_wheel_ref + envelope_margin,
-                                         fmaxf(v_wheel_ref - envelope_margin, v_pred));
+            // Non-stopping shock (same-direction crest spike or vertical landing): reject jump and pull toward wheels
+            float v_pred = is_impact ? v_est_ : (v_est_ + accel_for_fusion * step_dt);
+            float beta_eff = is_impact ? fmaxf(beta, kImpactWheelBeta) : beta;
+            float v_pred_clamped = fminf(v_wheel_ref + kEnvelopeMarginMps,
+                                         fmaxf(v_wheel_ref - kEnvelopeMarginMps, v_pred));
 
-            v_est_ = (1.0f - beta) * v_pred_clamped + beta * v_wheel_ref;
+            v_est_ = (1.0f - beta_eff) * v_pred_clamped + beta_eff * v_wheel_ref;
         }
     }
 

@@ -329,6 +329,46 @@ def test_imu_stale_disables_gyro_assist_and_rear_tv():
     assert math.isfinite(out_nan["v_FL"]) and math.isfinite(out_nan["vtrq_max_FR"])
 
 
+def test_abs_floors_capped_at_measured_wheel_speed_and_ramp_cap():
+    """Inflated v_est must never push ABS floors above measured wheel speed, and ramp cap limits wheel commands."""
+    # Flight-log Lap 21 state: v_est=3.50, wheels=2.49, target=2.21
+    ed21 = ElectronicDifferential4WD()
+    ed21.rate_limited_speed = 3.12
+    out21 = _run_steady(
+        ed21, steps=40,
+        target_v=2.21, target_steer_rad=0.0, gyro_z_rad_s=0.0,
+        dt=1.0 / 400.0, mu=1.0, v_curr=3.50, accel_fwd=0.0,
+        wheel_v_act=(2.49, 2.49, 2.49, 2.49), speed_cap_mps=2.50,
+    )
+    assert out21["rate_limited_v"] <= 2.49 + 1e-6, f"Central ABS floor exceeded measured wheels: {out21['rate_limited_v']:.3f}"
+    for w in ("v_FL", "v_FR", "v_RL", "v_RR"):
+        assert out21[w] <= 2.49 + 1e-6, f"Wheel {w} commanded faster than measured wheel (2.49): {out21[w]:.3f}"
+
+    # Flight-log Lap 31 state: v_est=3.69, wheels=2.83, target=2.24, ramp governor cap=2.50
+    ed31 = ElectronicDifferential4WD()
+    ed31.rate_limited_speed = 3.29
+    out31 = ed31.update(
+        target_v=2.24, target_steer_rad=math.radians(10.0), gyro_z_rad_s=1.0,
+        dt=1.0 / 400.0, mu=1.0, v_curr=3.69, accel_fwd=0.0,
+        wheel_v_act=(2.83, 2.83, 2.83, 2.83), speed_cap_mps=2.50,
+    )
+    assert out31["rate_limited_v"] <= 2.50 + 1e-6, f"Ramp cap did not clamp rate_limited_v: {out31['rate_limited_v']:.3f}"
+    for w in ("v_FL", "v_FR", "v_RL", "v_RR"):
+        assert out31[w] <= 2.50 + 1e-6, f"Ramp cap did not clamp {w}: {out31[w]:.3f}"
+
+    # Even without a ramp cap, an inflated v_est=3.69 with wheels at 2.49 must never command > 2.49 while braking
+    ed_nocap = ElectronicDifferential4WD()
+    ed_nocap.rate_limited_speed = 2.49
+    out_nocap = _run_steady(
+        ed_nocap, steps=20,
+        target_v=2.21, target_steer_rad=0.0, gyro_z_rad_s=0.0,
+        dt=1.0 / 400.0, mu=1.0, v_curr=3.69, accel_fwd=0.0,
+        wheel_v_act=(2.49, 2.49, 2.49, 2.49),
+    )
+    for w in ("v_FL", "v_FR", "v_RL", "v_RR"):
+        assert out_nocap[w] <= 2.49 + 1e-6, f"Un-capped ABS floor accelerated {w} above measured 2.49: {out_nocap[w]:.3f}"
+
+
 def main():
     tests = [
         test_kamm_lateral_load_vs_steer_angle,
@@ -340,6 +380,7 @@ def main():
         test_biased_negative_vcurr_forward_launch_not_trapped,
         test_biased_negative_vcurr_standstill_braking_no_negative_rpm,
         test_imu_stale_disables_gyro_assist_and_rear_tv,
+        test_abs_floors_capped_at_measured_wheel_speed_and_ramp_cap,
     ]
     for fn in tests:
         fn()

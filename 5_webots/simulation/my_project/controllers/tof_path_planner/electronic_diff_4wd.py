@@ -226,6 +226,7 @@ class ElectronicDifferential4WD:
         accel_fwd: Optional[float] = None,
         wheel_v_act: Optional[Any] = None,
         imu_valid: bool = True,
+        speed_cap_mps: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Calculates actuator setpoints given desired longitudinal velocity and virtual steering angle.
@@ -237,6 +238,31 @@ class ElectronicDifferential4WD:
         v_curr_val = float(v_curr) if v_curr is not None else self.rate_limited_speed
         imu_ok = bool(imu_valid) and (gyro_z_rad_s is not None) and math.isfinite(float(gyro_z_rad_s))
         safe_gyro_z = float(gyro_z_rad_s) if imu_ok else 0.0
+        active_speed_cap = (
+            min(self.v_max, float(speed_cap_mps))
+            if (speed_cap_mps is not None and math.isfinite(float(speed_cap_mps)) and float(speed_cap_mps) > 0.0)
+            else 0.0
+        )
+        v_wheel_cap = active_speed_cap if active_speed_cap > 0.0 else self.v_max
+
+        if isinstance(wheel_v_act, dict):
+            w_act = [wheel_v_act.get("FL"), wheel_v_act.get("FR"), wheel_v_act.get("RL"), wheel_v_act.get("RR")]
+        elif wheel_v_act is not None and len(wheel_v_act) == 4:
+            w_act = list(wheel_v_act)
+        else:
+            w_act = None
+
+        v_wheel_meas = None
+        if w_act is not None:
+            valid_w = sorted(float(v) for v in w_act if v is not None and math.isfinite(float(v)))
+            if len(valid_w) == 4:
+                v_wheel_meas = 0.5 * (valid_w[1] + valid_w[2])
+            elif len(valid_w) == 3:
+                v_wheel_meas = valid_w[1]
+            elif len(valid_w) == 2:
+                v_wheel_meas = 0.5 * (valid_w[0] + valid_w[1])
+            elif len(valid_w) == 1:
+                v_wheel_meas = valid_w[0]
 
         # ---------------------------------------------------------------------
         # 1. Driver Steering Intent (Speed-Capped & Asymmetric Slew)
@@ -360,6 +386,8 @@ class ElectronicDifferential4WD:
         # 4. Torque-Envelope Speed Target, Overspeed Ceiling & V_trq,ff (Option A1)
         # ---------------------------------------------------------------------
         effective_target_v = float(target_v)
+        if active_speed_cap > 0.0:
+            effective_target_v = max(-active_speed_cap, min(active_speed_cap, effective_target_v))
         if bypass_speed_envelope:
             self.rate_limited_speed = effective_target_v
         else:
@@ -408,15 +436,23 @@ class ElectronicDifferential4WD:
                 self.rate_limited_speed = max(self.rate_limited_speed, min(0.0, v_curr_val) - max_overspeed)
 
             # Guard ABS floor/ceiling to same-sign deceleration so biased/opposite-sign v_curr
-            # never traps launches at 0 or holds negative RPMs during standstill braking.
+            # never traps launches at 0 or holds negative RPMs during standstill braking,
+            # and never exceeds measured wheel speed.
             if v_curr_val > ABS_MIN_SPEED_MPS and prev_v > 0.0 and effective_target_v < v_curr_val and effective_target_v >= 0.0:
                 abs_floor = min(prev_v, v_curr_val - max_underspeed)
+                if v_wheel_meas is not None:
+                    abs_floor = min(abs_floor, max(0.0, v_wheel_meas))
                 if abs_floor > 0.0:
                     self.rate_limited_speed = max(self.rate_limited_speed, abs_floor)
             elif v_curr_val < -ABS_MIN_SPEED_MPS and prev_v < 0.0 and effective_target_v > v_curr_val and effective_target_v < 0.0:
                 abs_ceil = max(prev_v, v_curr_val + max_underspeed)
+                if v_wheel_meas is not None:
+                    abs_ceil = max(abs_ceil, min(0.0, v_wheel_meas))
                 if abs_ceil < 0.0:
                     self.rate_limited_speed = min(self.rate_limited_speed, abs_ceil)
+
+            if active_speed_cap > 0.0:
+                self.rate_limited_speed = max(-active_speed_cap, min(active_speed_cap, self.rate_limited_speed))
 
         # Longitudinal acceleration feedforward (V_trq,ff = Ka * a_x_cmd)
         v_ff_target = self.rate_limited_speed if (self.rate_limited_speed < -0.05 and effective_target_v >= 0.0) else effective_target_v
@@ -520,8 +556,8 @@ class ElectronicDifferential4WD:
 
             v_peak = max(abs(v_FL), abs(v_FR), abs(v_RL), abs(v_RR))
             scale = 1.0
-            if v_peak > self.v_max:
-                scale = self.v_max / v_peak
+            if v_peak > v_wheel_cap:
+                scale = v_wheel_cap / v_peak
                 v_FL *= scale
                 v_FR *= scale
                 v_RL *= scale
@@ -784,17 +820,14 @@ class ElectronicDifferential4WD:
             v_mins = [v_min_FL, v_min_FR, v_min_RL, v_min_RR]
             v_ffs = [v_ff_FL, v_ff_FR, v_ff_RL, v_ff_RR]
 
-            if isinstance(wheel_v_act, dict):
-                w_act = [wheel_v_act.get("FL"), wheel_v_act.get("FR"), wheel_v_act.get("RL"), wheel_v_act.get("RR")]
-            elif wheel_v_act is not None and len(wheel_v_act) == 4:
-                w_act = list(wheel_v_act)
-            else:
-                w_act = None
-
             for i in range(4):
                 if v_gnd[i] <= ABS_ENABLE_SPEED_MPS:
                     continue
                 v_floor = max(0.0, min(v_gnd[i] * (1.0 - s_abs), v_gnd[i] - ABS_MIN_DROP_MPS))
+                if w_act is not None and w_act[i] is not None and math.isfinite(float(w_act[i])):
+                    v_floor = min(v_floor, max(0.0, float(w_act[i])))
+                if active_speed_cap > 0.0:
+                    v_floor = min(v_floor, active_speed_cap)
                 if v_cmds[i] < v_floor:
                     v_cmds[i] = v_floor
                     abs_active_mask |= (1 << i)
@@ -814,8 +847,8 @@ class ElectronicDifferential4WD:
 
         v_peak = max(abs(v_FL), abs(v_FR), abs(v_RL), abs(v_RR))
         scale = 1.0
-        if v_peak > self.v_max:
-            scale = self.v_max / v_peak
+        if v_peak > v_wheel_cap:
+            scale = v_wheel_cap / v_peak
             v_FL *= scale
             v_FR *= scale
             v_RL *= scale

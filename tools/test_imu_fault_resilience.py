@@ -76,6 +76,8 @@ class IMUEncoderFusionMirror:
         rear_vtrq_avg=0.0,
         wheel_health_mask=WHEEL_MASK_ALL,
         imu_valid=True,
+        pitch_rate_rad_s=0.0,
+        accel_z_m_s2=0.0,
     ):
         step_dt = dt if (dt is not None and dt > 0.0) else self.dt
         use_imu = bool(imu_valid) and math.isfinite(gyro_z_rad_s) and math.isfinite(accel_fwd_m_s2)
@@ -176,11 +178,22 @@ class IMUEncoderFusionMirror:
                 diff_error = abs((v_rr - v_rl) / max(0.01, self.W_r) - gyro_z_rad_s)
             elif fl_ok and fr_ok:
                 diff_error = abs((v_fr_proj - v_fl_proj) / max(0.01, self.W_f) - gyro_z_rad_s)
+        FUSION_ACCEL_MAX_MPS2 = 11.28
+        IMPACT_ACCEL_MPS2 = 20.0
+        HARD_CRASH_ACCEL_MPS2 = 25.0
+        ENVELOPE_MARGIN_MPS = 0.60
+        IMPACT_WHEEL_BETA = 0.35
+        PITCH_RATE_SPIKE_RAD_S = 2.0
+        PITCH_RATE_FULL_RAD_S = 6.0
+        PITCH_SPIKE_WHEEL_BETA = 0.45
+
         axle_discrepancy = abs(v_front_avg - v_rear_avg) if (has_front and has_rear) else 0.0
+        is_impact = use_imu and abs(accel_fwd_m_s2) > IMPACT_ACCEL_MPS2
+        accel_for_fusion = 0.0 if is_impact else max(-FUSION_ACCEL_MAX_MPS2, min(FUSION_ACCEL_MAX_MPS2, accel_fwd_m_s2))
         accel_mismatch = 0.0
-        if use_imu:
+        if use_imu and not is_impact:
             wheel_accel = (v_wheel_ref - self.v_est) / max(1e-4, step_dt)
-            accel_mismatch = abs(wheel_accel - accel_fwd_m_s2)
+            accel_mismatch = abs(wheel_accel - accel_for_fusion)
 
         slip_indicator = min(
             1.0,
@@ -205,21 +218,37 @@ class IMUEncoderFusionMirror:
         beta_slip = 0.20 - 0.165 * slip_indicator
         beta = min(beta_trq, beta_slip)
 
+        if use_imu and math.isfinite(pitch_rate_rad_s):
+            pitch_t = min(
+                1.0,
+                max(0.0, (abs(pitch_rate_rad_s) - PITCH_RATE_SPIKE_RAD_S) / (PITCH_RATE_FULL_RAD_S - PITCH_RATE_SPIKE_RAD_S)),
+            )
+            if pitch_t > 0.0:
+                beta_pitch = beta + pitch_t * (PITCH_SPIKE_WHEEL_BETA - beta)
+                beta = max(beta, beta_pitch)
+
         if not use_imu:
             if n == 0 or (abs(v_wheel_ref) < 0.02 and max_axle_vtrq < 0.50):
                 self.v_est = 0.0
             else:
                 self.v_est = v_wheel_ref
         else:
-            is_crash_impact = abs(v_wheel_ref) < 0.20 and abs(accel_fwd_m_s2) > 20.0
+            v_dir = self.v_est if abs(self.v_est) > 0.15 else v_wheel_ref
+            impact_opposes_motion = (abs(v_dir) <= 0.15) or ((v_dir * accel_fwd_m_s2) < 0.0)
+            impact_is_vertical = math.isfinite(accel_z_m_s2) and (abs(accel_z_m_s2) > abs(accel_fwd_m_s2))
+            is_stopping_impact = is_impact and impact_opposes_motion and not impact_is_vertical
+            is_crash_impact = is_stopping_impact and (
+                abs(v_wheel_ref) < 0.20 or abs(accel_fwd_m_s2) > HARD_CRASH_ACCEL_MPS2
+            )
             if abs(v_wheel_ref) < 0.02 and abs(accel_fwd_m_s2) < 0.20 and max_axle_vtrq < 0.50:
                 self.v_est = 0.0
             elif is_crash_impact:
                 self.v_est = 0.0
             else:
-                v_pred = self.v_est + accel_fwd_m_s2 * step_dt
-                v_pred_clamped = min(v_wheel_ref + 1.50, max(v_wheel_ref - 1.50, v_pred))
-                self.v_est = (1.0 - beta) * v_pred_clamped + beta * v_wheel_ref
+                v_pred = self.v_est if is_impact else (self.v_est + accel_for_fusion * step_dt)
+                beta_eff = max(beta, IMPACT_WHEEL_BETA) if is_impact else beta
+                v_pred_clamped = min(v_wheel_ref + ENVELOPE_MARGIN_MPS, max(v_wheel_ref - ENVELOPE_MARGIN_MPS, v_pred))
+                self.v_est = (1.0 - beta_eff) * v_pred_clamped + beta_eff * v_wheel_ref
 
         self.total_distance_m += self.v_est * step_dt
         self.yaw_est += eff_gyro_z * step_dt
@@ -234,11 +263,11 @@ class IMUEncoderFusionMirror:
 
 def test_fusion_reproduces_bug_when_stale_undetected_and_recovers_with_imu_valid_false():
     """Reproduces stationary v_est -> -0.742 m/s under frozen a_fwd=-10.76 and verifies wheel-only fallback."""
-    # First confirm the exact flight-log failure signature if imu_valid were erroneously left True
+    # First confirm frozen IMU drift is now tightly bounded by 0.60 m/s envelope when imu_valid=True
     f_bug = IMUEncoderFusionMirror()
     for _ in range(400):
         out_bug = f_bug.update(0.0, 0.0, 0.0, 0.0, -0.187, -10.76, 0.0, dt=0.0025, imu_valid=True)
-    assert abs(out_bug["v_est"] - (-0.742)) < 0.02, f"Expected flight-log -0.742 m/s drift, got {out_bug['v_est']:.3f}"
+    assert abs(out_bug["v_est"] - (-0.579)) < 0.02, f"Expected envelope-clamped -0.579 m/s drift, got {out_bug['v_est']:.3f}"
     assert out_bug["slip_ratio"] >= 0.99, f"Expected pinned slip_ratio=1.0, got {out_bug['slip_ratio']:.3f}"
 
     # Now switch imu_valid=False (50 ms staleness detected): v_est must snap cleanly to 0.0 m/s
@@ -349,12 +378,108 @@ def test_firmware_nonblocking_and_staleness_invariants():
     assert "prev_v > 0.0f && effective_target_v < v_curr && effective_target_v >= 0.0f" in ediff_cpp
     assert "prev_v < 0.0f && effective_target_v > v_curr && effective_target_v < 0.0f" in ediff_cpp
 
+    # 5. Crest-spike & ramp-governor invariants across sensor_fusion.cpp, electronic_diff.cpp, and main.cpp
+    fusion_cpp = open(os.path.join(REPO_ROOT, "3_esp32", "ESP32_Main", "src", "sensor_fusion.cpp"), encoding="utf-8").read()
+    assert "kFusionAccelMaxMps2" in fusion_cpp
+    assert "kHardCrashAccelMps2" in fusion_cpp
+    assert "kEnvelopeMarginMps" in fusion_cpp
+    assert "kImpactWheelBeta" in fusion_cpp
+    assert "impact_opposes_motion" in fusion_cpp
+    assert "impact_is_vertical" in fusion_cpp
+    assert "pitch_rate_rad_s" in fusion_cpp
+    assert "v_floor = fminf(v_floor, fmaxf(0.0f, wheel_v_act_mps[i]))" in ediff_cpp
+    assert "abs_floor = fminf(abs_floor, fmaxf(0.0f, v_wheel_meas))" in ediff_cpp
+    assert "RAMP_SPEED_LIMIT_MPS" in main_cpp
+    assert "LIMIT(2.5m/s)" not in main_cpp
+
+
+def test_directional_impact_detection():
+    """Only opposing horizontal crashes zero v_est; same-direction spikes and vertical landings do not."""
+    dt = 0.0025
+    mps_to_rpm = 60.0 / (2.0 * math.pi * WHEEL_RADIUS * MOTOR_DIR)
+
+    # 1. Head-on wall crash while moving forward (opposing -35 m/s^2, small vertical) -> resets v_est to 0
+    f_fwd = IMUEncoderFusionMirror()
+    rpm_20 = 2.0 * mps_to_rpm
+    f_fwd.v_est = 2.0
+    for _ in range(10):
+        f_fwd.update(rpm_20, rpm_20, rpm_20, rpm_20, 0.0, 0.0, 0.0, dt=dt, imu_valid=True)
+    # Even with residual wheelspin at 0.6 m/s during the hit, a -35 m/s^2 opposing horizontal impact resets to 0
+    rpm_spin = 0.6 * mps_to_rpm
+    out_hit = f_fwd.update(rpm_spin, rpm_spin, rpm_spin, rpm_spin, 0.0, -35.0, 0.0, dt=dt, imu_valid=True, accel_z_m_s2=3.0)
+    assert out_hit["v_est"] == 0.0, f"Head-on opposing crash must reset v_est to 0, got {out_hit['v_est']:.3f}"
+
+    # 2. Rear-end wall crash while reversing (opposing +35 m/s^2, small vertical) -> resets v_est to 0
+    f_rev = IMUEncoderFusionMirror()
+    rpm_neg = -1.2 * mps_to_rpm
+    f_rev.v_est = -1.2
+    for _ in range(10):
+        f_rev.update(rpm_neg, rpm_neg, rpm_neg, rpm_neg, 0.0, 0.0, 0.0, dt=dt, imu_valid=True)
+    out_rev = f_rev.update(0.0, 0.0, 0.0, 0.0, 0.0, +35.0, 0.0, dt=dt, imu_valid=True, accel_z_m_s2=2.0)
+    assert out_rev["v_est"] == 0.0, f"Reverse opposing crash must reset v_est to 0, got {out_rev['v_est']:.3f}"
+
+    # 3. Same-direction forward crest spike (+41 m/s^2 while moving forward) -> must NOT reset to 0 or inflate v_est
+    f_crest = IMUEncoderFusionMirror()
+    f_crest.v_est = 2.0
+    for _ in range(10):
+        f_crest.update(rpm_20, rpm_20, rpm_20, rpm_20, 0.0, 0.0, 0.0, dt=dt, imu_valid=True)
+    out_crest = f_crest.update(rpm_20, rpm_20, rpm_20, rpm_20, 0.0, +41.0, 0.0, dt=dt, imu_valid=True, accel_z_m_s2=5.0)
+    assert abs(out_crest["v_est"] - 2.0) < 0.05, f"Same-direction crest spike corrupted v_est: {out_crest['v_est']:.3f}"
+
+    # 4. Vertical bridge landing (-28 m/s^2 x-coupling but +60 m/s^2 vertical Z) -> must NOT zero speed
+    f_land = IMUEncoderFusionMirror()
+    f_land.v_est = 2.0
+    for _ in range(10):
+        f_land.update(rpm_20, rpm_20, rpm_20, rpm_20, 0.0, 0.0, 0.0, dt=dt, imu_valid=True)
+    out_land = f_land.update(rpm_20, rpm_20, rpm_20, rpm_20, 0.0, -28.0, 0.0, dt=dt, imu_valid=True, accel_z_m_s2=60.0)
+    assert abs(out_land["v_est"] - 2.0) < 0.05, f"Vertical landing falsely zeroed v_est: {out_land['v_est']:.3f}"
+
+
+def test_crest_spike_and_high_speed_landing_impact_do_not_inflate_vest():
+    """Crest accel spikes (+21/+41/+54 m/s^2) and pitch-rate transitions must not push v_est or wheel commands up."""
+    fusion = IMUEncoderFusionMirror()
+    ediff = ElectronicDifferential4WD()
+    dt = 0.0025  # 400 Hz
+    mps_to_rpm = 60.0 / (2.0 * math.pi * WHEEL_RADIUS * MOTOR_DIR)
+
+    # Settle at 2.5 m/s approaching bridge crest
+    v_wheel = 2.50
+    rpm = v_wheel * mps_to_rpm
+    for _ in range(80):
+        f_out = fusion.update(rpm, rpm, rpm, rpm, 0.0, 0.0, 0.0, dt=dt, imu_valid=True)
+        diff = ediff.update(
+            target_v=2.21, target_steer_rad=0.0, gyro_z_rad_s=0.0, dt=dt, mu=1.0,
+            v_curr=f_out["v_est"], accel_fwd=0.0, wheel_v_act=(v_wheel,) * 4, speed_cap_mps=2.50,
+        )
+
+    # Crest spikes (+21, +41, +54 m/s^2) plus moderate +18 m/s^2 during high pitch rate (4.5 rad/s)
+    crest_accels = [21.0, 41.0, 54.0, 41.0, 21.0, 18.0, 18.0, 15.0, 15.0, 25.0, 54.0, 18.0]
+    max_v_est = 0.0
+    max_wheel_cmd = 0.0
+    for a_spike in crest_accels:
+        f_out = fusion.update(
+            rpm, rpm, rpm, rpm, 0.0, a_spike, 0.0, dt=dt,
+            front_vtrq_avg=-3.0, rear_vtrq_avg=-3.0, imu_valid=True, pitch_rate_rad_s=4.5,
+        )
+        diff = ediff.update(
+            target_v=2.21, target_steer_rad=0.0, gyro_z_rad_s=0.0, dt=dt, mu=1.0,
+            v_curr=f_out["v_est"], accel_fwd=a_spike, wheel_v_act=(v_wheel,) * 4, speed_cap_mps=2.50,
+        )
+        max_v_est = max(max_v_est, f_out["v_est"])
+        max_wheel_cmd = max(max_wheel_cmd, diff["v_FL"], diff["v_FR"], diff["v_RL"], diff["v_RR"])
+
+    assert max_v_est < v_wheel + 0.15, f"Crest spike inflated v_est to {max_v_est:.3f} (wheels={v_wheel:.2f})"
+    assert max_wheel_cmd <= v_wheel + 1e-6, f"Wheel command ({max_wheel_cmd:.3f}) exceeded measured wheels ({v_wheel:.2f}) while braking"
+    assert diff["rate_limited_v"] < v_wheel, f"Expected braking below wheel speed, got {diff['rate_limited_v']:.3f}"
+
 
 def main():
     tests = [
         test_fusion_reproduces_bug_when_stale_undetected_and_recovers_with_imu_valid_false,
         test_end_to_end_impact_freeze_and_recovery_sequence,
         test_firmware_nonblocking_and_staleness_invariants,
+        test_directional_impact_detection,
+        test_crest_spike_and_high_speed_landing_impact_do_not_inflate_vest,
     ]
     for fn in tests:
         fn()

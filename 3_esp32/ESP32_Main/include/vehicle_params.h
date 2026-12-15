@@ -62,4 +62,13 @@
 #define COSTMAP_GRID_RES            0.015f
 #define COSTMAP_R_INFLATION_M       0.075f
 
+// --- Ramp Detection & Speed Governor (Shared with Pi 4 planner_config.py) ---
+#define RAMP_SPEED_LIMIT_MPS        2.50f
+#define BRIDGE_SPEED_LIMIT_MPS      2.20f
+#define RAMP_ENTER_PITCH_DEG        6.00f
+#define RAMP_ENTER_TILT_DEG         7.00f
+#define RAMP_EXIT_PITCH_DEG         4.00f
+#define RAMP_EXIT_TILT_DEG          5.00f
+#define RAMP_HOLD_TIME_S            0.30f
+
 #endif // VEHICLE_PARAMS_H

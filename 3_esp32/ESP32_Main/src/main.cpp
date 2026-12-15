@@ -19,11 +19,13 @@
 struct SharedSensorInputs {
   float target_v;             // Commanded forward velocity (m/s)
   float target_steer_rad;     // Commanded center steering angle (rad)
+  float gyro_y;               // IMU body pitch rate (rad/s)
   float gyro_z;               // IMU body yaw rate (rad/s)
   uint32_t gyro_seq;          // Fresh IMU gyro report counter
   uint64_t gyro_timestamp_us; // IMU gyro report timestamp (us)
   float accel_fwd;            // IMU forward linear acceleration (m/s^2)
   float accel_lat;            // IMU lateral acceleration (m/s^2)
+  float accel_z;              // IMU vertical linear acceleration (m/s^2)
   float roll_deg;             // IMU Euler roll
   float pitch_deg;            // IMU Euler pitch
   float yaw_deg;              // IMU Euler yaw
@@ -464,10 +466,12 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     // Working variables
     float target_v;
     float target_steer;
+    float gyro_y = 0.0f;
     float gyro_z;
     uint32_t gyro_seq = 0;
     uint64_t gyro_ts_us = 0;
     float accel_fwd;
+    float accel_z = 0.0f;
     bool imu_valid = false;
     float fl_rpm, fr_rpm, rl_rpm, rr_rpm;
 
@@ -505,21 +509,19 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
           (((uint64_t)now_us - inputs.gyro_timestamp_us) > BNO08xIMU::DEFAULT_STALE_TIMEOUT_US)) {
         imu_valid = false;
       }
+      gyro_y = imu_valid ? inputs.gyro_y : 0.0f;
       gyro_z = imu_valid ? inputs.gyro_z : 0.0f;
       gyro_seq = imu_valid ? inputs.gyro_seq : 0U;
       gyro_ts_us = imu_valid ? inputs.gyro_timestamp_us : 0ULL;
       accel_fwd = imu_valid ? inputs.accel_fwd : 0.0f;
+      accel_z = imu_valid ? inputs.accel_z : 0.0f;
       fl_rpm = s_stm32Link.getFL_RPM(); // mapped + signed (+ = chassis forward)
       fr_rpm = s_stm32Link.getFR_RPM();
       rl_rpm = s_stm32Link.getRL_RPM();
       rr_rpm = s_stm32Link.getRR_RPM();
 
-      // Uniform Hardware Ramp Speed Governor (2.5 m/s @ 8.0 deg + LPF + 5.0 deg exit hysteresis + 0.30s hold)
-      constexpr float kRampPitchEnterDeg = 8.0f;
-      constexpr float kRampPitchExitDeg  = 5.0f;
-      constexpr float kRampHoldTimeS     = 0.30f;
-      constexpr float kRampSpeedLimitMps = 2.5f;  // Backstop: RAMP_SPEED_LIMIT_MPS in planner_config.py (the Pi holds the lower 2.2 m/s deck/crest limit)
-      constexpr float kPitchLpfTauS      = 0.050f;
+      // Uniform Hardware Ramp Speed Governor (thresholds & limit synced from brain/vehicle_config.json)
+      constexpr float kPitchLpfTauS = 0.050f;
       constexpr float kPitchAlpha = CONTROL_LOOP_DT_S / (kPitchLpfTauS + CONTROL_LOOP_DT_S);
       const float pitch_in_deg = imu_valid ? inputs.pitch_deg : 0.0f;
 
@@ -531,27 +533,28 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
       }
 
       float abs_pitch_deg = fabsf(s_pitch_filt_deg);
-      if (abs_pitch_deg >= kRampPitchEnterDeg) {
+      if (abs_pitch_deg >= RAMP_ENTER_PITCH_DEG) {
         s_ramp_active = true;
-        s_ramp_hold_s = kRampHoldTimeS;
-      } else if (s_ramp_hold_s > 0.0f) {
-        s_ramp_hold_s = fmaxf(0.0f, s_ramp_hold_s - CONTROL_LOOP_DT_S);
-        if (s_ramp_hold_s <= 0.0f) {
-          if (abs_pitch_deg < kRampPitchExitDeg) {
+        s_ramp_hold_s = RAMP_HOLD_TIME_S;
+      } else if (s_ramp_active) {
+        if (abs_pitch_deg >= RAMP_EXIT_PITCH_DEG) {
+          // Stay continuously armed while above exit hysteresis floor so a brief dip gets the full hold window
+          s_ramp_hold_s = RAMP_HOLD_TIME_S;
+        } else if (s_ramp_hold_s > 0.0f) {
+          s_ramp_hold_s = fmaxf(0.0f, s_ramp_hold_s - CONTROL_LOOP_DT_S);
+          if (s_ramp_hold_s <= 0.0f) {
             s_ramp_active = false;
-          } else {
-            s_ramp_hold_s = kRampHoldTimeS;
           }
+        } else {
+          s_ramp_active = false;
         }
-      } else if (abs_pitch_deg < kRampPitchExitDeg) {
-        s_ramp_active = false;
       }
 
       if (s_ramp_active) {
         if (target_v > 0.0f) {
-          target_v = fminf(target_v, kRampSpeedLimitMps);
+          target_v = fminf(target_v, RAMP_SPEED_LIMIT_MPS);
         } else if (target_v < 0.0f) {
-          target_v = fmaxf(target_v, -kRampSpeedLimitMps);
+          target_v = fmaxf(target_v, -RAMP_SPEED_LIMIT_MPS);
         }
       }
     }
@@ -697,10 +700,12 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     };
     const float ediff_gyro_z = imu_valid ? gyro_z : NAN;
     const float ediff_accel_fwd = imu_valid ? accel_fwd : NAN;
+    const float ramp_speed_cap = s_ramp_active ? RAMP_SPEED_LIMIT_MPS : 0.0f;
     ElectronicDiffOutputs diff =
         s_ediff.update(target_v, target_steer, ediff_gyro_z, CONTROL_LOOP_DT_S,
                        s_road_mu.load(std::memory_order_relaxed), s_last_v_est,
-                       gyro_seq, gyro_ts_us, wheel_mask, ediff_accel_fwd, wheel_v_act);
+                       gyro_seq, gyro_ts_us, wheel_mask, ediff_accel_fwd, wheel_v_act,
+                       ramp_speed_cap);
 
     // 4. Command Single Steering Servo on LEDC PWM (GPIO 21 @ 333 Hz)
     float servo_pulse_cmd =
@@ -716,7 +721,7 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
     FusionOutputs fusion =
         s_fusion.update(fl_rpm, fr_rpm, rl_rpm, rr_rpm, gyro_z, accel_fwd,
                         diff.steer_rad, CONTROL_LOOP_DT_S, front_vtrq_avg,
-                        rear_vtrq_avg, wheel_mask, imu_valid);
+                        rear_vtrq_avg, wheel_mask, imu_valid, gyro_y, accel_z);
     s_last_v_est = fusion.v_est;
 
     // 6. Measure Compute Latency (Cycles -> Microseconds @ 240 MHz)
@@ -1021,6 +1026,12 @@ static void handleAsciiCommand(const char *raw_line) {
         c.vtrq_max_FR, c.vtrq_ff_FR,
         c.vtrq_max_RL, c.vtrq_ff_RL,
         c.vtrq_max_RR, c.vtrq_ff_RR);
+    char ramp_str[24];
+    if (c.ramp_active) {
+      snprintf(ramp_str, sizeof(ramp_str), "LIMIT(%.1fm/s)", (double)RAMP_SPEED_LIMIT_MPS);
+    } else {
+      snprintf(ramp_str, sizeof(ramp_str), "OFF");
+    }
     Serial.printf(
         " Drivetrain: Mask=0x%X [FL:%d FR:%d RL:%d RR:%d] | Isolated=0x%X | Ramp=%s\n",
         c.wheel_health_mask,
@@ -1029,7 +1040,7 @@ static void handleAsciiCommand(const char *raw_line) {
         (c.wheel_health_mask & WHEEL_BIT_RL) ? 1 : 0,
         (c.wheel_health_mask & WHEEL_BIT_RR) ? 1 : 0,
         c.isolated_wheel_mask,
-        c.ramp_active ? "LIMIT(2.5m/s)" : "OFF");
+        ramp_str);
     auto formatCalibStatus = [](const STM32Channel &ch, char *buf, size_t n) {
       uint8_t raw = ch.getCalibProgress();
       if (ch.isCalibActive()) {
@@ -1654,20 +1665,24 @@ static void ioTask(void *pvParameters) {
       inputs.imu_valid = imu_fresh;
       if (imu_fresh) {
         const auto &imu_data = s_imu.getData();
+        inputs.gyro_y = imu_data.gyro_y;
         inputs.gyro_z = imu_data.gyro_z;
         inputs.gyro_seq = imu_data.gyro_seq;
         inputs.gyro_timestamp_us = imu_data.gyro_timestamp_us;
         inputs.accel_fwd = imu_data.lin_accel_x; // local body forward
         inputs.accel_lat = imu_data.lin_accel_y;
+        inputs.accel_z = imu_data.lin_accel_z;
         inputs.roll_deg = imu_data.roll_deg;
         inputs.pitch_deg = imu_data.pitch_deg;
         inputs.yaw_deg = imu_data.yaw_deg;
       } else {
+        inputs.gyro_y = 0.0f;
         inputs.gyro_z = 0.0f;
         inputs.gyro_seq = 0;
         inputs.gyro_timestamp_us = 0;
         inputs.accel_fwd = 0.0f;
         inputs.accel_lat = 0.0f;
+        inputs.accel_z = 0.0f;
         inputs.roll_deg = 0.0f;
         inputs.pitch_deg = 0.0f;
         inputs.yaw_deg = 0.0f;

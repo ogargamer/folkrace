@@ -102,7 +102,8 @@ public:
         uint64_t gyro_ts_us = 0,
         uint8_t wheel_health_mask = WHEEL_MASK_ALL,
         float accel_fwd_m_s2 = NAN,
-        const float* wheel_v_act_mps = nullptr
+        const float* wheel_v_act_mps = nullptr,
+        float speed_cap_mps = 0.0f
     );
 
     void setGyroAssistEnabled(bool enabled) { gyro_assist_enabled_ = enabled; }

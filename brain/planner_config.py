@@ -67,6 +67,13 @@ from brain.vehicle_params import (
     GRID_Y_MAX,
     GRID_RES,
     R_INFLATION_M,
+    RAMP_SPEED_LIMIT_MPS,
+    BRIDGE_SPEED_LIMIT_MPS,
+    RAMP_ENTER_PITCH_DEG,
+    RAMP_ENTER_TILT_DEG,
+    RAMP_EXIT_PITCH_DEG,
+    RAMP_EXIT_TILT_DEG,
+    RAMP_HOLD_TIME_S,
 )
 
 # ==============================================================================
@@ -346,22 +353,15 @@ AWW_EARLY_EXIT_MIN_HALF_WIDTH_M: float = 0.08       # meters min close-range lat
 
 # ==============================================================================
 # 8. RAMP DETECTION & SPEED GOVERNOR
+# (Core thresholds & limits synced from brain/vehicle_config.json via vehicle_params.py)
 # ==============================================================================
 
 ENABLE_RAMP_DETECTION: bool = True
-RAMP_SPEED_LIMIT_MPS: float = 2.5       # Speed limit (m/s) on the inclines (climb; gravity pins tyres uphill)
-# Deck & crest limit: the modular bridge drops at 17 deg (slope 0.305), so past the crest the car flies
-# 2*v^2*tan(17 deg)/g (~0.56 m at 3.0 m/s -> 4 g slam, vs ~0.30 m at 2.2 m/s -> planted descent).
-# Capping the flat deck below climb speed slows the car on flat grip before the crest and preserves braking room for the hairpin.
-BRIDGE_SPEED_LIMIT_MPS: float = 2.2     # Speed limit (m/s) on the flat deck approaching the descent crest
+# RAMP_SPEED_LIMIT_MPS, BRIDGE_SPEED_LIMIT_MPS, RAMP_ENTER_PITCH_DEG, RAMP_ENTER_TILT_DEG,
+# RAMP_EXIT_PITCH_DEG, RAMP_EXIT_TILT_DEG, RAMP_HOLD_TIME_S are imported from brain.vehicle_params.
 BRIDGE_MAX_TIME_S: float = 0.80         # The deck limit always ends after this time, whatever the IMU says
 BRIDGE_MIN_CLIMB_S: float = 0.20        # Only an incline held this long counts as a climb (bumps do not)
 BRIDGE_REARM_S: float = 3.0             # An opposite incline this soon after a climb is its descent, not a new climb
-RAMP_ENTER_PITCH_DEG: float = 8.0       # Pitch angle (deg) threshold to trigger ramp mode
-RAMP_ENTER_TILT_DEG: float = 9.0        # Combined tilt hypot(roll, pitch) (deg) threshold
-RAMP_EXIT_PITCH_DEG: float = 5.0        # Pitch hysteresis exit floor (deg)
-RAMP_EXIT_TILT_DEG: float = 6.0         # Tilt hysteresis exit floor (deg)
-RAMP_HOLD_TIME_S: float = 0.30          # Hold latch duration (s) across ramp apex / transition
 
 
 # ==============================================================================

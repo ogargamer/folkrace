@@ -54,5 +54,14 @@
     "grid_y_max": 2.60,
     "grid_res": 0.015,
     "r_inflation_m": 0.075
+  },
+  "ramp": {
+    "speed_limit_mps": 2.5,
+    "bridge_speed_limit_mps": 2.2,
+    "enter_pitch_deg": 6.0,
+    "enter_tilt_deg": 7.0,
+    "exit_pitch_deg": 4.0,
+    "exit_tilt_deg": 5.0,
+    "hold_time_s": 0.30
   }
 }

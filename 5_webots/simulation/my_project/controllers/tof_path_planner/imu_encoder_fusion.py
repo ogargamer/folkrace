@@ -59,6 +59,7 @@ class IMUEncoderFusion:
         self.tilt_mag: float = 0.0
         self.a_forward: float = 0.0
         self.a_lateral: float = 0.0
+        self.a_up: float = 0.0
         self.total_distance_m: float = 0.0
 
         # Hardware devices
@@ -90,6 +91,7 @@ class IMUEncoderFusion:
         self.tilt_mag = 0.0
         self.a_forward = 0.0
         self.a_lateral = 0.0
+        self.a_up = 0.0
         self.total_distance_m = 0.0
 
     def attach_devices(
@@ -182,6 +184,7 @@ class IMUEncoderFusion:
         # 4. Read Inertial Unit (Euler angles: +X pitch, +Y roll, +Z yaw in ENU vehicle frame)
         g_lat = 0.0
         g_fwd = 0.0
+        g_up = 9.80665
         if self.imu_dev is not None:
             rpy = self.imu_dev.getRollPitchYaw()
             if rpy and len(rpy) >= 3:
@@ -201,21 +204,26 @@ class IMUEncoderFusion:
                 qx, qy, qz, qw = float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
                 g_lat = 9.80665 * 2.0 * (qx * qz - qw * qy)
                 g_fwd = 9.80665 * 2.0 * (qy * qz + qw * qx)
+                g_up = 9.80665 * (1.0 - 2.0 * (qx * qx + qy * qy))
             else:
                 g_lat = -9.80665 * math.sin(self.roll)
                 g_fwd = 9.80665 * math.sin(self.pitch) * math.cos(self.roll)
+                g_up = 9.80665 * math.cos(self.pitch) * math.cos(self.roll)
 
-        # 5. Read IMU Accelerometer (local robot body: +Y is Forward, +X is Right)
+        # 5. Read IMU Accelerometer (local robot body: +Y is Forward, +X is Right, +Z is Up)
         # Subtract gravity specific-force projection to obtain pure linear acceleration.
         a_fwd = 0.0
         a_lat = 0.0
+        a_up = 0.0
         if self.accel_dev is not None:
             raw_accel = self.accel_dev.getValues()
             if raw_accel and len(raw_accel) >= 3:
                 a_lat = float(raw_accel[0]) - g_lat
                 a_fwd = float(raw_accel[1]) - g_fwd
+                a_up = float(raw_accel[2]) - g_up
         self.a_forward = a_fwd
         self.a_lateral = a_lat
+        self.a_up = a_up
 
         # 6. Kinematic 4-Wheel Speed Calculation & Slip Detection
         # Rear axle: Unsteered pure forward ground speed
@@ -258,8 +266,22 @@ class IMUEncoderFusion:
         self.v_wheels = v_wheel_ref
 
         # 7. Inertial Prediction & Torque/Slip-Gated Complementary Fusion
-        wheel_accel = (v_wheel_ref - self.v_est) / max(1e-4, step_dt)
-        accel_mismatch = abs(wheel_accel - self.a_forward)
+        FUSION_ACCEL_MAX_MPS2 = 11.28
+        IMPACT_ACCEL_MPS2 = 20.0
+        HARD_CRASH_ACCEL_MPS2 = 25.0
+        ENVELOPE_MARGIN_MPS = 0.60
+        IMPACT_WHEEL_BETA = 0.35
+        PITCH_RATE_SPIKE_RAD_S = 2.0
+        PITCH_RATE_FULL_RAD_S = 6.0
+        PITCH_SPIKE_WHEEL_BETA = 0.45
+
+        is_impact = abs(self.a_forward) > IMPACT_ACCEL_MPS2
+        accel_for_fusion = 0.0 if is_impact else max(-FUSION_ACCEL_MAX_MPS2, min(FUSION_ACCEL_MAX_MPS2, self.a_forward))
+
+        accel_mismatch = 0.0
+        if not is_impact:
+            wheel_accel = (v_wheel_ref - self.v_est) / max(1e-4, step_dt)
+            accel_mismatch = abs(wheel_accel - accel_for_fusion)
 
         slip_indicator = min(
             1.0,
@@ -276,20 +298,29 @@ class IMUEncoderFusion:
         beta_slip = 0.20 - 0.165 * slip_indicator
         beta = min(beta_trq, beta_slip)
 
-        is_crash_impact = (abs(v_wheel_ref) < 0.20 and abs(self.a_forward) > 20.0)
+        pitch_t = min(1.0, max(0.0, (abs(self.pitch_rate) - PITCH_RATE_SPIKE_RAD_S) / (PITCH_RATE_FULL_RAD_S - PITCH_RATE_SPIKE_RAD_S)))
+        if pitch_t > 0.0:
+            beta_pitch = beta + pitch_t * (PITCH_SPIKE_WHEEL_BETA - beta)
+            beta = max(beta, beta_pitch)
+
+        v_dir = self.v_est if abs(self.v_est) > 0.15 else v_wheel_ref
+        impact_opposes_motion = (abs(v_dir) <= 0.15) or ((v_dir * self.a_forward) < 0.0)
+        impact_is_vertical = abs(self.a_up) > abs(self.a_forward)
+        is_stopping_impact = is_impact and impact_opposes_motion and not impact_is_vertical
+        is_crash_impact = is_stopping_impact and (abs(v_wheel_ref) < 0.20 or abs(self.a_forward) > HARD_CRASH_ACCEL_MPS2)
 
         if abs(v_wheel_ref) < 0.02 and abs(self.a_forward) < 0.20 and max_axle_vtrq < 0.50:
             self.v_est = 0.0
         elif is_crash_impact:
             self.v_est = 0.0
         else:
-            v_pred = self.v_est + self.a_forward * step_dt
-            envelope_margin = 1.50
+            v_pred = self.v_est if is_impact else (self.v_est + accel_for_fusion * step_dt)
+            beta_eff = max(beta, IMPACT_WHEEL_BETA) if is_impact else beta
             v_pred_clamped = min(
-                v_wheel_ref + envelope_margin,
-                max(v_wheel_ref - envelope_margin, v_pred),
+                v_wheel_ref + ENVELOPE_MARGIN_MPS,
+                max(v_wheel_ref - ENVELOPE_MARGIN_MPS, v_pred),
             )
-            self.v_est = (1.0 - beta) * v_pred_clamped + beta * v_wheel_ref
+            self.v_est = (1.0 - beta_eff) * v_pred_clamped + beta_eff * v_wheel_ref
 
         # Distance integration
         self.total_distance_m += self.v_est * step_dt

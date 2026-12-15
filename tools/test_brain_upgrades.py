@@ -337,6 +337,12 @@ def test_ramp_and_bridge_speed_limit():
         assert lims.count(deck) * dt <= brain_pc.BRIDGE_MAX_TIME_S + 2 * dt
 
     assert deck not in drive(RampDetector(), (0.0, 0.5), (-14.0, 0.10), (0.0, 1.0)), "a bump is not a climb"
+
+    # After a climb + flat deck, a 7 deg descent must latch on its own (enter=6 deg), and a brief dip
+    # below exit (4 deg) after holding inside the hysteresis band (5 deg) must keep the full hold window.
+    det_desc = RampDetector()
+    desc_lims = drive(det_desc, (0.0, 0.3), (14.0, 0.5), (0.0, 0.3), (-7.0, 0.4), (-5.0, 0.5), (-2.0, 0.15), (-5.0, 0.2))
+    assert desc_lims[-1] == ramp, f"7 deg descent and brief hysteresis bounce must stay latched, got {desc_lims[-1]}"
     print("  -> PASSED")
 
 

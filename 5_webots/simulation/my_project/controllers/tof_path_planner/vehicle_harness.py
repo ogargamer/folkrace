@@ -200,8 +200,10 @@ class LatencyQueue:
 SIM_TIRE_MU = 0.8
 
 # Time from the steering signal moving until the wheels push back, on top of what Webots simulates
-# (servo reaction, tyre build-up, IMU age). Sized so command -> turning takes ~80 ms as on the V2 car.
-SIM_STEER_DEAD_TIME_S = float(os.environ.get("SIM_STEER_DEAD_TIME_S", 0.042))
+# (servo reaction, tyre build-up, IMU age). Sized so the steering command -> gyro yaw rate lag matches the
+# car (flight logs 2026-12-15, tools/sim_vs_real.py). With the earlier, shorter value the sim hid the
+# steering wobble the real car showed with the same gains.
+SIM_STEER_DEAD_TIME_S = float(os.environ.get("SIM_STEER_DEAD_TIME_S", 0.075))
 
 # ToF noise as seen on the car (2026-12-12 logs): a few mm of jitter plus rare one-frame jumps.
 SIM_TOF_NOISE = os.environ.get("SIM_TOF_NOISE", "1") != "0"
@@ -1150,17 +1152,18 @@ class FolkraceVehicle:
 
         # 5-6. ESP32-Matched Option A1 Speed Envelope, Ramp Ceiling & 4WD Electronic Differential
         bypass_speed_envelope = (override_speed is not None)
+        active_ramp_cap = None
         if override_speed is not None:
             cmd_target_v = float(override_speed)
         else:
             cmd_target_v = float(self.cached_target_speed) * self.speed_factor
-            # Hardware Ramp Speed Governor (mirrors ESP32 main.cpp pitch >= 8 deg + brain hysteresis)
+            # Hardware Ramp Speed Governor (mirrors ESP32 main.cpp pitch >= enter + brain hysteresis)
             if ramp_res["is_on_ramp"] or abs(self.fusion.pitch_deg) >= RAMP_ENTER_PITCH_DEG:
-                ramp_cap = float(ramp_res["speed_limit"])
+                active_ramp_cap = float(ramp_res["speed_limit"])
                 if cmd_target_v > 0.0:
-                    cmd_target_v = min(cmd_target_v, ramp_cap)
+                    cmd_target_v = min(cmd_target_v, active_ramp_cap)
                 elif cmd_target_v < 0.0:
-                    cmd_target_v = max(cmd_target_v, -ramp_cap)
+                    cmd_target_v = max(cmd_target_v, -active_ramp_cap)
 
         is_drift_active = (drift_res.get("mode", "GRIP") != "GRIP") or bool(drift_res.get("is_stabilizing", False))
         diff_res = self.ediff.update(
@@ -1177,6 +1180,7 @@ class FolkraceVehicle:
             bypass_speed_envelope=bypass_speed_envelope,
             accel_fwd=self.fusion.a_forward,
             wheel_v_act=self.fusion.wheel_speeds,
+            speed_cap_mps=active_ramp_cap,
         )
         self.rate_limited_speed = float(diff_res["rate_limited_v"])
         self._last_slip_state = str(diff_res.get("slip_state", "NORMAL"))

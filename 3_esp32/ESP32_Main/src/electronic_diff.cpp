@@ -227,7 +227,8 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     uint64_t gyro_ts_us,
     uint8_t wheel_health_mask,
     float accel_fwd_m_s2,
-    const float* wheel_v_act_mps
+    const float* wheel_v_act_mps,
+    float speed_cap_mps
 ) {
     ElectronicDiffOutputs out;
     out.abs_active_mask = 0;
@@ -235,6 +236,10 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     const float safe_mu = fmaxf(0.10f, mu);
     const bool imu_valid = std::isfinite(gyro_z_rad_s);
     const float safe_gyro_z = imu_valid ? gyro_z_rad_s : 0.0f;
+    const float active_speed_cap = (std::isfinite(speed_cap_mps) && speed_cap_mps > 0.0f)
+                                       ? fminf(v_max_wheel_, speed_cap_mps)
+                                       : 0.0f;
+    const float v_wheel_cap = (active_speed_cap > 0.0f) ? active_speed_cap : v_max_wheel_;
 
     const bool fl_ok = (wheel_health_mask & WHEEL_BIT_FL) != 0;
     const bool fr_ok = (wheel_health_mask & WHEEL_BIT_FR) != 0;
@@ -445,6 +450,9 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // 4. Torque-Envelope Speed Target, Overspeed Ceiling & V_trq,ff (Option A1)
     // -------------------------------------------------------------------------
     float effective_target_v = target_v;
+    if (active_speed_cap > 0.0f) {
+        effective_target_v = fmaxf(-active_speed_cap, fminf(active_speed_cap, effective_target_v));
+    }
     // Emergency-only high-mu sanity ceiling (1.30 g); SL-MPC owns normal corner speeds
     float steer_for_cap = fmaxf(fabsf(driver_steer_rad_), fabsf(capped_target_delta));
     float tan_steer_cap = fabsf(tanf(steer_for_cap));
@@ -496,18 +504,62 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         rate_limited_speed_ = fmaxf(rate_limited_speed_, fminf(0.0f, v_curr) - max_overspeed);
     }
 
+    // Measured healthy-wheel median speed so anti-lock floors can never sit above actual wheels
+    bool has_wheel_meas = false;
+    float v_wheel_meas = 0.0f;
+    if (wheel_v_act_mps != nullptr) {
+        float w_act[4];
+        int w_cnt = 0;
+        const bool w_ok[4] = {fl_ok, fr_ok, rl_ok, rr_ok};
+        for (int i = 0; i < 4; ++i) {
+            if (w_ok[i] && std::isfinite(wheel_v_act_mps[i])) {
+                w_act[w_cnt++] = wheel_v_act_mps[i];
+            }
+        }
+        if (w_cnt > 0) {
+            for (int i = 1; i < w_cnt; ++i) {
+                float key = w_act[i];
+                int j = i - 1;
+                while (j >= 0 && w_act[j] > key) {
+                    w_act[j + 1] = w_act[j];
+                    j--;
+                }
+                w_act[j + 1] = key;
+            }
+            has_wheel_meas = true;
+            if (w_cnt == 4) {
+                v_wheel_meas = 0.5f * (w_act[1] + w_act[2]);
+            } else if (w_cnt == 3) {
+                v_wheel_meas = w_act[1];
+            } else if (w_cnt == 2) {
+                v_wheel_meas = 0.5f * (w_act[0] + w_act[1]);
+            } else {
+                v_wheel_meas = w_act[0];
+            }
+        }
+    }
+
     // Guard ABS floor/ceiling to same-sign deceleration so biased/opposite-sign v_curr never traps
-    // launches at 0 or holds negative RPMs during standstill braking.
+    // launches at 0 or holds negative RPMs during standstill braking, and never exceeds measured wheel speed.
     if (v_curr > 0.30f && prev_v > 0.0f && effective_target_v < v_curr && effective_target_v >= 0.0f) {
         float abs_floor = fminf(prev_v, v_curr - max_underspeed);
+        if (has_wheel_meas) {
+            abs_floor = fminf(abs_floor, fmaxf(0.0f, v_wheel_meas));
+        }
         if (abs_floor > 0.0f) {
             rate_limited_speed_ = fmaxf(rate_limited_speed_, abs_floor);
         }
     } else if (v_curr < -0.30f && prev_v < 0.0f && effective_target_v > v_curr && effective_target_v < 0.0f) {
         float abs_ceil = fmaxf(prev_v, v_curr + max_underspeed);
+        if (has_wheel_meas) {
+            abs_ceil = fmaxf(abs_ceil, fminf(0.0f, v_wheel_meas));
+        }
         if (abs_ceil < 0.0f) {
             rate_limited_speed_ = fminf(rate_limited_speed_, abs_ceil);
         }
+    }
+    if (active_speed_cap > 0.0f) {
+        rate_limited_speed_ = fmaxf(-active_speed_cap, fminf(active_speed_cap, rate_limited_speed_));
     }
     out.rate_limited_v = rate_limited_speed_;
 
@@ -620,8 +672,8 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         if (rl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RL));
         if (rr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RR));
         out.scale_factor = 1.0f;
-        if (v_peak > v_max_wheel_) {
-            out.scale_factor = v_max_wheel_ / v_peak;
+        if (v_peak > v_wheel_cap) {
+            out.scale_factor = v_wheel_cap / v_peak;
             out.v_FL *= out.scale_factor;
             out.v_FR *= out.scale_factor;
             out.v_RL *= out.scale_factor;
@@ -968,7 +1020,14 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
             if (v_gnd[i] <= kAbsEnableSpeedMps) continue;
 
             // Layer 1: Preventive per-wheel slip-ratio speed floor (post-Ackermann, post-TV)
-            const float v_floor = fmaxf(0.0f, fminf(v_gnd[i] * (1.0f - s_abs), v_gnd[i] - kAbsMinDropMps));
+            float v_floor = fmaxf(0.0f, fminf(v_gnd[i] * (1.0f - s_abs), v_gnd[i] - kAbsMinDropMps));
+            if (wheel_v_act_mps != nullptr && std::isfinite(wheel_v_act_mps[i])) {
+                // Never allow an anti-lock floor above the wheel's own measured speed
+                v_floor = fminf(v_floor, fmaxf(0.0f, wheel_v_act_mps[i]));
+            }
+            if (active_speed_cap > 0.0f) {
+                v_floor = fminf(v_floor, active_speed_cap);
+            }
             if (*v_cmd_ptrs[i] < v_floor) {
                 *v_cmd_ptrs[i] = v_floor;
                 out.abs_active_mask |= (uint8_t)(1u << i);
@@ -990,15 +1049,15 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         }
     }
 
-    // Proportional saturation scaling (preserve turning radius at speed limit)
+    // Proportional saturation scaling (preserve turning radius at speed limit / ramp cap)
     float v_peak = 0.0f;
     if (fl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_FL));
     if (fr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_FR));
     if (rl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RL));
     if (rr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RR));
     out.scale_factor = 1.0f;
-    if (v_peak > v_max_wheel_) {
-        out.scale_factor = v_max_wheel_ / v_peak;
+    if (v_peak > v_wheel_cap) {
+        out.scale_factor = v_wheel_cap / v_peak;
         out.v_FL *= out.scale_factor;
         out.v_FR *= out.scale_factor;
         out.v_RL *= out.scale_factor;

@@ -104,6 +104,7 @@ def generate_python(cfg: dict, derived: dict) -> str:
     s = cfg["servo"]
     t = cfg["timing"]
     c = cfg["costmap"]
+    r = cfg["ramp"]
 
     lines = [
         '"""',
@@ -190,6 +191,17 @@ def generate_python(cfg: dict, derived: dict) -> str:
         f'GRID_RES: float = {c["grid_res"]}',
         f'R_INFLATION_M: float = {c["r_inflation_m"]}',
         '',
+        '# ============================================================================== #',
+        '# 6. RAMP DETECTION & SPEED GOVERNOR (SHARED BY PI 4 & ESP32)                    #',
+        '# ============================================================================== #',
+        f'RAMP_SPEED_LIMIT_MPS: float = {r["speed_limit_mps"]}',
+        f'BRIDGE_SPEED_LIMIT_MPS: float = {r["bridge_speed_limit_mps"]}',
+        f'RAMP_ENTER_PITCH_DEG: float = {r["enter_pitch_deg"]}',
+        f'RAMP_ENTER_TILT_DEG: float = {r["enter_tilt_deg"]}',
+        f'RAMP_EXIT_PITCH_DEG: float = {r["exit_pitch_deg"]}',
+        f'RAMP_EXIT_TILT_DEG: float = {r["exit_tilt_deg"]}',
+        f'RAMP_HOLD_TIME_S: float = {r["hold_time_s"]}',
+        '',
     ]
     return "\n".join(lines) + "\n"
 
@@ -200,6 +212,7 @@ def generate_c_header(cfg: dict, derived: dict) -> str:
     s = cfg["servo"]
     t = cfg["timing"]
     c = cfg["costmap"]
+    r = cfg["ramp"]
 
     lines = [
         '#ifndef VEHICLE_PARAMS_H',
@@ -265,6 +278,15 @@ def generate_c_header(cfg: dict, derived: dict) -> str:
         f'#define COSTMAP_GRID_Y_MAX          {c["grid_y_max"]:.3f}f',
         f'#define COSTMAP_GRID_RES            {c["grid_res"]:.3f}f',
         f'#define COSTMAP_R_INFLATION_M       {c["r_inflation_m"]:.3f}f',
+        '',
+        '// --- Ramp Detection & Speed Governor (Shared with Pi 4 planner_config.py) ---',
+        f'#define RAMP_SPEED_LIMIT_MPS        {r["speed_limit_mps"]:.2f}f',
+        f'#define BRIDGE_SPEED_LIMIT_MPS      {r["bridge_speed_limit_mps"]:.2f}f',
+        f'#define RAMP_ENTER_PITCH_DEG        {r["enter_pitch_deg"]:.2f}f',
+        f'#define RAMP_ENTER_TILT_DEG         {r["enter_tilt_deg"]:.2f}f',
+        f'#define RAMP_EXIT_PITCH_DEG         {r["exit_pitch_deg"]:.2f}f',
+        f'#define RAMP_EXIT_TILT_DEG          {r["exit_tilt_deg"]:.2f}f',
+        f'#define RAMP_HOLD_TIME_S            {r["hold_time_s"]:.2f}f',
         '',
         '#endif // VEHICLE_PARAMS_H',
     ]

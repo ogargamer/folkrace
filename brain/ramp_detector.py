@@ -163,23 +163,21 @@ class RampDetector:
 
         # Check entry trigger: pitch or tilt exceeds entry threshold
         is_incline = (pitch_deg >= self.enter_pitch_deg) or (tilt_deg >= self.enter_tilt_deg)
+        above_exit = (pitch_deg >= self.exit_pitch_deg) or (tilt_deg >= self.exit_tilt_deg)
 
         if is_incline:
             self.is_on_ramp = True
             self.hold_timer = self.hold_time_s
-        elif self.hold_timer > 0.0:
-            # Latch hold: maintain ramp mode while transitioning across flat apex or leaving ramp
-            self.hold_timer = max(0.0, self.hold_timer - dt)
-            if self.hold_timer <= 0.0:
-                # Check exit hysteresis
-                if (pitch_deg < self.exit_pitch_deg) and (tilt_deg < self.exit_tilt_deg):
+        elif self.is_on_ramp:
+            if above_exit:
+                # Still above exit hysteresis floor: keep full hold armed against brief dips
+                self.hold_timer = self.hold_time_s
+            elif self.hold_timer > 0.0:
+                # Latch hold: maintain ramp mode while transitioning across flat apex or leaving ramp
+                self.hold_timer = max(0.0, self.hold_timer - dt)
+                if self.hold_timer <= 0.0:
                     self.is_on_ramp = False
-                else:
-                    # Still above exit hysteresis floor, re-arm hold timer
-                    self.hold_timer = self.hold_time_s
-        else:
-            # Check exit threshold
-            if (pitch_deg < self.exit_pitch_deg) and (tilt_deg < self.exit_tilt_deg):
+            else:
                 self.is_on_ramp = False
 
         self._update_bridge(math.degrees(self.filtered_pitch), dt)
