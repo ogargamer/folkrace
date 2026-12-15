@@ -65,13 +65,16 @@ _DX = np.array([math.cos(r[3]) for r in FRONT_TOF_SENSOR_RIG])
 _DY = np.array([math.sin(r[3]) for r in FRONT_TOF_SENSOR_RIG])
 _AHEAD = np.abs(np.degrees(np.arctan2(_DX, _DY))) <= cfg.OPP_MAX_ZONE_ANGLE_DEG
 _AHEAD_IDX = np.flatnonzero(_AHEAD).tolist()
-_RAYS = list(zip(_OX.tolist(), _OY.tolist(), _DX.tolist(), _DY.tolist(), np.arctan2(_DX, _DY).tolist()))
+_RAYS = tuple(zip(_OX.tolist(), _OY.tolist(), _DX.tolist(), _DY.tolist(), np.arctan2(_DX, _DY).tolist()))
+_AHEAD_IDX = tuple(_AHEAD_IDX)
 _ZONE_STEP = 2.0 * math.sin(0.5 * (_RAYS[2][4] - _RAYS[1][4]))  # gap between two neighbouring zones, per metre of range
 _SIDE_RAD = math.radians(cfg.OPP_SIDE_ANGLE_DEG)
-_NO_RETURNS = [0.0] * 16
+_NO_RETURNS = np.zeros(16, dtype=np.float64)
 _VIEW_RAD = max(abs(ray[4]) for ray in _RAYS)
-_BY_BEARING = sorted(range(16), key=lambda k: _RAYS[k][4])  # zones from left to right
-_RANK = {k: i for i, k in enumerate(_BY_BEARING)}
+_BY_BEARING = tuple(sorted(range(16), key=lambda k: _RAYS[k][4]))  # zones from left to right
+_RANK = tuple(next(i for i, z in enumerate(_BY_BEARING) if z == k) for k in range(16))
+_BIT_WEIGHTS = (1 << np.arange(16, dtype=np.int64))
+_FY0 = _RAYS[0][1]
 
 
 @dataclass
@@ -152,9 +155,12 @@ class OpponentDetector:
         if not self.enabled:
             return self.opponents
         self._yaw = None
+        r_arr: Optional[np.ndarray] = None
         if place is not None and cfg.OPP_USE_WALL_STRIP:
             level = abs(pitch_rad) <= cfg.OPP_MAX_PITCH_RAD  # on slopes the returns are partly floor
-            if self.strip.update(ranges if level else _NO_RETURNS, pose, *place, usable=not blocked and v_est >= 0.0):
+            if level:
+                r_arr = ranges if isinstance(ranges, np.ndarray) and ranges.dtype == np.float64 else np.asarray(ranges, dtype=np.float64)
+            if self.strip.update(r_arr if level else _NO_RETURNS, pose, *place, usable=not blocked and v_est >= 0.0):
                 self._yaw = place[0]
         if blocked or v_est < 0.0:
             self._tracks.clear()
@@ -166,14 +172,15 @@ class OpponentDetector:
             if not held:
                 return self.opponents
 
-        r = np.asarray(ranges, dtype=np.float64)
         c, s = math.cos(pose[2]), math.sin(pose[2])
-        rr = r.tolist()
+        rr = ranges if isinstance(ranges, list) else (r_arr.tolist() if r_arr is not None else list(ranges))
         for tr in held:
             self._find_again(tr, rr, pose, c, s)
-        self._associate(self._find_objects(r) if searching else [], pose, c, s)
+        self._associate(self._find_objects(rr) if searching else [], pose, c, s)
         if self._tracks:
-            self._check_old_places(r, pose, c, s)
+            if r_arr is None:
+                r_arr = ranges if isinstance(ranges, np.ndarray) and ranges.dtype == np.float64 else np.asarray(ranges, dtype=np.float64)
+            self._check_old_places(r_arr, pose, c, s)
             for tr in self._tracks:
                 if tr.held:
                     opp = self._follow(tr, rr, pose, c, s, dt)
@@ -187,7 +194,8 @@ class OpponentDetector:
                         tr.doubt_s, tr.seen_t = 0.0, self._t
                 if opp is not None:
                     self.opponents.append(opp)
-            self.opponents.sort(key=lambda o: o.distance)
+            if len(self.opponents) > 1:
+                self.opponents.sort(key=lambda o: o.distance)
         return self.opponents
 
     def rival(self) -> Optional[Opponent]:
@@ -200,72 +208,136 @@ class OpponentDetector:
         return None if self._yaw is None else self.strip.room(x, y, self._yaw)
 
     # ------------------------------------------------------------------ test 1
-    def _find_objects(self, r: np.ndarray) -> List[_Object]:
+    def _find_objects(self, rr: Sequence[float]) -> List[_Object]:
         """Groups near returns into objects.
 
         A return counts as the middle of its zone, so further away two neighbouring zones on the same robot
         are a whole zone step apart. Such a group must stand out from the wall.
         """
-        rr = r.tolist()
+        min_r = cfg.OPP_MIN_RANGE_M
+        max_r = cfg.OPP_MAX_RANGE_M
+        rays = _RAYS
         pts = []
         for k in _AHEAD_IDX:
             d = rr[k]
-            if cfg.OPP_MIN_RANGE_M < d < cfg.OPP_MAX_RANGE_M:
-                x0, y0, dx, dy, _ = _RAYS[k]
+            if min_r < d < max_r:
+                x0, y0, dx, dy, _ = rays[k]
                 pts.append((y0 + d * dy, x0 + d * dx, k, d))
         pts.sort()
         out: List[_Object] = []
-        fewest = 2 if self._yaw is None else cfg.OPP_FREE_MIN_ZONES
-        if fewest < 2:  # a lone zone must stand free; room() is never more than this gap, so most need no closer look
-            in_front = self.strip.gap.tolist()
+        has_walls = self._yaw is not None
+        fewest = cfg.OPP_FREE_MIN_ZONES if has_walls else 2
+        in_front = self.strip._gap_list if has_walls else ()
+        near_m = cfg.OPP_CLUSTER_RADIUS_M
+        margin_m = cfg.OPP_CLUSTER_MARGIN_M
+        depth_m = cfg.OPP_CLUSTER_DEPTH_M
+        room_m = cfg.OPP_ROOM_M
+        strip_max_r = cfg.STRIP_MAX_RANGE_M
+        one_pod_min = cfg.OPP_ONE_POD_MIN_ZONES
+        free_min_z = cfg.OPP_FREE_MIN_ZONES
+        mhypot = math.hypot
+        strip = self.strip
+
         while len(pts) >= fewest:
             cy, cx, _, d1 = pts[0]
-            near, beside = cfg.OPP_CLUSTER_RADIUS_M, _ZONE_STEP * d1 + cfg.OPP_CLUSTER_MARGIN_M
+            beside = _ZONE_STEP * d1 + margin_m
+            has_l = has_r = False
             for _ in range(2):
-                group, wide = [], False
+                group = []
+                wide = False
+                has_l = has_r = False
+                sx = sy = 0.0
                 for p in pts:
-                    gap = math.hypot(p[1] - cx, p[0] - cy)
-                    if gap < near:
+                    gap = mhypot(p[1] - cx, p[0] - cy)
+                    if gap < near_m:
                         group.append(p)
-                    elif gap < beside and abs(p[3] - d1) < cfg.OPP_CLUSTER_DEPTH_M:
+                        sx += p[1]
+                        sy += p[0]
+                        if p[2] < 8:
+                            has_l = True
+                        else:
+                            has_r = True
+                    elif gap < beside and abs(p[3] - d1) < depth_m:
                         group.append(p)
                         wide = True
+                        sx += p[1]
+                        sy += p[0]
+                        if p[2] < 8:
+                            has_l = True
+                        else:
+                            has_r = True
                 if not group:
                     break
-                cx, cy = sum(p[1] for p in group) / len(group), sum(p[0] for p in group) / len(group)
-                if len({p[2] < 8 for p in group}) < 2:
+                inv_n = 1.0 / len(group)
+                cx, cy = sx * inv_n, sy * inv_n
+                if not (has_l and has_r):
                     break
                 # Straight ahead both pods see it with up to six zones and the nearest return can be at its edge:
                 # collect again around the middle, or it splits in two halves
-            pods = {p[2] < 8 for p in group}
-            if len(group) == 1 and (fewest > 1 or in_front[group[0][2]] < cfg.OPP_ROOM_M):
-                pts.pop(0)
-                continue
-            room = self._room(cx, cy)
-            free = (room is not None and room >= cfg.OPP_ROOM_M and len(group) >= cfg.OPP_FREE_MIN_ZONES
-                    and self.strip.explains([p[2] for p in group]))
-            if free or len(pods) == 2 or 0 < cfg.OPP_ONE_POD_MIN_ZONES <= len(group):
-                seen_past, alone = self._look_around(rr, cx, cy)
-                stands = free or self._stands_out(rr, sorted(p[2] for p in group))
-                if not seen_past and (stands or not wide):  # a wall also fills zones side by side
-                    out.append((cx, cy, alone, stands, len(pods) == 2, free, len(group) < 2))
-                    pts = [p for p in pts if p not in group]
+            n_grp = len(group)
+            both_pods = has_l and has_r
+            if n_grp == 1:
+                if fewest > 1:
+                    pts.pop(0)
                     continue
+                p0 = group[0]
+                g0 = in_front[p0[2]]
+                # For ranges within STRIP_MAX_RANGE_M, gap[z] is an upper bound on room() (nan => unknown/outside)
+                if p0[3] < strip_max_r and not (g0 >= room_m):
+                    pts.pop(0)
+                    continue
+            zones = [p[2] for p in group]
+            non_free_ok = both_pods or (0 < one_pod_min <= n_grp)
+            if non_free_ok:
+                seen_past, alone = self._look_around(rr, cx, cy)
+                if seen_past:
+                    pts.pop(0)
+                    continue
+                free = False
+                if has_walls and n_grp >= free_min_z and strip.explains(zones):
+                    rm = self._room(cx, cy)
+                    free = rm is not None and rm >= room_m
+                stands = free or self._stands_out(rr, sorted(zones))
+                if stands or not wide:  # a wall also fills zones side by side
+                    out.append((cx, cy, alone, stands, both_pods, free, n_grp < 2))
+                    if n_grp == 1:
+                        pts.pop(0)
+                    else:
+                        gset = set(group)
+                        pts = [p for p in pts if p not in gset]
+                    continue
+            elif has_walls and n_grp >= free_min_z and strip.explains(zones):
+                rm = self._room(cx, cy)
+                if rm is not None and rm >= room_m:
+                    seen_past, alone = self._look_around(rr, cx, cy)
+                    if not seen_past:
+                        out.append((cx, cy, alone, True, both_pods, True, n_grp < 2))
+                        if n_grp == 1:
+                            pts.pop(0)
+                        else:
+                            gset = set(group)
+                            pts = [p for p in pts if p not in gset]
+                        continue
             pts.pop(0)
         return out
 
     @staticmethod
-    def _look_around(rr: List[float], cx: float, cy: float) -> Tuple[bool, bool]:
+    def _look_around(rr: Sequence[float], cx: float, cy: float) -> Tuple[bool, bool]:
         """(some zone sees straight past this point, there is open space on both sides of it)"""
-        fy = cy - _RAYS[0][1]
-        bearing, past = math.atan2(cx, fy), math.hypot(cx, fy) + cfg.OPP_SEE_PAST_M
+        fy = cy - _FY0
+        see_past_m = cfg.OPP_SEE_PAST_M
+        beam_core = cfg.OPP_BEAM_CORE
+        side_rad = _SIDE_RAD
+        bearing, past = math.atan2(cx, fy), math.hypot(cx, fy) + see_past_m
         open_left = open_right = False
         for d, (x0, y0, dx, dy, b) in zip(rr, _RAYS):
-            along = (cx - x0) * dx + (cy - y0) * dy
-            if d > along + cfg.OPP_SEE_PAST_M and along > 0.08:
-                if abs((cx - x0) * dy - (cy - y0) * dx) < cfg.OPP_BEAM_CORE * along:
+            rx = cx - x0
+            ry = cy - y0
+            along = rx * dx + ry * dy
+            if d > along + see_past_m and along > 0.08:
+                if abs(rx * dy - ry * dx) < beam_core * along:
                     return True, False
-            if d > past and abs(b - bearing) < _SIDE_RAD:
+            if d > past and abs(b - bearing) < side_rad:
                 if b < bearing:
                     open_left = True
                 elif b > bearing:
@@ -363,16 +435,30 @@ class OpponentDetector:
 
     # ------------------------------------------------------------------ test 3
     def _check_old_places(self, r: np.ndarray, pose: Pose, c: float, s: float) -> None:
-        idx = [(tr, k) for tr in self._tracks for k in range(len(tr.pts) - 1)]
-        if not idx:
+        px_list = []
+        py_list = []
+        refs = []
+        px0, py0 = pose[0], pose[1]
+        for tr in self._tracks:
+            pts = tr.pts
+            n = len(pts) - 1
+            if n <= 0:
+                continue
+            st = tr.seen_through
+            for k in range(n):
+                pt = pts[k]
+                px_list.append(pt[1] - px0)
+                py_list.append(pt[2] - py0)
+                refs.append((st, k))
+        if not refs:
             return
-        wx = np.array([tr.pts[k][1] for tr, k in idx]) - pose[0]
-        wy = np.array([tr.pts[k][2] for tr, k in idx]) - pose[1]
+        wx = np.array(px_list, dtype=np.float64)
+        wy = np.array(py_list, dtype=np.float64)
         through = self._zones_through(r, c * wx + s * wy, -s * wx + c * wy)
-        bits = through @ (1 << np.arange(16))
-        for (tr, k), b in zip(idx, bits.tolist()):
+        bits = through @ _BIT_WEIGHTS
+        for (st, k), b in zip(refs, bits.tolist()):
             if b:
-                tr.seen_through[k] |= b
+                st[k] |= b
 
     # ------------------------------------------------------------------ tests 2-4
     def _judge(self, tr: _Track, c: float, s: float) -> bool:
@@ -400,11 +486,22 @@ class OpponentDetector:
     @staticmethod
     def _old_places_clear(tr: _Track, min_points: int, min_frac: float) -> Optional[bool]:
         """Zones see through the places it has left. None = it has not left enough places yet."""
-        left = [k for k in range(len(tr.pts)) if math.hypot(tr.pts[-1][1] - tr.pts[k][1], tr.pts[-1][2] - tr.pts[k][2]) > cfg.OPP_LEFT_M]
-        if len(left) < min_points:
+        pts = tr.pts
+        lx, ly = pts[-1][1], pts[-1][2]
+        left_m2 = cfg.OPP_LEFT_M * cfg.OPP_LEFT_M
+        min_z = cfg.OPP_MIN_ZONES_THROUGH
+        n_left = 0
+        clear = 0
+        for pt, mask in zip(pts, tr.seen_through):
+            dx = lx - pt[1]
+            dy = ly - pt[2]
+            if dx * dx + dy * dy > left_m2:
+                n_left += 1
+                if mask.bit_count() >= min_z:
+                    clear += 1
+        if n_left < min_points:
             return None
-        clear = sum(1 for k in left if bin(tr.seen_through[k]).count("1") >= cfg.OPP_MIN_ZONES_THROUGH)
-        return clear >= min_frac * len(left)
+        return clear >= min_frac * n_left
 
     def _report(self, tr: _Track, wx: float, wy: float, pose: Pose, c: float, s: float) -> Opponent:
         wx, wy = wx - pose[0], wy - pose[1]
@@ -446,18 +543,32 @@ class OpponentDetector:
         self._add_point(tr, (pose[0] + c * px - s * py, pose[1] + s * px + c * py, math.hypot(px, py), True, stands, both, free, False))
 
     @staticmethod
-    def _stands_out(rr: List[float], zones: List[int]) -> bool:
+    def _stands_out(rr: Sequence[float], zones: List[int]) -> bool:
         """These zones end clearly in front of the straight line between the returns on either side of them.
 
         A wall, straight or bent around the car, lies on or behind that line. Straight ahead the object is at
         the edge of each pod's view, so there the neighbours are taken from both pods.
         """
-        pods = [[k for k in zones if k < 8], [k for k in zones if k >= 8]]
-        for pod in pods:
-            if pod and pod[0] % 8 > 0 and pod[-1] % 8 < 7 and OpponentDetector._in_front(rr, pod, pod[0] - 1, pod[-1] + 1):
-                return True
-        if pods[0] and pods[1]:
-            first, last = min(_RANK[k] for k in zones), max(_RANK[k] for k in zones)
+        pod0 = []
+        pod1 = []
+        for k in zones:
+            if k < 8:
+                pod0.append(k)
+            else:
+                pod1.append(k)
+        if pod0 and pod0[0] > 0 and pod0[-1] < 7 and OpponentDetector._in_front(rr, pod0, pod0[0] - 1, pod0[-1] + 1):
+            return True
+        if pod1 and pod1[0] > 8 and pod1[-1] < 15 and OpponentDetector._in_front(rr, pod1, pod1[0] - 1, pod1[-1] + 1):
+            return True
+        if pod0 and pod1:
+            ranks = _RANK
+            first = last = ranks[zones[0]]
+            for k in zones[1:]:
+                rk = ranks[k]
+                if rk < first:
+                    first = rk
+                elif rk > last:
+                    last = rk
             return first > 0 and last < 15 and OpponentDetector._in_front(rr, zones, _BY_BEARING[first - 1], _BY_BEARING[last + 1])
         return False
 
