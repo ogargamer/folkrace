@@ -463,12 +463,18 @@ def sync_pi_stack(host: str = "robot"):
         if brain_files:
             subprocess.run(["scp", *SSH_OPTS] + brain_files + [scp_remote(host, f"{REMOTE_DIR}/brain/")], check=True)
 
+    # The tuned genes the planner loads on the Pi (planner_config finds it next to brain/)
+    genome = os.path.join(ROOT_DIR, "5_webots", "optimization", "ga_planner_optimizer", "best_planner_genome.json")
+    genome_files = [genome] if os.path.isfile(genome) else []
+    if genome_files:
+        subprocess.run(["scp", *SSH_OPTS] + genome_files + [scp_remote(host, f"{REMOTE_DIR}/")], check=True)
+
     # Last, so an upload that stops halfway shows up as mismatched files in the next recording
-    upload_build_info(host, files, brain_files)
+    upload_build_info(host, files, brain_files, genome_files)
     print("[Sync] Files synced successfully.")
 
 
-def upload_build_info(host: str, pi4_files: List[str], brain_files: List[str]):
+def upload_build_info(host: str, pi4_files: List[str], brain_files: List[str], genome_files: Optional[List[str]] = None):
     """Snapshots the uploaded code in git and tells the Pi which snapshot it now runs."""
     tools_dir = os.path.join(ROOT_DIR, "tools")
     if tools_dir not in sys.path:
@@ -477,6 +483,7 @@ def upload_build_info(host: str, pi4_files: List[str], brain_files: List[str]):
 
     uploaded = [(os.path.basename(f), f) for f in pi4_files]
     uploaded += [(f"brain/{os.path.basename(f)}", f) for f in brain_files]
+    uploaded += [(os.path.basename(f), f) for f in genome_files or []]
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "build_info.json")
         info = write_build_info(path, uploaded)
