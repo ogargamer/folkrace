@@ -63,7 +63,7 @@ class Rig:
     def planner(self, cmd: str) -> None:
         self.tx.sendto(cmd.encode(), ("127.0.0.1", CMD_PORT))
 
-    def run(self, seconds: float, ranges=TOF_OK, hub=True, front_ok=True, stale=False):
+    def run(self, seconds: float, ranges=TOF_OK, hub=True, front_ok=True, stale=False, pitch_deg: float = 0.0):
         """Feeds one sensor state for `seconds`; returns (motion commands, text commands)."""
         motion, text = [], []
         t0 = time.perf_counter()
@@ -73,6 +73,7 @@ class Rig:
             pkt = {
                 "seq": self.seq,
                 "rpms_act": [0] * 4, "v_est": self.v, "steer_actual_deg": 0.0, "gyro_z": 0.0, "yaw_deg": 0.0,
+                "pitch_deg": pitch_deg, "roll_deg": 0.0,
                 "mcu_main_connected": True, "flags": {"stm32_front": True, "stm32_rear": True, "imu_online": True},
                 "mcu_tof_connected": hub, "tof_front_ok": front_ok, "tof_front_stale": stale,
                 "tof_ranges_raw": list(ranges),
@@ -207,6 +208,27 @@ def test_runner(rig: Rig) -> None:
     rig.run(0.5)
     assert rig.read_log().count("ESP32 Main rebooted") == 1, "ESP32 Main reboot not detected exactly once"
     print("  [7] ESP32 Main reboot relearns the track: PASS")
+
+    # 8. RampDetector resets on Stop/Start so stale incline/bridge state never leaks into the next run
+    rig.planner("START")
+    drive(rig)
+    rig.run(0.35, pitch_deg=15.0)   # Latch climb + ramp state during run 1
+    rig.run(0.10, pitch_deg=0.0)    # Enter flat bridge-deck timer latch
+    rig.planner("STOP")
+    rig.run(BRAKE_S + 0.3, pitch_deg=0.0)
+    rig.planner("START")
+    rig.run(0.5, pitch_deg=0.5)     # Flat ground right after Start
+    rig.planner("STOP")
+    rig.run(BRAKE_S + 0.3, pitch_deg=0.0)
+    from flog_logger import FlogReader
+    flogs = sorted(Path(rig.log.name).parent.glob("*.flog"), key=lambda p: p.stat().st_mtime)
+    assert flogs, "expected .flog recording from runner"
+    frames = list(FlogReader(str(flogs[-1])).iter_frames())
+    stepped = [f for f in frames if f["flags_dict"]["brain_stepped"]]
+    assert stepped, "expected stepped frames in post-restart .flog"
+    ramp_hits = sum(1 for f in stepped[:25] if f["flags_dict"]["is_on_ramp"])
+    assert ramp_hits == 0, f"stale ramp_detector state leaked across Stop/Start: {ramp_hits} ramp frames"
+    print("  [8] RampDetector resets cleanly on Stop/Start: PASS")
 
 
 def test_bridge() -> None:
