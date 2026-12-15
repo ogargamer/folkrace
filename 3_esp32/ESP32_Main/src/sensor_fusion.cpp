@@ -7,8 +7,12 @@
 
 namespace {
 constexpr float kFusionAccelMaxMps2  = 11.28f;  // ~1.15 g physical longitudinal accel bound (matches electronic_diff kEnvAccelMaxMps2)
-constexpr float kImpactAccelMps2     = 20.0f;   // Shock/impact threshold (wall crash or hard crest/landing spike)
-constexpr float kHardCrashAccelMps2  = 25.0f;   // Opposing horizontal crash threshold that resets v_est even with wheelspin
+constexpr float kImpactAccelMps2       = 20.0f;   // Shock/impact threshold (wall crash or hard crest/landing spike)
+constexpr float kHardCrashAccelMps2    = 30.0f;   // Opposing horizontal shock threshold for wheelspin crash impulse
+constexpr float kCrashWheelDropMaxMps  = 0.65f;   // Instant crash reset when wheels dropped below this speed
+constexpr float kCrashWheelDropFrac    = 0.50f;   // Or dropped below 50% of pre-impact |v_est_|
+constexpr float kHardCrashImpulseMps   = 1.50f;   // Sustained opposing delta-v impulse required when wheels keep spinning
+constexpr float kCrashImpulseDecayMps2 = 15.0f;   // Leaky decay rate so 1-tick ringing dips do not wipe real impacts
 constexpr float kEnvelopeMarginMps   = 0.60f;   // Max |v_pred - v_wheel_ref| deviation (tightened from 1.50 m/s)
 constexpr float kImpactWheelBeta     = 0.35f;   // Wheel-reference blend weight when rejecting a non-stopping shock spike
 constexpr float kPitchRateSpikeRadS  = 2.0f;    // Pitch rate (rad/s) where crest/landing transitions raise wheel trust
@@ -32,13 +36,15 @@ IMUEncoderFusion::IMUEncoderFusion(
     v_est_(0.0f),
     yaw_est_(0.0f),
     total_distance_m_(0.0f),
-    slip_ratio_(0.0f) {}
+    slip_ratio_(0.0f),
+    crash_impulse_mps_(0.0f) {}
 
 void IMUEncoderFusion::reset() {
     v_est_ = 0.0f;
     yaw_est_ = 0.0f;
     total_distance_m_ = 0.0f;
     slip_ratio_ = 0.0f;
+    crash_impulse_mps_ = 0.0f;
 }
 
 FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
@@ -238,6 +244,7 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
 
     if (!use_imu) {
         // Wheel-only odometry fallback when IMU is stale or offline
+        crash_impulse_mps_ = 0.0f;
         if (n == 0 || (fabsf(v_wheel_ref) < 0.02f && max_axle_vtrq < 0.50f)) {
             v_est_ = 0.0f;
         } else {
@@ -248,20 +255,34 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
         // Only reset v_est to 0 when the shock opposes the direction of travel (e.g. accel_fwd < -20 while
         // moving forward, or > +20 while reversing) and is predominantly horizontal rather than a vertical landing.
         // Same-direction crest spikes (+21..+54 m/s^2 forward) and vertical landings never zero speed or inflate v_est.
+        // When wheels are still spinning smoothly above the wheel-drop gate (ramp seams/curb shocks), require a
+        // sustained opposing deceleration impulse (leaky accumulator) before resetting to 0.
         const float v_dir = (fabsf(v_est_) > 0.15f) ? v_est_ : v_wheel_ref;
         const bool impact_opposes_motion =
             (fabsf(v_dir) <= 0.15f) || ((v_dir * accel_fwd_m_s2) < 0.0f);
         const bool impact_is_vertical =
             std::isfinite(accel_z_m_s2) && (fabsf(accel_z_m_s2) > fabsf(accel_fwd_m_s2));
         const bool is_stopping_impact = is_impact && impact_opposes_motion && !impact_is_vertical;
+        const bool wheels_dropped =
+            (fabsf(v_wheel_ref) < kCrashWheelDropMaxMps) ||
+            (fabsf(v_est_) > 0.40f && fabsf(v_wheel_ref) < kCrashWheelDropFrac * fabsf(v_est_));
+
+        if (is_stopping_impact && fabsf(accel_fwd_m_s2) > kHardCrashAccelMps2) {
+            crash_impulse_mps_ += fabsf(accel_fwd_m_s2) * step_dt;
+        } else {
+            crash_impulse_mps_ = fmaxf(0.0f, crash_impulse_mps_ - kCrashImpulseDecayMps2 * step_dt);
+        }
+
         const bool is_crash_impact =
             is_stopping_impact &&
-            (fabsf(v_wheel_ref) < 0.20f || fabsf(accel_fwd_m_s2) > kHardCrashAccelMps2);
+            (wheels_dropped || crash_impulse_mps_ >= kHardCrashImpulseMps);
 
         if (fabsf(v_wheel_ref) < 0.02f && fabsf(accel_fwd_m_s2) < 0.20f && max_axle_vtrq < 0.50f) {
             v_est_ = 0.0f;
+            crash_impulse_mps_ = 0.0f;
         } else if (is_crash_impact) {
             v_est_ = 0.0f;
+            crash_impulse_mps_ = 0.0f;
         } else {
             // Non-stopping shock (same-direction crest spike or vertical landing): reject jump and pull toward wheels
             float v_pred = is_impact ? v_est_ : (v_est_ + accel_for_fusion * step_dt);

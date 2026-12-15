@@ -66,6 +66,7 @@ private:
   float yaw_est_;
   float total_distance_m_;
   float slip_ratio_;
+  float crash_impulse_mps_;
 };
 
 #endif // SENSOR_FUSION_H

@@ -61,6 +61,7 @@ class IMUEncoderFusionMirror:
         self.yaw_est = 0.0
         self.total_distance_m = 0.0
         self.slip_ratio = 0.0
+        self.crash_impulse_mps = 0.0
 
     def update(
         self,
@@ -180,7 +181,11 @@ class IMUEncoderFusionMirror:
                 diff_error = abs((v_fr_proj - v_fl_proj) / max(0.01, self.W_f) - gyro_z_rad_s)
         FUSION_ACCEL_MAX_MPS2 = 11.28
         IMPACT_ACCEL_MPS2 = 20.0
-        HARD_CRASH_ACCEL_MPS2 = 25.0
+        HARD_CRASH_ACCEL_MPS2 = 30.0
+        CRASH_WHEEL_DROP_MAX_MPS = 0.65
+        CRASH_WHEEL_DROP_FRAC = 0.50
+        HARD_CRASH_IMPULSE_MPS = 1.50
+        CRASH_IMPULSE_DECAY_MPS2 = 15.0
         ENVELOPE_MARGIN_MPS = 0.60
         IMPACT_WHEEL_BETA = 0.35
         PITCH_RATE_SPIKE_RAD_S = 2.0
@@ -228,6 +233,7 @@ class IMUEncoderFusionMirror:
                 beta = max(beta, beta_pitch)
 
         if not use_imu:
+            self.crash_impulse_mps = 0.0
             if n == 0 or (abs(v_wheel_ref) < 0.02 and max_axle_vtrq < 0.50):
                 self.v_est = 0.0
             else:
@@ -237,13 +243,23 @@ class IMUEncoderFusionMirror:
             impact_opposes_motion = (abs(v_dir) <= 0.15) or ((v_dir * accel_fwd_m_s2) < 0.0)
             impact_is_vertical = math.isfinite(accel_z_m_s2) and (abs(accel_z_m_s2) > abs(accel_fwd_m_s2))
             is_stopping_impact = is_impact and impact_opposes_motion and not impact_is_vertical
+            wheels_dropped = (
+                abs(v_wheel_ref) < CRASH_WHEEL_DROP_MAX_MPS
+                or (abs(self.v_est) > 0.40 and abs(v_wheel_ref) < CRASH_WHEEL_DROP_FRAC * abs(self.v_est))
+            )
+            if is_stopping_impact and abs(accel_fwd_m_s2) > HARD_CRASH_ACCEL_MPS2:
+                self.crash_impulse_mps += abs(accel_fwd_m_s2) * step_dt
+            else:
+                self.crash_impulse_mps = max(0.0, self.crash_impulse_mps - CRASH_IMPULSE_DECAY_MPS2 * step_dt)
             is_crash_impact = is_stopping_impact and (
-                abs(v_wheel_ref) < 0.20 or abs(accel_fwd_m_s2) > HARD_CRASH_ACCEL_MPS2
+                wheels_dropped or self.crash_impulse_mps >= HARD_CRASH_IMPULSE_MPS
             )
             if abs(v_wheel_ref) < 0.02 and abs(accel_fwd_m_s2) < 0.20 and max_axle_vtrq < 0.50:
                 self.v_est = 0.0
+                self.crash_impulse_mps = 0.0
             elif is_crash_impact:
                 self.v_est = 0.0
+                self.crash_impulse_mps = 0.0
             else:
                 v_pred = self.v_est if is_impact else (self.v_est + accel_for_fusion * step_dt)
                 beta_eff = max(beta, IMPACT_WHEEL_BETA) if is_impact else beta
@@ -382,6 +398,9 @@ def test_firmware_nonblocking_and_staleness_invariants():
     fusion_cpp = open(os.path.join(REPO_ROOT, "3_esp32", "ESP32_Main", "src", "sensor_fusion.cpp"), encoding="utf-8").read()
     assert "kFusionAccelMaxMps2" in fusion_cpp
     assert "kHardCrashAccelMps2" in fusion_cpp
+    assert "kHardCrashImpulseMps" in fusion_cpp
+    assert "kCrashImpulseDecayMps2" in fusion_cpp
+    assert "crash_impulse_mps_" in fusion_cpp
     assert "kEnvelopeMarginMps" in fusion_cpp
     assert "kImpactWheelBeta" in fusion_cpp
     assert "impact_opposes_motion" in fusion_cpp
@@ -433,6 +452,42 @@ def test_directional_impact_detection():
         f_land.update(rpm_20, rpm_20, rpm_20, rpm_20, 0.0, 0.0, 0.0, dt=dt, imu_valid=True)
     out_land = f_land.update(rpm_20, rpm_20, rpm_20, rpm_20, 0.0, -28.0, 0.0, dt=dt, imu_valid=True, accel_z_m_s2=60.0)
     assert abs(out_land["v_est"] - 2.0) < 0.05, f"Vertical landing falsely zeroed v_est: {out_land['v_est']:.3f}"
+
+
+    # 5. Realistic 400 Hz multi-tick ramp-seam shocks (10-33 ms while wheels keep rolling at 1.84-2.44 m/s)
+    #    must NOT zero v_est (reproduces session_20261215_203807 f#175/-38, f#7086/-46.9, f#10689/-25.6)
+    for v_roll, a_shock, duration_ms in (
+        (2.10, -25.6, 20.0),   # f#10689-style ramp exit shock
+        (1.84, -38.0, 32.5),   # f#175-style 2-frame shock (imp=1.235 m/s < 1.50)
+        (2.09, -46.9, 17.5),   # f#7086-style sharp spike (imp=0.82 m/s < 1.50)
+    ):
+        f_seam = IMUEncoderFusionMirror()
+        rpm_r = v_roll * mps_to_rpm
+        f_seam.v_est = v_roll
+        for _ in range(10):
+            f_seam.update(rpm_r, rpm_r, rpm_r, rpm_r, 0.0, 0.0, 0.0, dt=dt, imu_valid=True)
+        n_ticks = int(round(duration_ms / (dt * 1000.0)))
+        for _ in range(n_ticks):
+            out_s = f_seam.update(rpm_r, rpm_r, rpm_r, rpm_r, 0.0, a_shock, 0.0, dt=dt, imu_valid=True, accel_z_m_s2=3.0)
+            assert out_s["v_est"] > 0.8 * v_roll, (
+                f"Ramp-seam shock ({a_shock} m/s^2 for {duration_ms}ms at v={v_roll}) falsely reset v_est={out_s['v_est']:.3f}"
+            )
+
+    # 6. Sustained wall crash with 4WD wheelspin AND a 1-tick ringing dip below 30 m/s^2 MUST still reset v_est to 0
+    f_spin = IMUEncoderFusionMirror()
+    rpm_wspin = 2.0 * mps_to_rpm
+    f_spin.v_est = 2.0
+    for _ in range(10):
+        f_spin.update(rpm_wspin, rpm_wspin, rpm_wspin, rpm_wspin, 0.0, 0.0, 0.0, dt=dt, imu_valid=True)
+    # 14 ticks (35 ms) at -50 m/s^2 with a 1-tick ringing dip to -15 m/s^2 in the middle
+    ringing_profile = [-50.0] * 6 + [-15.0] + [-50.0] * 8
+    reset_hit = False
+    for a_val in ringing_profile:
+        out_w = f_spin.update(rpm_wspin, rpm_wspin, rpm_wspin, rpm_wspin, 0.0, a_val, 0.0, dt=dt, imu_valid=True, accel_z_m_s2=2.0)
+        if out_w["v_est"] == 0.0:
+            reset_hit = True
+            break
+    assert reset_hit, f"Sustained wall hit with wheelspin & 1-tick ringing dip failed to reset v_est (got {out_w['v_est']:.3f})"
 
 
 def test_crest_spike_and_high_speed_landing_impact_do_not_inflate_vest():
