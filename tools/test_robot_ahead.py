@@ -96,6 +96,101 @@ class LapRobotCase(unittest.TestCase):
         robot.update(None, v, DT)
         self.assertFalse(robot.found)
 
+    def test_empty_track_false_positives_suppressed(self) -> None:
+        """Empty track with shifted side walls, ramp pitch, stationary wall corners, and noise blips
+        must not cause LapRobot to latch onto phantom targets."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ring.json")
+            ring(path)
+            track, robot = KnownTrack(path, "true"), LapRobot()
+        place = track._nearest_place(*track.start[:2], 0, track.n // 2)
+        v = 2.0
+        found_frames = 0
+        # 1. Shifted side walls (outer zones 4..7 read 0.14 m closer than map) + occasional 2-frame noise blips
+        for k in range(180):
+            way = k * DT * v / track.step_m
+            pl = int(place + way) % track.n
+            me = track.mid[pl]
+            yaw = track.heading[pl]
+            track.true_pose = (me[0], me[1], yaw)
+            r = track._view(np.array([[*track.true_pose, 1.0]]), pl, kt_mod._RAYS)[0][0]
+            # Simulate real track wall 14 cm closer on the right side (zones 4..7)
+            for z in (4, 5, 6, 7):
+                r[z] = max(0.18, r[z] - 0.14)
+            # Simulate a 2-frame transient phantom in front zones
+            if k in (40, 41, 100, 101):
+                r[1] = min(r[1], 0.55)
+                r[8] = min(r[8], 0.55)
+            # Simulate a ramp pitch with short floor returns in front zones
+            pitch = math.radians(10.0) if 120 <= k < 150 else 0.0
+            if 120 <= k < 150:
+                r[1] = r[2] = r[8] = r[9] = 0.50
+            track.update(r, track.true_pose, yaw, v, pitch=pitch, odom_now=track.true_pose)
+            robot.update(track, v, DT)
+            if robot.found:
+                found_frames += 1
+
+        # 2. Stationary obstacle protruding into the track (does not move in lap coordinates)
+        static_place = (place + int(180 * DT * v / track.step_m) + int(1.2 / track.step_m)) % track.n
+        static_pt = track.mid[static_place]
+        for k in range(180, 240):
+            way = k * DT * v / track.step_m
+            pl = int(place + way) % track.n
+            me = track.mid[pl]
+            yaw = track.heading[pl]
+            track.true_pose = (me[0], me[1], yaw)
+            r = track._view(np.array([[*track.true_pose, 1.0]]), pl, kt_mod._RAYS)[0][0]
+            c, s = math.cos(yaw), math.sin(yaw)
+            ox, oy = c * (static_pt[0] - me[0]) + s * (static_pt[1] - me[1]), -s * (static_pt[0] - me[0]) + c * (static_pt[1] - me[1])
+            for z, (x0, y0, dx, dy, _) in enumerate(_ZONES):
+                along = (ox - x0) * dx + (oy - y0) * dy
+                off = abs((ox - x0) * dy - (oy - y0) * dx)
+                if along > 0.15 and off < 0.08:
+                    r[z] = min(r[z], along - math.sqrt(0.08 ** 2 - off ** 2))
+            track.update(r, track.true_pose, yaw, v, odom_now=track.true_pose)
+            robot.update(track, v, DT)
+            if robot.found:
+                found_frames += 1
+
+        self.assertEqual(found_frames, 0, f"LapRobot false-tracked on {found_frames}/240 empty-track frames")
+
+    def test_tracks_slower_and_offcenter_real_opponent(self) -> None:
+        """A real moving robot (slower and offset laterally) is confirmed and tracked accurately."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ring.json")
+            ring(path)
+            track, robot = KnownTrack(path, "true"), LapRobot()
+        place = track._nearest_place(*track.start[:2], 0, track.n // 2)
+        v_car, v_opp, gap0, lat_off = 1.6, 0.9, 1.1, 0.18
+        confirmed_k = None
+        for k in range(60):
+            t = k * DT
+            pl = int(place + t * v_car / track.step_m) % track.n
+            me = track.mid[pl]
+            yaw = track.heading[pl]
+            opp_pl = int(place + (gap0 + t * v_opp) / track.step_m) % track.n
+            opp_h = track.heading[opp_pl]
+            # Left normal of heading h is (-cos(h), -sin(h))
+            other = track.mid[opp_pl] + lat_off * np.array([-math.cos(opp_h), -math.sin(opp_h)])
+            track.true_pose = (me[0], me[1], yaw)
+            r = track._view(np.array([[*track.true_pose, 1.0]]), pl, kt_mod._RAYS)[0][0]
+            c, s = math.cos(yaw), math.sin(yaw)
+            ox, oy = c * (other[0] - me[0]) + s * (other[1] - me[1]), -s * (other[0] - me[0]) + c * (other[1] - me[1])
+            for z, (x0, y0, dx, dy, _) in enumerate(_ZONES):
+                along = (ox - x0) * dx + (oy - y0) * dy
+                off = abs((ox - x0) * dy - (oy - y0) * dx)
+                if along > 0.15 and off < 0.08:
+                    r[z] = min(r[z], along - math.sqrt(0.08 ** 2 - off ** 2))
+            track.update(r, track.true_pose, yaw, v_car, odom_now=track.true_pose)
+            robot.update(track, v_car, DT)
+            if robot.found and confirmed_k is None:
+                confirmed_k = k
+        self.assertIsNotNone(confirmed_k)
+        self.assertLess(confirmed_k, 15)
+        self.assertTrue(robot.found)
+        self.assertAlmostEqual(robot.speed, v_opp, delta=0.35)
+        self.assertGreater(robot.velocity()[1], 0.3)
+
 
 if __name__ == "__main__":
     unittest.main()
