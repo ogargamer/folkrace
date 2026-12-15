@@ -171,5 +171,56 @@ class PhoneRunTest(unittest.TestCase):
         self.assertFalse(self.state.has_live_viewer())
 
 
+class RaceFinishTimerTest(unittest.TestCase):
+    def test_stops_at_start_line_after_180s_with_known_track(self) -> None:
+        import path_planner_runner as ppr
+
+        class _StubTrack:
+            n = 257
+            start = (0.0, 0.0, 0.0)
+            good = True
+            place = 2
+
+            def _nearest_place(self, x, y, around, reach):
+                return 0
+
+        kt = _StubTrack()
+        timer = ppr.RaceFinishTimer(duration_s=180.0, max_overtime_s=25.0)
+        timer.start(1000.0, known_track=kt)
+
+        # Crossing start line BEFORE 180s must NOT stop
+        kt.place = 250
+        self.assertEqual(timer.update(1178.0, known_track=kt), (None, None))
+        kt.place = 5
+        self.assertEqual(timer.update(1179.0, known_track=kt), (None, None))
+
+        # Passing 180s mid-lap announces overtime and keeps driving until start line
+        kt.place = 180
+        ot, stop = timer.update(1180.5, known_track=kt)
+        self.assertIsNotNone(ot)
+        self.assertIsNone(stop)
+
+        # Crossing start line AFTER 180s triggers finish stop immediately
+        kt.place = 252
+        self.assertEqual(timer.update(1182.0, known_track=kt), (None, None))
+        kt.place = 3
+        ot2, stop2 = timer.update(1182.2, known_track=kt)
+        self.assertIsNone(ot2)
+        self.assertIsNotNone(stop2)
+        self.assertIn("known map start line", stop2)
+
+    def test_overtime_cap_without_map(self) -> None:
+        import path_planner_runner as ppr
+
+        timer = ppr.RaceFinishTimer(duration_s=180.0, max_overtime_s=25.0)
+        timer.start(100.0)
+        ot, stop = timer.update(280.1)
+        self.assertIsNotNone(ot)
+        self.assertIsNone(stop)
+        _, stop2 = timer.update(305.1)
+        self.assertIsNotNone(stop2)
+        self.assertIn("overtime cap", stop2)
+
+
 if __name__ == "__main__":
     unittest.main()
