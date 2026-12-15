@@ -939,6 +939,81 @@ def test_10_demonstrated_grip_bound() -> None:
     print(f"  -> PASSED (good floor {on_grip:.3f}, 0.45 floor {slippery:.3f}, recovered {est.mu_est:.3f})")
 
 
+# ------------------------------------------------------------------------------
+# TEST 11: Post-Ramp Landing Shock, Corner-Exit Unwind & Dusty Convergence After Ramp
+# ------------------------------------------------------------------------------
+def test_11_post_ramp_shock_and_unwind_immunity() -> None:
+    print("[Test 11] Post-ramp landing shocks, corner-exit unwind, and post-ramp dusty detection...")
+    est = make_estimator(mu_clean=1.00, shadow_mode=False)
+
+    # 11a. Ramp traversal followed by landing shock (35 m/s^2) and brief low-g bounce/slip flags
+    for _ in range(18):  # 0.30 s on ramp
+        est.update(
+            v_est=2.5, steer_cmd_rad=0.10, gyro_z_rad_s=1.0,
+            accel_fwd=-2.0, accel_lat=2.0, slip_state="NORMAL",
+            f_tof_m=1.5, is_on_ramp=True, pitch_deg=-12.0, dt=DT,
+        )
+    # Landing impact right after is_on_ramp turns off, then 0.25 s of unloaded bounce with UNDERSTEER/OVERSTEER flags
+    res_shock = est.update(
+        v_est=2.6, steer_cmd_rad=0.12, gyro_z_rad_s=0.5,
+        accel_fwd=-25.0, accel_lat=25.0, slip_state="OVERSTEER",
+        f_tof_m=1.5, is_on_ramp=False, pitch_deg=3.5, dt=DT,
+    )
+    assert res_shock["frozen"] and res_shock["freeze_reason"] in ("impact_shock", "post_ramp"), (
+        f"Expected shock/post_ramp freeze on landing, got {res_shock}"
+    )
+    for _ in range(15):  # 0.25 s landing bounce
+        res_bounce = est.update(
+            v_est=2.6, steer_cmd_rad=0.15, gyro_z_rad_s=1.5,
+            accel_fwd=0.0, accel_lat=3.0, slip_state="UNDERSTEER",
+            f_tof_m=1.5, is_on_ramp=False, pitch_deg=3.0, dt=DT,
+        )
+        assert res_bounce["frozen"], f"Expected post-ramp/shock freeze during landing bounce: {res_bounce}"
+    assert math.isclose(est.mu_est, 1.00, abs_tol=1e-9), f"Ramp landing shock corrupted mu_est: {est.mu_est}"
+
+    # 11b. Smooth corner-exit steering unwind (80 ms real chassis lag): must NOT false-trigger OVERSTEER
+    est.reset(mu_clean=1.00)
+    v = 2.0
+    steer_hist = [0.28] * 6
+    for _ in range(25):  # steady clean corner
+        omega = (v * math.tan(0.28)) / WHEELBASE
+        est.update(
+            v_est=v, steer_cmd_rad=0.28, gyro_z_rad_s=omega * 0.90,
+            accel_fwd=0.0, accel_lat=0.90 * GRAVITY_G, slip_state="NORMAL",
+            f_tof_m=1.5, dt=DT,
+        )
+    for k in range(12):  # smooth unwind 0.28 -> 0.0 over 200 ms with 83 ms (5-frame) yaw lag
+        s_now = max(0.0, 0.28 * (1.0 - (k + 1) / 10.0))
+        steer_hist.append(s_now)
+        s_lag = steer_hist[-6]
+        gz = ((v * math.tan(s_lag)) / WHEELBASE) * 0.90
+        a_lat = v * gz
+        est.update(
+            v_est=v, steer_cmd_rad=s_now, gyro_z_rad_s=gz,
+            accel_fwd=0.0, accel_lat=a_lat, slip_state="NORMAL",
+            f_tof_m=1.5, dt=DT,
+        )
+    assert est.updates_down == 0 and est.mu_est >= 0.99, (
+        f"Corner-exit steering unwind falsely dropped mu_est: mu={est.mu_est:.4f}, updates_down={est.updates_down}"
+    )
+
+    # 11c. Real sustained dusty floor (0.50 g) AFTER a ramp exit must still converge cleanly once settled
+    est.reset(mu_clean=0.95)
+    for _ in range(10):
+        est.update(v_est=2.2, steer_cmd_rad=0.1, gyro_z_rad_s=0.5, accel_fwd=0.0, accel_lat=2.0,
+                   is_on_ramp=True, pitch_deg=-10.0, dt=DT)
+    a_dust = 0.50 * GRAVITY_G
+    gz_dust = a_dust / 2.2
+    for _ in range(240):  # 4.0 s on dusty floor
+        est.update(
+            v_est=2.2, steer_cmd_rad=0.35, gyro_z_rad_s=gz_dust,
+            accel_fwd=0.0, accel_lat=a_dust, slip_state="UNDERSTEER",
+            f_tof_m=1.5, is_on_ramp=False, pitch_deg=0.0, dt=DT,
+        )
+    assert est.mu_est <= 0.58, f"Dusty floor failed to converge after ramp exit: mu_est={est.mu_est:.4f}"
+    print(f"  -> PASSED (landing shock mu=1.000, unwind updates_down=0, post-ramp dust -> {est.mu_est:.4f})")
+
+
 def replay_flight_db(db_spec: str, mu_clean: float = 0.92) -> int:
     """Replays OnlineTractionEstimator offline against a Pi 4 SQLite .db recording."""
     from collections import Counter
@@ -1015,6 +1090,7 @@ def main() -> int:
     test_8_cpp_dll_mu_scaling()
     test_9_closed_loop_physics_scenarios()
     test_10_demonstrated_grip_bound()
+    test_11_post_ramp_shock_and_unwind_immunity()
     print("\n" + "=" * 80)
     print("  ALL ONLINE TRACTION ESTIMATOR TESTS PASSED!")
     print("=" * 80)

@@ -361,6 +361,8 @@ def run_path_planner():
                             planner_running = True
                             if hasattr(brain, "reset_traction_estimator"):
                                 brain.reset_traction_estimator()
+                            if getattr(brain, "ramp_detector", None) is not None:
+                                brain.ramp_detector.reset()
                             open_new_log()
                             dispatch_start_hw()
                             maybe_sync_esp_mu(force=True)
@@ -369,6 +371,8 @@ def run_path_planner():
                                 f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode})"
                             )
                     elif p_cmd == "STOP":
+                        if getattr(brain, "ramp_detector", None) is not None:
+                            brain.ramp_detector.reset()
                         if planner_running:
                             planner_running = False
                             if was_driving_links_ok or was_mcu_main_connected:
@@ -387,6 +391,8 @@ def run_path_planner():
                             planner_running = True
                             if hasattr(brain, "reset_traction_estimator"):
                                 brain.reset_traction_estimator()
+                            if getattr(brain, "ramp_detector", None) is not None:
+                                brain.ramp_detector.reset()
                             open_new_log()
                             dispatch_start_hw()
                             maybe_sync_esp_mu(force=True)
@@ -395,6 +401,8 @@ def run_path_planner():
                                 f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode})"
                             )
                         else:
+                            if getattr(brain, "ramp_detector", None) is not None:
+                                brain.ramp_detector.reset()
                             planner_running = False
                             if was_driving_links_ok or was_mcu_main_connected:
                                 brake_until = time.perf_counter() + BRAKE_DURATION_S
@@ -663,6 +671,8 @@ def run_path_planner():
                 brain.recovery_manager.reset()
                 brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
                 brain.pose_tracker.reset()
+                if getattr(brain, "ramp_detector", None) is not None:
+                    brain.ramp_detector.reset()
                 # Preserve learned track flow across brief stop/starts on the same track;
                 # mark manual pause so slow wrong-way stays disarmed until forward lock re-confirms.
                 # Use NEW_SESSION_RESET_FLOW button to explicitly clear track flow from 0.
