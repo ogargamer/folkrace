@@ -349,10 +349,11 @@ AWW_EARLY_EXIT_MIN_HALF_WIDTH_M: float = 0.08       # meters min close-range lat
 # ==============================================================================
 
 ENABLE_RAMP_DETECTION: bool = True
-RAMP_SPEED_LIMIT_MPS: float = 2.7       # Speed limit (m/s) on the inclines
-# Deck limit: past the crest the car flies 2*v^2*tan(12 deg)/g, 0.4 m at 3.0 m/s, onto a 1.1 m descent. Above
-# ~3.3 m/s too little of the descent is left to brake for the hairpin. ESP32 Main caps at the same speed (kRampSpeedLimitMps).
-BRIDGE_SPEED_LIMIT_MPS: float = 3.0     # Speed limit (m/s) on the flat deck between the climb and the descent
+RAMP_SPEED_LIMIT_MPS: float = 2.5       # Speed limit (m/s) on the inclines (climb; gravity pins tyres uphill)
+# Deck & crest limit: the modular bridge drops at 17 deg (slope 0.305), so past the crest the car flies
+# 2*v^2*tan(17 deg)/g (~0.56 m at 3.0 m/s -> 4 g slam, vs ~0.30 m at 2.2 m/s -> planted descent).
+# Capping the flat deck below climb speed slows the car on flat grip before the crest and preserves braking room for the hairpin.
+BRIDGE_SPEED_LIMIT_MPS: float = 2.2     # Speed limit (m/s) on the flat deck approaching the descent crest
 BRIDGE_MAX_TIME_S: float = 0.80         # The deck limit always ends after this time, whatever the IMU says
 BRIDGE_MIN_CLIMB_S: float = 0.20        # Only an incline held this long counts as a climb (bumps do not)
 BRIDGE_REARM_S: float = 3.0             # An opposite incline this soon after a climb is its descent, not a new climb
@@ -522,14 +523,14 @@ LINE_GRIP: float = 20.0                 # guide: cornering the optimiser may pla
 LINE_CONVERGE_M: float = 0.22           # half of an offset is steered away on this way...
 LINE_CONVERGE_S: float = 0.06           # ...plus this much per m/s
 LINE_STEER_LEAD_S: float = 0.02
-LINE_SPEED_LEAD_S: float = -0.10         # negative: the motors answer sooner than the steering
+LINE_SPEED_LEAD_S: float = 0.0           # aligned with actuator-latency anchor (negative <= -0.10 clamped to guide_s[0] and killed braking FF)
 LINE_SPEED_TAU_S: float = 0.12          # the ESP32 turns this speed error (s) into acceleration
-LINE_LAT_ACCEL: float = 8.0             # speed limit in turns tighter than the line's
+LINE_LAT_ACCEL: float = 7.8             # speed limit in turns tighter than the line's
 LINE_WHEELBASE_M: float = 0.144         # tan(steer) = curvature * (this + LINE_UNDERSTEER * speed^2)
 LINE_UNDERSTEER: float = 0.0042
 LINE_COSTMAP_M: float = 0.60            # so far ahead the line must be free in the costmap, like any other path
 LINE_CLEAR_M: float = 0.14              # room around returns the map does not explain, from the car's middle line
-LINE_SPEED_SCALE: float = 1.10          # on the speeds of the line
+LINE_SPEED_SCALE: float = 1.03          # on the speeds of the line (keeps headroom for real-world wheel_scale & braking)
 
 # Robots ahead (brain/robot_ahead.py). The two switches can also be genes of the same name in small letters.
 BRAKE_FOR_MOVING: int = 1               # 1 = brake instead of reversing while the thing close ahead moves
