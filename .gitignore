@@ -26,7 +26,8 @@ temp/
 *.bak
 *.tmp
 compile_commands.json
-data/recordings/
+data/recordings/*
+!data/recordings/session_20261215_231123.flog
 # The track last tested or uploaded from the Track Studio
 data/maps/
 track_studio.wbt
