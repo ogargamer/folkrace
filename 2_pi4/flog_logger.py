@@ -1130,27 +1130,28 @@ class BinaryFlightLogger:
             self.worker_thread = None
         try:
             buf = bytearray()
-            count = 0
+            buf_frames = 0
             while True:
                 try:
                     chunk = self.queue.get_nowait()
                 except queue.Empty:
                     break
                 if isinstance(chunk, tuple) and chunk[0] == "__ROTATE__":
-                    self._write(buf, count)
-                    buf, count = bytearray(), 0
+                    self._write(buf, buf_frames)
+                    buf, buf_frames = bytearray(), 0
                     self._switch_file(chunk[2], chunk[3])
                     continue
                 buf.extend(chunk)
-                count += 1
-            self._write(buf, count)
+                if chunk[:2] == FRAME_SYNC:
+                    buf_frames += 1
+            self._write(buf, buf_frames)
         except Exception as e:
             print(f"[FlogLogger] Flush error on stop: {e}")
         self._close_file()
         self._pending = None
         print(f"[FlogLogger] Stopped. Frames: {self.total_frames_recorded}, Dropped: {self.dropped_frames}")
 
-    def _write(self, buf: bytearray, count: int) -> None:
+    def _write(self, buf: bytearray, frame_count: int) -> None:
         """Appends to the current file, creating it on its first data."""
         if not buf:
             return
@@ -1166,7 +1167,7 @@ class BinaryFlightLogger:
             self.total_bytes_written += len(header)
         self._fp.write(buf)
         self._fp.flush()
-        self.total_frames_recorded += count
+        self.total_frames_recorded += frame_count
         self.total_bytes_written += len(buf)
 
     def _close_file(self) -> None:
@@ -1277,6 +1278,7 @@ class BinaryFlightLogger:
             read_cpu_temp_c = read_throttled_bits = None
 
         buf = bytearray()
+        buf_records = 0
         buf_frames = 0
         last_flush = time.monotonic()
         last_fsync = last_flush
@@ -1285,14 +1287,15 @@ class BinaryFlightLogger:
         disk_check_counter = 0
 
         def _flush() -> None:
-            nonlocal buf_frames, last_flush, dirty_since_fsync, disk_check_counter
+            nonlocal buf_records, buf_frames, last_flush, dirty_since_fsync, disk_check_counter
             try:
                 self._write(buf, buf_frames)
                 dirty_since_fsync = True
-                disk_check_counter += buf_frames
+                disk_check_counter += buf_records
             except Exception as e:
                 print(f"[FlogLogger] Write error: {e}")
             buf.clear()
+            buf_records = 0
             buf_frames = 0
             last_flush = time.monotonic()
 
@@ -1310,15 +1313,17 @@ class BinaryFlightLogger:
                         dirty_since_fsync = False
                         break
                     buf.extend(item)
-                    buf_frames += 1
-                    if buf_frames >= self.batch_frames:
+                    buf_records += 1
+                    if item[:2] == FRAME_SYNC:
+                        buf_frames += 1
+                    if buf_records >= self.batch_frames:
                         break
                     item = self.queue.get_nowait()
             except queue.Empty:
                 pass
 
             now = time.monotonic()
-            if (buf_frames >= self.batch_frames) or (buf_frames > 0 and (now - last_flush) >= self.flush_interval_s):
+            if (buf_records >= self.batch_frames) or (buf_records > 0 and (now - last_flush) >= self.flush_interval_s):
                 _flush()
 
             if dirty_since_fsync and (now - last_fsync) >= self.fsync_interval_s and self._fp is not None:
@@ -1333,7 +1338,7 @@ class BinaryFlightLogger:
                 disk_check_counter = 0
                 self._check_disk_space()
 
-        if buf_frames > 0:
+        if buf_records > 0:
             _flush()
 
     def _cleanup_old_session_files(self) -> None:
@@ -1488,20 +1493,50 @@ def read_flog_file(flog_path: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]
     return reader.header, frames, stats
 
 
+_FLOG_FRAME_COUNT_CACHE: Dict[Tuple[str, int, int], int] = {}
+
+
 def get_flog_frame_count(flog_path: str) -> int:
-    """Fast O(1) frame count estimate from header length and file size (counts event records too)."""
+    """Counts 60 Hz FRAME_SYNC frames in a .flog file (cached by path, size, mtime)."""
     try:
-        file_size = os.path.getsize(flog_path)
+        st = os.stat(flog_path)
+        file_size = st.st_size
         if file_size < HEADER_PREFIX_SIZE:
             return 0
+        cache_key = (os.path.abspath(flog_path), int(file_size), int(st.st_mtime_ns))
+        cached = _FLOG_FRAME_COUNT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
         with open(flog_path, "rb") as fp:
             raw_prefix = fp.read(HEADER_PREFIX_SIZE)
-        if len(raw_prefix) < HEADER_PREFIX_SIZE:
-            return 0
-        magic, version, frame_size, _, meta_len, _ = HEADER_PREFIX_STRUCT.unpack(raw_prefix)
-        if magic != FLOG_MAGIC or version not in FLOG_SUPPORTED_VERSIONS or frame_size <= 0:
-            return 0
-        payload_bytes = file_size - (HEADER_PREFIX_SIZE + meta_len)
-        return max(0, payload_bytes // frame_size)
+            if len(raw_prefix) < HEADER_PREFIX_SIZE:
+                return 0
+            magic, version, frame_size, _, meta_len, _ = HEADER_PREFIX_STRUCT.unpack(raw_prefix)
+            if magic != FLOG_MAGIC or version not in FLOG_SUPPORTED_VERSIONS or frame_size <= 0:
+                return 0
+            data_offset = HEADER_PREFIX_SIZE + meta_len
+            payload_bytes = max(0, file_size - data_offset)
+            if version < 3:
+                count = payload_bytes // frame_size
+            else:
+                fp.seek(data_offset)
+                chunk_bytes = frame_size * 2048
+                count = 0
+                while True:
+                    chunk = fp.read(chunk_bytes)
+                    if not chunk:
+                        break
+                    limit = len(chunk) - frame_size + 1
+                    for off in range(0, limit, frame_size):
+                        if chunk[off : off + 2] == FRAME_SYNC:
+                            count += 1
+                    if len(chunk) < chunk_bytes:
+                        break
+
+        if len(_FLOG_FRAME_COUNT_CACHE) >= 256:
+            _FLOG_FRAME_COUNT_CACHE.clear()
+        _FLOG_FRAME_COUNT_CACHE[cache_key] = count
+        return count
     except Exception:
         return 0

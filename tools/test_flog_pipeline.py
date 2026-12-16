@@ -1252,6 +1252,8 @@ def test_mcu_400hz_end_to_end(tmp_dir: Path):
     _, frames, stats = read_flog_file(logger.flog_path)
     expected_ticks = n_frames * ticks_per_frame
     assert len(frames) == n_frames
+    assert logger.total_frames_recorded == n_frames, logger.total_frames_recorded
+    assert get_flog_frame_count(logger.flog_path) == n_frames, get_flog_frame_count(logger.flog_path)
     assert stats["mcu_400hz_count"] == expected_ticks, stats["mcu_400hz_count"]
 
     # 4. Reconstruct .flog -> .db and verify TelemetryLogReader + FlightSession + export + sim_vs_real

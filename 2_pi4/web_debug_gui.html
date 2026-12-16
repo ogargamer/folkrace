@@ -1198,6 +1198,8 @@
               <span style="color:var(--text-secondary);">Log:</span>
               <select id="prevSessionSelect"
                 style="flex:1;min-width:0;background:var(--bg-secondary,#111827);color:var(--text-primary);border:1px solid var(--border-color,#334155);border-radius:4px;padding:2px 4px;font-size:11px;"></select>
+              <button id="btnRefreshSessions" title="Refresh log list &amp; select latest"
+                style="padding:2px 7px;font-size:11px;line-height:1.2;flex-shrink:0;">🔄</button>
             </div>
           </div>
         </div>
@@ -3858,8 +3860,8 @@
           tfLine.style.color = "var(--accent-cyan)";
         }
         appendMcuConsole(">>> Started new .flog session and cleared IMU Track Flow map (recording from 0)");
-        if (typeof loadSessions === "function") {
-          setTimeout(() => { try { loadSessions(); } catch (_) {} }, 500);
+        if (typeof refreshPiSessions === "function") {
+          setTimeout(() => { try { refreshPiSessions(true); } catch (_) {} }, 500);
         }
       } catch (err) {
         appendMcuConsole(`[ERROR] New Session + Reset Track Flow failed: ${err.message}`);
@@ -5534,6 +5536,11 @@
     }
 
     // Server Status / System Info
+    let lastKnownSessionId = "";
+    let userPinnedOldSession = false;
+    let statusPollCount = 0;
+    let isRefreshingSessions = false;
+
     async function fetchStatus() {
       try {
         const res = await fetch("/api/status");
@@ -5549,7 +5556,19 @@
           if (elRec400) elRec400.innerText = mcu400TotalSamples;
           document.getElementById("recSize").innerText = `${data.file_size_mb || 0} MB`;
           document.getElementById("diskFree").innerText = `${data.disk_free_gb || "--"} GB`;
+          const liveSid = data.session_id || "none";
           document.getElementById("sessionName").innerText = `Session: ${data.session_id || "active"}`;
+          if (!isLocalReplay) {
+            statusPollCount += 1;
+            const sessionChanged = (liveSid !== "none" && liveSid !== lastKnownSessionId);
+            if (sessionChanged) {
+              lastKnownSessionId = liveSid;
+              userPinnedOldSession = false;
+              refreshPiSessions(true);
+            } else if (statusPollCount % 5 === 0) {
+              refreshPiSessions(false);
+            }
+          }
           document.getElementById("freqBadge").innerText = `${Math.round(data.loop_hz || 60)} Hz`;
           if (typeof data.servo_center_us === "number" && data.servo_center_us !== servoCenterUs) {
             servoCenterUs = data.servo_center_us;
@@ -5748,17 +5767,28 @@
     });
 
     // Populate current + past/crashed sessions from Pi SD card (hidden in local replay mode)
-    async function refreshPiSessions() {
-      if (isLocalReplay) return;
+    async function refreshPiSessions(selectLatest = false) {
+      if (isLocalReplay || isRefreshingSessions) return;
+      isRefreshingSessions = true;
       try {
         const res = await fetch("/api/sessions");
         if (!res.ok) return;
         const sessions = await res.json();
         const visible = (sessions || []).filter(s => s.is_current || s.frames > 0);
+        visible.sort((a, b) => {
+          if (Boolean(a.is_current) !== Boolean(b.is_current)) return a.is_current ? -1 : 1;
+          return (b.mtime || 0) - (a.mtime || 0);
+        });
         const row = document.getElementById("prevSessionsRow");
         const sel = document.getElementById("prevSessionSelect");
         if (!visible.length) {
-          row.style.display = "none";
+          sel.innerHTML = "";
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "No logs recorded yet";
+          opt.disabled = true;
+          sel.appendChild(opt);
+          row.style.display = "flex";
           return;
         }
         const prevChoice = sel.value;
@@ -5772,13 +5802,39 @@
             : `${s.filename} (${s.frames}f, ${mb} MB)`;
           sel.appendChild(opt);
         }
-        if (prevChoice && [...sel.options].some(o => o.value === prevChoice)) {
+        if (selectLatest || !userPinnedOldSession) {
+          const curOpt = [...sel.options].find(o => o.value === "__CURRENT__");
+          sel.value = curOpt ? "__CURRENT__" : sel.options[0].value;
+          userPinnedOldSession = false;
+        } else if (prevChoice && [...sel.options].some(o => o.value === prevChoice)) {
           sel.value = prevChoice;
         }
         row.style.display = "flex";
       } catch (_) { }
+      finally {
+        isRefreshingSessions = false;
+      }
     }
-    refreshPiSessions();
+
+    document.getElementById("prevSessionSelect").addEventListener("change", (e) => {
+      const sel = e.target;
+      userPinnedOldSession = (sel.selectedIndex > 0 && sel.value !== "__CURRENT__");
+    });
+
+    document.getElementById("btnRefreshSessions").addEventListener("click", async () => {
+      const btn = document.getElementById("btnRefreshSessions");
+      userPinnedOldSession = false;
+      btn.disabled = true;
+      btn.textContent = "⏳";
+      try {
+        await refreshPiSessions(true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔄";
+      }
+    });
+
+    refreshPiSessions(true);
 
     // Open / upload a local .db file (active in local --replay server mode)
     const fileOpenLocalDb = document.getElementById("fileOpenLocalDb");

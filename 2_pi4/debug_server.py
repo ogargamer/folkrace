@@ -1486,7 +1486,7 @@ class DebugHTTPRequestHandler(BaseHTTPRequestHandler):
                 candidates.append((st.st_mtime, st.st_size + wal_size, fname, fpath))
             except Exception:
                 pass
-        candidates.sort(key=lambda item: item[0], reverse=True)
+        candidates.sort(key=lambda item: (item[2] == cur_name, item[0]), reverse=True)
 
         sessions = []
         for mtime, total_size, fname, fpath in candidates[:12]:
