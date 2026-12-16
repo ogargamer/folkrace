@@ -16,7 +16,11 @@ description: SSH connection, command execution, and code deployment for Raspberr
 - If it exits 1, **stop immediately**: do NOT rerun it in a loop and do NOT run your own scans. Tell the user the Pi is unreachable (e.g. still booting, brownout, power off, or network loss) and ask how to proceed.
 
 ## Quick Commands
-- **Upload code**: `python tools/pi_connect.py --sync` (never a hand `scp`: it skips the git snapshot the flight logs name)
+- **Upload code ("upload" = Pi deploy, not `git push`)**: `python tools/pi_connect.py --sync` (uploads `2_pi4/`, `brain/` Python, `best_planner_genome.json`, and `build_info.json`; never a hand `scp`, which skips the git snapshot the flight logs name)
+- **What `--sync` skips**:
+  - **C++ planner/costmap (`.so`)**: stop service (`sudo systemctl stop folkrace`), `scp` updated `5_webots/simulation/my_project/controllers/tof_path_planner/cpp/*.cpp` and `*.hpp` (and `2_pi4/build_so.sh` if changed) to `/home/admin/folkrace/cpp/`, run `bash /home/admin/folkrace/build_so.sh` on the Pi, then `--sync --restart`.
+  - **Track map**: upload with `--map <name>_map.json` or remove with `--remove-map`.
+  - **MCU firmware**: flash `3_esp32/` via `esp32-pi-flash` and `4_stm32/` via `stm32-dfu`.
 - **Upload a track map with its racing line**: `python tools/pi_connect.py --map <name>_map.json` (`--remove-map` takes it away again). The Track Studio button does the same.
-- **Run command**: `ssh robot "<command>"`
-- **Check USB/Serial**: `ssh robot "ls -l /dev/ttyUSB* /dev/ttyACM*"`
+- **Run command**: `python tools/pi_connect.py --run "<command>"`
+- **Check USB/Serial**: `python tools/pi_connect.py --run "ls -l /dev/serial/by-id/ /dev/ttyACM*"`

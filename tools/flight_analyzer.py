@@ -349,8 +349,11 @@ class FlightSession:
         self.frame_index_by_id: Dict[int, int] = {}
         self.mode_transitions: List[Dict[str, Any]] = []
         self.mcu_logs: List[Dict[str, Any]] = []
+        self.mcu_400hz: List[Dict[str, Any]] = []
+        self.n_mcu_400hz: int = 0
 
         self._load_frames()
+        self._load_mcu_400hz()
         self._build_arrays()
         self._build_timelines()
 
@@ -555,6 +558,57 @@ class FlightSession:
             }
             self.frame_index_by_id[fid] = len(self.frames)
             self.frames.append(frame_entry)
+
+    def _load_mcu_400hz(self):
+        """Loads optional high-rate 400 Hz MCU tick rows from the mcu_400hz table."""
+        conn = _open_sqlite_ro(self.db_path)
+        try:
+            cur = conn.cursor()
+            exists = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcu_400hz' LIMIT 1;"
+            ).fetchone()
+            if not exists:
+                self.mcu_400hz = []
+                self.n_mcu_400hz = 0
+                return
+            rows = cur.execute(
+                """
+                SELECT sample_id, frame_id, step_counter, timestamp, sim_time, mcu_ts_us,
+                       driver_steer_deg, steer_actual_deg, delta_gyro_deg,
+                       gyro_z, omega_ref, v_cmd, v_est,
+                       fl_rpm, fr_rpm, rl_rpm, rr_rpm, slip_state, flags
+                FROM mcu_400hz
+                ORDER BY sample_id ASC;
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+        self.mcu_400hz = [
+            {
+                "sample_id": int(r[0]),
+                "frame_id": int(r[1]),
+                "step_counter": int(r[2]),
+                "timestamp": float(r[3]),
+                "sim_time": float(r[4]),
+                "mcu_ts_us": int(r[5]),
+                "driver_steer_deg": float(r[6]),
+                "steer_actual_deg": float(r[7]),
+                "delta_gyro_deg": float(r[8]),
+                "gyro_z": float(r[9]),
+                "omega_ref": float(r[10]),
+                "v_cmd": float(r[11]),
+                "v_est": float(r[12]),
+                "fl_rpm": int(r[13]),
+                "fr_rpm": int(r[14]),
+                "rl_rpm": int(r[15]),
+                "rr_rpm": int(r[16]),
+                "slip_state": str(r[17]),
+                "flags": int(r[18]),
+            }
+            for r in rows
+        ]
+        self.n_mcu_400hz = len(self.mcu_400hz)
 
     def _build_arrays(self):
         n = len(self.frames)
@@ -1321,9 +1375,114 @@ class FlightSession:
             "shield_pct": round(float(np.mean(self.shield_active[drv_sl]) * 100.0), 1),
             "wrong_way_frames": int(np.sum(self.is_wrong_way)),
             "race": self._race_kpis(),
+            "mcu_400hz": self._compute_400hz_kpis(),
             "modes": dict(sorted(mode_counts.items(), key=lambda x: -x[1])),
             "statuses": dict(sorted(status_counts.items(), key=lambda x: -x[1])),
             "tof_channels": tof_channels,
+        }
+
+    def _compute_400hz_kpis(self) -> Optional[Dict[str, Any]]:
+        """Computes 2.5 ms-resolution actuator/IMU/E-Diff KPIs from mcu_400hz ticks."""
+        if self.n_mcu_400hz < 20:
+            return None
+
+        ts_u32 = np.array([s["mcu_ts_us"] for s in self.mcu_400hz], dtype=np.int64) & 0xFFFFFFFF
+        dts_s = (np.diff(ts_u32) & 0xFFFFFFFF).astype(np.float64) * 1e-6
+        valid_dt = dts_s[(dts_s > 0.0005) & (dts_s < 0.1)]
+        med_dt = float(np.median(valid_dt)) if len(valid_dt) else (1.0 / 400.0)
+        eff_hz = round(1.0 / max(1e-6, med_dt), 1)
+        gap_gt5ms = int(np.sum((dts_s > 0.005) & (dts_s < 1.0)))
+
+        drv_fids = {f["frame_id"] for f in self.frames if f["is_driving"] == 1}
+        fids = np.array([s["frame_id"] for s in self.mcu_400hz], dtype=np.int64)
+        flags = np.array([s["flags"] for s in self.mcu_400hz], dtype=np.int32)
+        v_est = np.array([s["v_est"] for s in self.mcu_400hz], dtype=np.float64)
+        v_cmd = np.array([s["v_cmd"] for s in self.mcu_400hz], dtype=np.float64)
+        drv_str = np.array([s["driver_steer_deg"] for s in self.mcu_400hz], dtype=np.float64)
+        act_str = np.array([s["steer_actual_deg"] for s in self.mcu_400hz], dtype=np.float64)
+        dg = np.array([s["delta_gyro_deg"] for s in self.mcu_400hz], dtype=np.float64)
+        gz = np.array([s["gyro_z"] for s in self.mcu_400hz], dtype=np.float64)
+        slip_list = [s["slip_state"] for s in self.mcu_400hz]
+
+        if drv_fids:
+            drv_mask = np.array([(fid in drv_fids) for fid in fids], dtype=bool)
+        else:
+            drv_mask = (np.abs(v_est) > 0.15) | ((flags & 0x80) != 0)
+        if int(np.sum(drv_mask)) < 20:
+            drv_mask = np.ones(self.n_mcu_400hz, dtype=bool)
+
+        n_drv = int(np.sum(drv_mask))
+        fs = eff_hz if eff_hz > 10.0 else 400.0
+
+        def _xcorr_lag_ms(a: np.ndarray, b: np.ndarray, max_s: float = 0.25) -> float:
+            if len(a) < 40:
+                return 0.0
+            win = max(5, int(round(fs)))
+            if len(a) > win:
+                k = np.ones(win, dtype=np.float64) / win
+                ah = a - np.convolve(a, k, mode="same")
+                bh = b - np.convolve(b, k, mode="same")
+            else:
+                ah = a - np.mean(a)
+                bh = b - np.mean(b)
+            if float(np.std(ah)) < 1e-6 or float(np.std(bh)) < 1e-6:
+                return 0.0
+            max_k = min(int(max_s * fs), len(ah) // 3)
+            best_k, best_r = 0, -2.0
+            for lag in range(max_k + 1):
+                x = ah[: len(ah) - lag] if lag else ah
+                y = bh[lag:] if lag else bh
+                sx = float(np.std(x))
+                sy = float(np.std(y))
+                if sx < 1e-9 or sy < 1e-9:
+                    continue
+                r = float(np.dot(x - np.mean(x), y - np.mean(y)) / (len(x) * sx * sy))
+                if r > best_r:
+                    best_r = r
+                    best_k = lag
+            return round(1000.0 * best_k / fs, 1)
+
+        drv_d = drv_str[drv_mask]
+        act_d = act_str[drv_mask]
+        gz_d = gz[drv_mask]
+        vc_d = v_cmd[drv_mask]
+        ve_d = v_est[drv_mask]
+        dg_abs = np.abs(dg[drv_mask])
+        fl_d = flags[drv_mask]
+
+        spec = np.abs(np.fft.rfft(drv_d - np.mean(drv_d))) ** 2
+        freqs = np.fft.rfftfreq(len(drv_d), 1.0 / fs)
+        band = (freqs > 0.3) & (freqs < 10.0)
+        wob_pct = round(float(100.0 * np.sum(spec[(freqs >= 1.5) & (freqs < 6.0)]) / (np.sum(spec) + 1e-12)), 1)
+        peak_hz = round(float(freqs[np.argmax(spec * band)]), 2) if np.any(band) and float(np.sum(spec * band)) > 0 else 0.0
+
+        os_cnt = sum(1 for i, m in enumerate(drv_mask) if m and slip_list[i] == "OVERSTEER")
+        us_cnt = sum(1 for i, m in enumerate(drv_mask) if m and slip_list[i] == "UNDERSTEER")
+
+        return {
+            "samples": self.n_mcu_400hz,
+            "driving_samples": n_drv,
+            "effective_hz": eff_hz,
+            "gap_gt5ms_count": gap_gt5ms,
+            "lag_driver_to_act_ms": _xcorr_lag_ms(drv_d, act_d),
+            "lag_driver_to_gyro_ms": _xcorr_lag_ms(drv_d, gz_d),
+            "lag_act_to_gyro_ms": _xcorr_lag_ms(act_d, gz_d),
+            "lag_vcmd_to_vest_ms": _xcorr_lag_ms(vc_d, ve_d),
+            "delta_gyro_abs_deg": _percentile_summary(dg_abs),
+            "delta_gyro_gt4_pct": round(float(np.mean(dg_abs >= 4.0) * 100.0), 1),
+            "countersteer_pct": round(float(np.mean((fl_d & 0x10) != 0) * 100.0), 1),
+            "abs_active_pct": {
+                "FL": round(float(np.mean((fl_d & 0x01) != 0) * 100.0), 1),
+                "FR": round(float(np.mean((fl_d & 0x02) != 0) * 100.0), 1),
+                "RL": round(float(np.mean((fl_d & 0x04) != 0) * 100.0), 1),
+                "RR": round(float(np.mean((fl_d & 0x08) != 0) * 100.0), 1),
+            },
+            "slip_pct": {
+                "OVERSTEER": round(100.0 * os_cnt / max(1, n_drv), 1),
+                "UNDERSTEER": round(100.0 * us_cnt / max(1, n_drv), 1),
+            },
+            "steer_wobble_1p5_6hz_pct": wob_pct,
+            "steer_peak_hz": peak_hz,
         }
 
     def build_digest(self, max_episodes: int = 15) -> Dict[str, Any]:
@@ -1343,6 +1502,7 @@ class FlightSession:
                 "git_commit": self.git_commit,
                 "total_frames": self.n_frames,
                 "driving_frames": int(np.sum(self.is_driving == 1)),
+                "mcu_400hz_samples": self.n_mcu_400hz,
                 "frame_range": [int(self.frame_ids[0]), int(self.frame_ids[-1])] if self.n_frames else [0, 0],
                 "wall_duration_s": cont["wall_duration_s"],
                 "driving_seconds": cont["driving_seconds"],
@@ -1406,6 +1566,55 @@ class FlightSession:
                 "reasons": f["anomaly_reasons"],
             })
         return rows
+
+    def inspect_mcu_400hz(
+        self,
+        start: float,
+        end: float,
+        by_time: bool = False,
+        stride: int = 1,
+    ) -> List[Dict[str, Any]]:
+        """Returns 400 Hz MCU tick rows within a frame_id or sim_time window."""
+        stride = max(1, int(stride))
+        matched: List[Dict[str, Any]] = []
+        for s in self.mcu_400hz:
+            key_val = s["sim_time"] if by_time else s["frame_id"]
+            if start <= key_val <= end:
+                matched.append(s)
+        sliced = matched[::stride]
+        out: List[Dict[str, Any]] = []
+        for s in sliced:
+            fl = s["flags"]
+            abs_wheels = "".join(
+                name for bit, name in ((1, "FL"), (2, "FR"), (4, "RL"), (8, "RR")) if fl & bit
+            ) or "-"
+            tags = []
+            if fl & 0x10:
+                tags.append("CS")
+            if fl & 0x20:
+                tags.append("RAMP")
+            if not (fl & 0x40):
+                tags.append("NO_IMU")
+            if not (fl & 0x80):
+                tags.append("STOP")
+            out.append({
+                "sample_id": s["sample_id"],
+                "frame_id": s["frame_id"],
+                "sim_time": round(s["sim_time"], 3),
+                "mcu_ts_ms": round(s["mcu_ts_us"] / 1000.0, 2),
+                "driver_steer_deg": round(s["driver_steer_deg"], 1),
+                "steer_actual_deg": round(s["steer_actual_deg"], 1),
+                "delta_gyro_deg": round(s["delta_gyro_deg"], 1),
+                "gyro_z": round(s["gyro_z"], 3),
+                "omega_ref": round(s["omega_ref"], 3),
+                "v_cmd": round(s["v_cmd"], 2),
+                "v_est": round(s["v_est"], 2),
+                "rpms": [s["fl_rpm"], s["fr_rpm"], s["rl_rpm"], s["rr_rpm"]],
+                "slip_state": s["slip_state"],
+                "abs": abs_wheels,
+                "flags": ",".join(tags) if tags else "-",
+            })
+        return out
 
     def inspect_frame(self, frame_id: int, include_radar: bool = True) -> Dict[str, Any]:
         """Returns deep single-frame inspection plus optional 2D ASCII radar."""
@@ -1531,6 +1740,7 @@ class FlightSession:
             "mcu_msg": str(p.get("mcu_msg") or ""),
             "mcu_log": [str(x) for x in (p.get("mcu_log") or [])][-5:],
             "mcu_status": _mcu_status_line(p),
+            "mcu_400hz_ticks": self.inspect_mcu_400hz(int(frame_id), int(frame_id)),
         }
         if include_radar:
             out["ascii_radar"] = render_ascii_radar(f)
@@ -1685,6 +1895,20 @@ class FlightSession:
                     ] + [round(x, 3) for x in f["tof_ranges_raw"]]
                     writer.writerow(row)
             outputs["csv"] = str(csv_path)
+            if self.mcu_400hz:
+                m400_csv = dest / "mcu_400hz.csv"
+                m400_cols = [
+                    "sample_id", "frame_id", "step_counter", "timestamp", "sim_time", "mcu_ts_us",
+                    "driver_steer_deg", "steer_actual_deg", "delta_gyro_deg",
+                    "gyro_z", "omega_ref", "v_cmd", "v_est",
+                    "fl_rpm", "fr_rpm", "rl_rpm", "rr_rpm", "slip_state", "flags",
+                ]
+                with open(m400_csv, "w", newline="", encoding="utf-8") as fh:
+                    w400 = csv.writer(fh)
+                    w400.writerow(m400_cols)
+                    for s in self.mcu_400hz:
+                        w400.writerow([s[c] for c in m400_cols])
+                outputs["mcu_400hz_csv"] = str(m400_csv)
 
         if "npz" in req_formats:
             n = self.n_frames
@@ -1759,6 +1983,28 @@ class FlightSession:
                 pose=pose_arr,
             )
             outputs["npz"] = str(npz_path)
+            if self.mcu_400hz:
+                m400_npz = dest / "mcu_400hz.npz"
+                np.savez_compressed(
+                    m400_npz,
+                    sample_id=np.array([s["sample_id"] for s in self.mcu_400hz], dtype=np.int64),
+                    frame_id=np.array([s["frame_id"] for s in self.mcu_400hz], dtype=np.int64),
+                    step_counter=np.array([s["step_counter"] for s in self.mcu_400hz], dtype=np.int64),
+                    timestamp=np.array([s["timestamp"] for s in self.mcu_400hz], dtype=np.float64),
+                    sim_time=np.array([s["sim_time"] for s in self.mcu_400hz], dtype=np.float64),
+                    mcu_ts_us=np.array([s["mcu_ts_us"] for s in self.mcu_400hz], dtype=np.uint32),
+                    driver_steer_deg=np.array([s["driver_steer_deg"] for s in self.mcu_400hz], dtype=np.float32),
+                    steer_actual_deg=np.array([s["steer_actual_deg"] for s in self.mcu_400hz], dtype=np.float32),
+                    delta_gyro_deg=np.array([s["delta_gyro_deg"] for s in self.mcu_400hz], dtype=np.float32),
+                    gyro_z=np.array([s["gyro_z"] for s in self.mcu_400hz], dtype=np.float32),
+                    omega_ref=np.array([s["omega_ref"] for s in self.mcu_400hz], dtype=np.float32),
+                    v_cmd=np.array([s["v_cmd"] for s in self.mcu_400hz], dtype=np.float32),
+                    v_est=np.array([s["v_est"] for s in self.mcu_400hz], dtype=np.float32),
+                    rpms_act=np.array([[s["fl_rpm"], s["fr_rpm"], s["rl_rpm"], s["rr_rpm"]] for s in self.mcu_400hz], dtype=np.int16),
+                    slip_state=np.array([s["slip_state"] for s in self.mcu_400hz]),
+                    flags=np.array([s["flags"] for s in self.mcu_400hz], dtype=np.uint8),
+                )
+                outputs["mcu_400hz_npz"] = str(m400_npz)
 
         if "parquet" in req_formats:
             try:
@@ -1925,6 +2171,13 @@ def compare_sessions(db_a: str | Path, db_b: str | Path) -> Dict[str, Any]:
         ("Shield Eps / min", _rate_per_min(eps_a, "SHIELD_EVADE", ca["driving_seconds"]), _rate_per_min(eps_b, "SHIELD_EVADE", cb["driving_seconds"])),
         ("Stall Eps / min", _rate_per_min(eps_a, "STALL", ca["driving_seconds"]), _rate_per_min(eps_b, "STALL", cb["driving_seconds"])),
     ]
+    m4a, m4b = ka.get("mcu_400hz"), kb.get("mcu_400hz")
+    if isinstance(m4a, dict) and isinstance(m4b, dict):
+        metrics.extend([
+            ("400 Hz drv->gyro lag (ms)", m4a.get("lag_driver_to_gyro_ms", 0.0), m4b.get("lag_driver_to_gyro_ms", 0.0)),
+            ("400 Hz |delta_gyro| p95 (deg)", m4a.get("delta_gyro_abs_deg", {}).get("p95", 0.0), m4b.get("delta_gyro_abs_deg", {}).get("p95", 0.0)),
+            ("400 Hz Steer Wobble 1.5-6Hz (%)", m4a.get("steer_wobble_1p5_6hz_pct", 0.0), m4b.get("steer_wobble_1p5_6hz_pct", 0.0)),
+        ])
 
     comparisons = []
     for name, va, vb in metrics:
@@ -1984,9 +2237,10 @@ def format_digest_markdown(digest: Dict[str, Any]) -> str:
         f"- **Session ID**: `{s['session_id']}` | **Schema**: v{s['schema_version']} | "
         f"**Git**: `{s['git_commit'] or 'unknown'}` | **Size**: {s['file_size_mb']} MB"
     )
+    m400_note = f" | **400 Hz ticks**: {s['mcu_400hz_samples']}" if s.get("mcu_400hz_samples") else ""
     lines.append(
         f"- **Frames**: {s['total_frames']} total (`{s['frame_range'][0]}..{s['frame_range'][1]}`), "
-        f"{s['driving_frames']} driving | **Rate**: {s['effective_hz']} Hz"
+        f"{s['driving_frames']} driving | **Rate**: {s['effective_hz']} Hz{m400_note}"
     )
     lines.append(
         f"- **Duration & Distance**: {s['wall_duration_s']}s wall, {s['driving_seconds']}s driving, "
@@ -2030,6 +2284,21 @@ def format_digest_markdown(digest: Dict[str, Any]) -> str:
         scout = {None: "unknown", True: "path scout", False: "ray scout"}[ra["path_scout"]]
         known = f"own place on the map {ra['map_good_pct']}%, on the known line {ra['on_line_pct']}%" if ra["has_map"] else "no map"
         lines.append(f"| Track knowledge | learned walls / map / scout | learned walls used {ra['learned_walls_pct']}%, {known}, {scout} |")
+    m4 = k.get("mcu_400hz")
+    if isinstance(m4, dict):
+        dg = m4["delta_gyro_abs_deg"]
+        ab = m4["abs_active_pct"]
+        sl = m4["slip_pct"]
+        lines.append(
+            f"| MCU 400 Hz | rate / gaps / true lags | {m4['samples']} ticks @ {m4['effective_hz']} Hz (gaps>5ms={m4['gap_gt5ms_count']}), "
+            f"lags: drv->act={m4['lag_driver_to_act_ms']}ms, drv->gyro={m4['lag_driver_to_gyro_ms']}ms, "
+            f"act->gyro={m4['lag_act_to_gyro_ms']}ms, v_cmd->v_est={m4['lag_vcmd_to_vest_ms']}ms |"
+        )
+        lines.append(
+            f"| E-Diff 400 Hz | delta_gyro / slip / ABS / wobble | |dg|={dg['mean']}/{dg['p95']}/{dg['max']} deg (>4deg={m4['delta_gyro_gt4_pct']}%), "
+            f"CS={m4['countersteer_pct']}%, OS={sl['OVERSTEER']}% US={sl['UNDERSTEER']}%, "
+            f"ABS={ab['FL']}/{ab['FR']}/{ab['RL']}/{ab['RR']}%, wob={m4['steer_wobble_1p5_6hz_pct']}% (peak {m4['steer_peak_hz']}Hz) |"
+        )
     top_modes = ", ".join(f"{m}:{cnt}" for m, cnt in list(k.get("modes", {}).items())[:8])
     top_status = ", ".join(f"{st}:{cnt}" for st, cnt in list(k.get("statuses", {}).items())[:6])
     lines.append(f"| Modes | distribution | {top_modes} |")
@@ -2141,6 +2410,25 @@ def format_window_table(rows: List[Dict[str, Any]]) -> str:
     return "\n".join(out)
 
 
+def format_mcu_400hz_table(rows: List[Dict[str, Any]]) -> str:
+    if not rows:
+        return "(no 400 Hz MCU samples in range)"
+    header = "  fid |  mcu_ms | drv /  act /   dg | gyro / oref | v_cmd / v_est | FL /  FR /  RL /  RR | slip       | ABS      | flags"
+    sep = "-" * len(header)
+    out = [header, sep]
+    for r in rows:
+        fl, fr, rl, rr = r["rpms"]
+        out.append(
+            f"{r['frame_id']:5d} | {r['mcu_ts_ms']:7.1f} | "
+            f"{r['driver_steer_deg']:5.1f}/{r['steer_actual_deg']:5.1f}/{r['delta_gyro_deg']:+5.1f} | "
+            f"{r['gyro_z']:+5.2f}/{r['omega_ref']:+5.2f} | "
+            f"{r['v_cmd']:5.2f}/{r['v_est']:5.2f} | "
+            f"{fl:4d}/{fr:4d}/{rl:4d}/{rr:4d} | "
+            f"{r['slip_state']:<10} | {r['abs']:<8} | {r['flags']}"
+        )
+    return "\n".join(out)
+
+
 def _mcu_status_line(payload: Dict[str, Any]) -> str:
     """STM32 axle status, ToF sensors and ESP32 stop state (.flog v3+ and live .db recordings)."""
     parts = []
@@ -2236,6 +2524,10 @@ def format_frame_markdown(info: Dict[str, Any]) -> str:
     lines.append("")
     lines.append("Left Pod (ch 0..7):  " + ", ".join(f"c{c['ch']}={c['raw_m']:.2f}" for c in info["tof_channels"][:8]))
     lines.append("Right Pod (ch 8..15): " + ", ".join(f"c{c['ch']}={c['raw_m']:.2f}" for c in info["tof_channels"][8:]))
+    if info.get("mcu_400hz_ticks"):
+        lines.append("")
+        lines.append(f"### 400 Hz MCU Ticks ({len(info['mcu_400hz_ticks'])})")
+        lines.append(format_mcu_400hz_table(info["mcu_400hz_ticks"]))
     if "ascii_radar" in info:
         lines.append("")
         lines.append(info["ascii_radar"])

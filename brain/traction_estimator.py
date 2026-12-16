@@ -73,9 +73,9 @@ except ImportError:
     )
 
 
-# Match ESP32 electronic_diff.cpp yaw-reference & speed-based steering-cap dynamics
-YAW_REF_TAU_S = 0.055          # 55 ms chassis + servo yaw buildup lag (kGyroYawRefTauS)
-YAW_REF_UNWIND_TAU_S = 0.020   # 20 ms fast unwind when straightening (kGyroYawRefUnwindTauS)
+# Steering-command to chassis yaw response lag (~80-100 ms measured on real car; matches planner_config.py)
+YAW_REF_TAU_S = 0.085          # 85 ms chassis + servo yaw buildup lag
+YAW_REF_UNWIND_TAU_S = 0.080   # 80 ms yaw unwind lag (prevents false oversteer on corner exit)
 ACCEL_LPF_TAU_S = 0.045        # ~3.5 Hz 1st-order LPF on planar linear acceleration
 GYRO_LPF_TAU_S = 0.025         # ~6.4 Hz light LPF on gyro_z to reject single-tick spikes
 EDIFF_STEER_GRIP_MARGIN = 1.25 # Match electronic_diff.cpp kSteerGripMargin
@@ -87,6 +87,9 @@ FREEZE_MAX_PITCH_DEG = 5.0
 FREEZE_MAX_ROLL_DEG = 10.0
 FREEZE_MIN_SPEED_MPS = 1.00
 FREEZE_MAX_STEER_RATE_RAD_S = 5.00  # Reject rapid steering flicks/reversals without killing mid-corner MPC modulation
+FREEZE_POST_RAMP_S = 0.30      # Settle window after ramp/tilt exit (rejects landing bounce/unload)
+FREEZE_POST_SHIELD_S = 0.15    # Settle window after shield swerve release
+FREEZE_POST_STEER_TRANSIENT_S = 0.10  # Servo + chassis settle window after rapid steering reversal
 
 # Saturation & plausibility thresholds
 MIN_PLANAR_ACCEL_MPS2 = 1.00   # >= ~0.10 g floor rejects offline/zeroed IMU or airborne spin
@@ -96,13 +99,14 @@ US_DEFICIT_ABS_RAD_S = 0.80    # min absolute yaw-rate deficit (rad/s)
 US_DEFICIT_REL_FRAC = 0.38     # min relative yaw-rate deficit (above normal ~15-30% clean tire slip compliance)
 OS_EXCESS_ABS_RAD_S = 0.95     # fallback oversteer yaw excess threshold (matches ediff)
 OS_EXCESS_REL_FRAC = 0.40      # fallback oversteer relative threshold
+OS_MIN_GYRO_RAD_S = 1.00       # min filtered yaw rate for ESP32 OVERSTEER flag (rejects S-curve zero-crossings)
 UP_MIN_STEER_RAD = 0.08        # min steering angle for upward floor correction
 UP_MIN_GYRO_RAD_S = 0.80       # min yaw rate for upward floor correction
 
-# Demonstrated-grip proof
+# Demonstrated-grip proof & impact shock blanking
 PROOF_SUSTAIN_S = 0.10         # planar g must be held this long; shorter peaks are bumps, not grip
-PROOF_IMPACT_MPS2 = 20.0       # raw planar accel beyond any tire: a contact, so blank the proof...
-PROOF_IMPACT_BLANK_S = 0.20    # ...until the filtered accel has settled again
+PROOF_IMPACT_MPS2 = 28.0       # raw planar accel beyond cornering vibration (~2.85 g): landing/contact shock
+PROOF_IMPACT_BLANK_S = 0.20    # freeze adaptation & blank proof until accel LPF and suspension settle
 PROOF_BREAK_FRAC = 0.80        # overloaded tires delivering less than this share of the proof contradict it
 
 
@@ -175,10 +179,14 @@ class OnlineTractionEstimator:
         self._accel_init: bool = False
         self._sat_timer_s: float = 0.0
         self._up_timer_s: float = 0.0
+        self._last_sat_type: str = ""
         self.mu_proof: float = 0.0  # 0 = nothing demonstrated yet
         self._proof_run_s: float = 0.0
         self._proof_window: Deque[Tuple[float, float]] = deque()  # (age marker, planar g)
         self._impact_blank_s: float = 0.0
+        self._post_ramp_freeze_s: float = 0.0
+        self._post_shield_freeze_s: float = 0.0
+        self._post_steer_freeze_s: float = 0.0
         self.sat_state: str = "NONE"
         self.frozen: bool = True
         self.freeze_reason: str = "init"
@@ -331,6 +339,27 @@ class OnlineTractionEstimator:
         rec_upper = str(recovery_state or "NORMAL_DRIVE").upper()
         is_normal_drive = rec_upper in ("NORMAL_DRIVE", "DRIVE", "STUCKRECOVERYSTATE.NORMAL_DRIVE")
 
+        is_ramp_tilt = (
+            bool(is_on_ramp)
+            or abs(float(pitch_deg)) >= FREEZE_MAX_PITCH_DEG
+            or abs(float(roll_deg)) >= FREEZE_MAX_ROLL_DEG
+        )
+        if is_ramp_tilt:
+            self._post_ramp_freeze_s = FREEZE_POST_RAMP_S
+        else:
+            self._post_ramp_freeze_s = max(0.0, self._post_ramp_freeze_s - safe_dt)
+
+        if bool(shield_active):
+            self._post_shield_freeze_s = FREEZE_POST_SHIELD_S
+        else:
+            self._post_shield_freeze_s = max(0.0, self._post_shield_freeze_s - safe_dt)
+
+        is_steer_transient = steer_rate > FREEZE_MAX_STEER_RATE_RAD_S
+        if is_steer_transient:
+            self._post_steer_freeze_s = FREEZE_POST_STEER_TRANSIENT_S
+        else:
+            self._post_steer_freeze_s = max(0.0, self._post_steer_freeze_s - safe_dt)
+
         freeze_reason = ""
         if not has_valid_accel:
             freeze_reason = "no_accel"
@@ -340,22 +369,25 @@ class OnlineTractionEstimator:
             freeze_reason = "shield"
         elif not is_normal_drive:
             freeze_reason = "recovery"
-        elif bool(is_on_ramp) or abs(float(pitch_deg)) >= FREEZE_MAX_PITCH_DEG or abs(float(roll_deg)) >= FREEZE_MAX_ROLL_DEG:
+        elif is_ramp_tilt:
             freeze_reason = "ramp_tilt"
         elif v_val < FREEZE_MIN_SPEED_MPS:
             freeze_reason = "low_speed"
-        elif steer_rate > FREEZE_MAX_STEER_RATE_RAD_S:
+        elif is_steer_transient:
+            freeze_reason = "steer_transient"
+        elif self._impact_blank_s > 0.0:
+            freeze_reason = "impact_shock"
+        elif self._post_ramp_freeze_s > 0.0:
+            freeze_reason = "post_ramp"
+        elif self._post_shield_freeze_s > 0.0:
+            freeze_reason = "post_shield"
+        elif self._post_steer_freeze_s > 0.0:
             freeze_reason = "steer_transient"
 
         if freeze_reason:
-            if freeze_reason == "steer_transient":
-                # Brief mid-corner steering modulation pauses adaptation and gently decays
-                # confirmation timers instead of wiping a sustained tire-saturation streak.
-                self._sat_timer_s = max(0.0, self._sat_timer_s - safe_dt)
-                self._up_timer_s = max(0.0, self._up_timer_s - safe_dt)
-            else:
-                self._sat_timer_s = 0.0
-                self._up_timer_s = 0.0
+            self._sat_timer_s = 0.0
+            self._up_timer_s = 0.0
+            self._last_sat_type = ""
             self._clear_proof_window()
             self.sat_state = "NONE"
             self.frozen = True
@@ -368,7 +400,7 @@ class OnlineTractionEstimator:
 
         # 6. Saturation Classification (Oversteer & Understeer)
         slip_upper = str(slip_state or "NORMAL").upper()
-        slip_is_oversteer = any(k in slip_upper for k in ("OVERSTEER", "SPIN"))
+        slip_is_oversteer = any(k in slip_upper for k in ("OVERSTEER", "SPIN")) and (abs(self.gyro_z_f) >= OS_MIN_GYRO_RAD_S)
         slip_is_understeer = ("UNDERSTEER" in slip_upper)
         slip_is_normal = (not slip_is_oversteer) and (not slip_is_understeer)
 
@@ -406,7 +438,11 @@ class OnlineTractionEstimator:
             and self.mu_est > mu_floor
             and (self.mu_obs < self.mu_est - self.down_margin)
         ):
-            self.sat_state = "OVERSTEER" if is_oversteer else "UNDERSTEER"
+            cur_sat = "OVERSTEER" if is_oversteer else "UNDERSTEER"
+            if cur_sat != self._last_sat_type:
+                self._sat_timer_s = 0.0
+                self._last_sat_type = cur_sat
+            self.sat_state = cur_sat
             self._sat_timer_s += safe_dt
             self._up_timer_s = 0.0
             if self._sat_timer_s >= self.down_confirm_s:
@@ -422,6 +458,7 @@ class OnlineTractionEstimator:
             self.sat_state = "PROVEN_GRIP"
             self._sat_timer_s = 0.0
             self._up_timer_s = 0.0
+            self._last_sat_type = ""
             self.mu_est = min(mu_floor, self.mu_est + self.max_up_rate * safe_dt)
             self.updates_up += 1
         elif (
@@ -435,6 +472,7 @@ class OnlineTractionEstimator:
             self.sat_state = "CLEAN_HIGH_G"
             self._up_timer_s += safe_dt
             self._sat_timer_s = 0.0
+            self._last_sat_type = ""
             if self._up_timer_s >= self.up_confirm_s:
                 gap = self.mu_obs - self.mu_est
                 raw_rise = (safe_dt / self.up_tau_s) * gap
@@ -448,6 +486,7 @@ class OnlineTractionEstimator:
             self.sat_state = "SAT_AT_GRIP" if (is_oversteer or is_understeer) else "NONE"
             self._sat_timer_s = 0.0
             self._up_timer_s = 0.0
+            self._last_sat_type = ""
 
         self._last_telemetry = self.get_telemetry_dict()
         return self._last_telemetry

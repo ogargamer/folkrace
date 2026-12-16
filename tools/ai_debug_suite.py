@@ -16,6 +16,8 @@
     python tools/ai_debug_suite.py episodes [db] [--category ...] [--severity ...]
     python tools/ai_debug_suite.py window [db] <start> <end> [--by-time] [--stride N]
     python tools/ai_debug_suite.py window [db] --around <frame> [--radius 15]
+    python tools/ai_debug_suite.py mcu400 [db] <start> <end> [--by-time] [--stride N]
+    python tools/ai_debug_suite.py mcu400 [db] --around <frame> [--radius 5]
     python tools/ai_debug_suite.py frame [db] <frame_id> [--no-radar] [--raw]
     python tools/ai_debug_suite.py query [db] [--mode ...] [--shield] [--max-tof ...]
     python tools/ai_debug_suite.py compare <db_a> <db_b>
@@ -57,6 +59,7 @@ from flight_analyzer import (  # noqa: E402
     format_digest_markdown,
     format_episodes_markdown,
     format_frame_markdown,
+    format_mcu_400hz_table,
     format_window_table,
     list_recordings,
     resolve_db_path as _resolve_db_path,
@@ -176,6 +179,19 @@ def _cmd_window(args, parser: argparse.ArgumentParser):
         kind = "sim_time" if args.by_time else "frame_id"
         print(f"# Window [{start}..{end}] ({kind}, stride={args.stride}) — {db_path.name}")
         print(format_window_table(rows))
+
+
+def _cmd_mcu400(args, parser: argparse.ArgumentParser):
+    db_spec, start, end = _parse_window_args(args, parser)
+    db_path = resolve_db_path(db_spec)
+    sess = FlightSession(db_path)
+    rows = sess.inspect_mcu_400hz(start, end, by_time=args.by_time, stride=args.stride)
+    if args.json:
+        _print_json(rows)
+    else:
+        kind = "sim_time" if args.by_time else "frame_id"
+        print(f"# MCU 400 Hz [{start}..{end}] ({kind}, stride={args.stride}, {len(rows)} ticks) — {db_path.name}")
+        print(format_mcu_400hz_table(rows))
 
 
 def _cmd_frame(args, parser: argparse.ArgumentParser):
@@ -360,6 +376,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_win.add_argument("--stride", type=int, default=1, help="Subsample stride")
     p_win.add_argument("--json", action="store_true", help="Output JSON")
 
+    p_m4 = sub.add_parser("mcu400", help="Inspect 400 Hz ESP32 control ticks over [start..end] or --around")
+    p_m4.add_argument("pos", nargs="*", help="[db] <start> <end>  (or [db] with --around)")
+    p_m4.add_argument("--around", type=float, default=None, help="Center frame_id (or sim_time with --by-time)")
+    p_m4.add_argument("--radius", type=float, default=5.0, help="Window half-width around --around")
+    p_m4.add_argument("--by-time", action="store_true", help="Interpret range as sim_time seconds")
+    p_m4.add_argument("--stride", type=int, default=1, help="Subsample stride")
+    p_m4.add_argument("--json", action="store_true", help="Output JSON")
+
     p_fr = sub.add_parser("frame", help="Inspect single frame details and ASCII radar")
     p_fr.add_argument("pos", nargs="+", help="[db] <frame_id>")
     p_fr.add_argument("--no-radar", action="store_true", help="Omit top-down ASCII radar")
@@ -434,6 +458,8 @@ def main():
         _cmd_episodes(args)
     elif cmd == "window":
         _cmd_window(args, parser)
+    elif cmd == "mcu400":
+        _cmd_mcu400(args, parser)
     elif cmd == "frame":
         _cmd_frame(args, parser)
     elif cmd == "query":

@@ -463,12 +463,18 @@ def sync_pi_stack(host: str = "robot"):
         if brain_files:
             subprocess.run(["scp", *SSH_OPTS] + brain_files + [scp_remote(host, f"{REMOTE_DIR}/brain/")], check=True)
 
+    # The tuned genes the planner loads on the Pi (planner_config finds it next to brain/)
+    genome = os.path.join(ROOT_DIR, "5_webots", "optimization", "ga_planner_optimizer", "best_planner_genome.json")
+    genome_files = [genome] if os.path.isfile(genome) else []
+    if genome_files:
+        subprocess.run(["scp", *SSH_OPTS] + genome_files + [scp_remote(host, f"{REMOTE_DIR}/")], check=True)
+
     # Last, so an upload that stops halfway shows up as mismatched files in the next recording
-    upload_build_info(host, files, brain_files)
+    upload_build_info(host, files, brain_files, genome_files)
     print("[Sync] Files synced successfully.")
 
 
-def upload_build_info(host: str, pi4_files: List[str], brain_files: List[str]):
+def upload_build_info(host: str, pi4_files: List[str], brain_files: List[str], genome_files: Optional[List[str]] = None):
     """Snapshots the uploaded code in git and tells the Pi which snapshot it now runs."""
     tools_dir = os.path.join(ROOT_DIR, "tools")
     if tools_dir not in sys.path:
@@ -477,6 +483,7 @@ def upload_build_info(host: str, pi4_files: List[str], brain_files: List[str]):
 
     uploaded = [(os.path.basename(f), f) for f in pi4_files]
     uploaded += [(f"brain/{os.path.basename(f)}", f) for f in brain_files]
+    uploaded += [(os.path.basename(f), f) for f in genome_files or []]
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "build_info.json")
         info = write_build_info(path, uploaded)
@@ -643,7 +650,7 @@ def resolve_replay_db(path: str) -> str:
 def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_browser: bool = True):
     """Starts a localhost 60 Hz offline replay server for a downloaded .flog / SQLite flight recording."""
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-    from urllib.parse import urlparse
+    from urllib.parse import urlparse, parse_qs
     import threading
 
     if PI4_DIR not in sys.path:
@@ -731,6 +738,7 @@ def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_b
                     "session_id": summary.get("session_id", os.path.basename(cur_db)),
                     "min_frame_id": min_id,
                     "total_recorded": max_id,
+                    "mcu_400hz_samples": summary.get("mcu_400hz_samples", 0),
                     "dropped_frames": 0,
                     "pruned_frames": 0,
                     "driving_seconds": summary.get("driving_seconds", 0.0),
@@ -775,6 +783,28 @@ def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_b
                 with state_lock:
                     reader = replay_state["reader"]
                 self._send_json(reader.get_anomalies())
+            elif path == "/api/mcu_400hz":
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    lim = max(1, min(8000, int(qs.get("limit", ["4000"])[0])))
+                    if "frame" in qs:
+                        center = int(qs["frame"][0])
+                        rad = max(0, int(qs.get("radius", ["60"])[0]))
+                        s_fid, e_fid = max(1, center - rad), center + rad
+                    else:
+                        s_fid = int(qs["start"][0]) if "start" in qs else None
+                        e_fid = int(qs["end"][0]) if "end" in qs else None
+                except ValueError:
+                    self._send_json({"error": "Invalid query parameter"}, 400)
+                    return
+                with state_lock:
+                    reader = replay_state["reader"]
+                    summary = replay_state["summary"] or {}
+                rows = reader.get_mcu_400hz(start_frame=s_fid, end_frame=e_fid, limit=lim)
+                self._send_json({
+                    "samples": rows,
+                    "total": summary.get("mcu_400hz_samples", 0),
+                })
             elif path == "/api/ai_report":
                 try:
                     self._send_json(_get_flight_session().build_digest())

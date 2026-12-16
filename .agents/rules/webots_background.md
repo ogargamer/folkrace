@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: Automated Webots runs must run on the hidden Windows desktop via tools/webots_background.py.
+---
+
 # Webots Runs in the Background
 
 Automated Webots runs must never open a window or taskbar entry on the user's desktop.

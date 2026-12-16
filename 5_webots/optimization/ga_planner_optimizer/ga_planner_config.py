@@ -265,6 +265,18 @@ OPTION_2_SL_MPC_GENE_SPECS: List[Tuple[str, float, float, type, float, str]] = [
     ("line_margin_m",             0.00,   0.08,  float,  cfg.LINE_MARGIN_M, "The target stays this far (m) inside the free corridor"),
     ("line_blocked_speed",        0.40,   1.00,  float,  cfg.LINE_BLOCKED_SPEED, "Share of the line's speed where something stands on the line"),
     ("line_costmap_m",            0.00,   1.20,  float,  cfg.LINE_COSTMAP_M, "How far ahead (m) something on the line slows us"),
+    # Multi-lookahead Frenet Hermite rejoin, horizon ramp, curvature-scheduled CTE, and QP steering-rate damping
+    ("line_steer_rate_gain",      5.00,  60.00,  float,  cfg.LINE_STEER_RATE_GAIN, "Multiplier on QP steering-rate penalty P_vdelta while guided"),
+    ("line_horizon_exp",          0.00,   2.50,  float,  cfg.LINE_HORIZON_EXP, "Horizon ramp exponent on lateral CTE weight P_d[k] (0=flat)"),
+    ("line_straight_cte_floor",   0.05,   1.00,  float,  cfg.LINE_STRAIGHT_CTE_FLOOR, "Fraction of CTE weight kept on straights (1.0=constant)"),
+    ("line_curv_scan_m",          0.50,   1.80,  float,  cfg.LINE_CURV_SCAN_M, "Lookahead distance (m) to detect upcoming corner curvature"),
+    ("line_kappa_lead_s",         0.00,   0.08,  float,  cfg.LINE_KAPPA_LEAD_S, "Curvature feedforward phase lead (s) compensating steering lag"),
+    ("line_lookahead_1_m",        0.30,   0.80,  float,  cfg.LINE_LOOKAHEAD_1_M, "Near Frenet Hermite rejoin distance (m)"),
+    ("line_lookahead_2_m",        0.70,   1.40,  float,  cfg.LINE_LOOKAHEAD_2_M, "Mid Frenet Hermite rejoin distance (m)"),
+    ("line_lookahead_3_m",        1.30,   2.30,  float,  cfg.LINE_LOOKAHEAD_3_M, "Far Frenet Hermite rejoin distance (m)"),
+    ("line_lookahead_w1",         0.00,   1.00,  float,  cfg.LINE_LOOKAHEAD_W1, "Weight on near Frenet Hermite rejoin distance"),
+    ("line_lookahead_w2",         0.00,   1.00,  float,  cfg.LINE_LOOKAHEAD_W2, "Weight on mid Frenet Hermite rejoin distance"),
+    ("line_lookahead_w3",         0.00,   1.00,  float,  cfg.LINE_LOOKAHEAD_W3, "Weight on far Frenet Hermite rejoin distance"),
 ]
 
 

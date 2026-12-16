@@ -1120,6 +1120,182 @@ def benchmark_core1_logging_overhead(tmp_dir: Path):
     print("  -> PASSED (sub-millisecond)")
 
 
+def test_mcu_400hz_end_to_end(tmp_dir: Path):
+    print("\n[Test 6] 400 Hz MCU batched wire protocol -> .flog -> .db -> FlightSession -> export -> sim_vs_real...")
+    from mcu_telemetry_protocol import (
+        MSG_ID_MCU_400HZ_BATCH,
+        MCU_400HZ_FLAG_COUNTERSTEER,
+        MCU_400HZ_FLAG_DRIVE_ACTIVE,
+        MCU_400HZ_FLAG_IMU_VALID,
+        encode_mcu_400hz_batch,
+        decode_mcu_400hz_batch,
+    )
+    from mcu_uart_bridge import BinaryStreamParser
+    from flog_logger import (
+        MCU400_MAX_PER_RECORD,
+        pack_flog_mcu400_records,
+        unpack_flog_mcu400_record,
+    )
+    from debug_recorder import TelemetryLogReader
+    from flight_analyzer import format_digest_markdown, format_frame_markdown, format_mcu_400hz_table
+    import sim_vs_real
+
+    # 1. Wire encode/decode + corruption rejection + split-read stream parser
+    s_dicts = [
+        {
+            "mcu_ts_us": 1_000_000 + i * 2500,
+            "driver_steer_deg": 10.0 + i * 0.5,
+            "steer_actual_deg": 9.0 + i * 0.5,
+            "delta_gyro_deg": -1.0,
+            "gyro_z": 0.45,
+            "omega_ref": 0.40,
+            "v_cmd": 2.5,
+            "v_est": 2.4,
+            "fl_rpm": 1200 + i,
+            "fr_rpm": 1250 + i,
+            "rl_rpm": 1205 + i,
+            "rr_rpm": 1255 + i,
+            "slip_state": "OVERSTEER" if i == 2 else "NORMAL",
+            "flags": 0x05 | MCU_400HZ_FLAG_COUNTERSTEER | MCU_400HZ_FLAG_IMU_VALID | MCU_400HZ_FLAG_DRIVE_ACTIVE,
+        }
+        for i in range(4)
+    ]
+    wire = encode_mcu_400hz_batch(s_dicts)
+    dec_wire = decode_mcu_400hz_batch(wire)
+    assert dec_wire is not None and dec_wire["count"] == 4 and len(dec_wire["samples"]) == 4
+    # Corrupt checksum must reject
+    bad_wire = wire[:-1] + bytes([wire[-1] ^ 0xFF])
+    assert decode_mcu_400hz_batch(bad_wire) is None
+
+    parser = BinaryStreamParser(is_tof_port=False)
+    # Prepend false sync + feed split across reads
+    stream = b"\xAA\x55\x04\x99\x01garbage" + wire[:17]
+    parser.feed(stream)
+    assert list(parser.extract_packets()) == []
+    parser.feed(wire[17:])
+    pkts = list(parser.extract_packets())
+    assert len(pkts) == 1 and pkts[0][0] == MSG_ID_MCU_400HZ_BATCH and pkts[0][1]["count"] == 4
+
+    # 2. Multi-record chunking (>12 samples -> 2 fixed FRAME_SIZE records)
+    recs = pack_flog_mcu400_records(step_counter=1, ts_offset_s=0.05, samples=[dec_wire["samples"][0]] * 15)
+    assert len(recs) == 2 and all(len(r) == FRAME_SIZE for r in recs)
+    u0 = unpack_flog_mcu400_record(recs[0], 1000.0)
+    u1 = unpack_flog_mcu400_record(recs[1], 1000.0)
+    assert u0 is not None and len(u0) == MCU400_MAX_PER_RECORD
+    assert u1 is not None and len(u1) == 3
+
+    # 3. Full 60 Hz + 400 Hz synthetic session (known 50 ms steer->gyro lag, 2.5 Hz sine)
+    run_dir = tmp_dir / "mcu400_run"
+    logger = BinaryFlightLogger(output_dir=str(run_dir), session_name="mcu400", flush_interval_s=0.02)
+    logger.start()
+    lag_ticks = 20  # 20 * 2.5 ms = 50.0 ms exact lag
+    n_frames = 90   # 1.5 s @ 60 Hz -> 600 ticks @ 400 Hz
+    ticks_per_frame = 7  # ~420 Hz nominal or exact 2500 us timestamps
+    tick_idx = 0
+    driving_flags = (
+        FlogFlag.PLANNER_RUNNING
+        | FlogFlag.MCU_MAIN_CONNECTED
+        | FlogFlag.MCU_TOF_CONNECTED
+        | FlogFlag.STM32_FRONT
+        | FlogFlag.STM32_REAR
+        | FlogFlag.IMU_ONLINE
+        | FlogFlag.TOF_FRONT_OK
+    )
+    for fid in range(1, n_frames + 1):
+        batch_samples = []
+        for _ in range(ticks_per_frame):
+            t_s = tick_idx * 0.0025
+            t_lag = max(0.0, (tick_idx - lag_ticks) * 0.0025)
+            drv_deg = 18.0 * math.sin(2.0 * math.pi * 2.5 * t_s)
+            dg_deg = -5.0 if (tick_idx % 10 == 0) else 0.5
+            act_deg = drv_deg + dg_deg
+            gz = 1.5 * math.sin(2.0 * math.pi * 2.5 * t_lag)
+            oref = 1.4 * math.sin(2.0 * math.pi * 2.5 * t_s)
+            fl_bits = MCU_400HZ_FLAG_IMU_VALID | MCU_400HZ_FLAG_DRIVE_ACTIVE
+            if tick_idx % 10 == 0:
+                fl_bits |= MCU_400HZ_FLAG_COUNTERSTEER | 0x03  # FL + FR ABS
+            batch_samples.append({
+                "mcu_ts_us": 5_000_000 + tick_idx * 2500,
+                "driver_steer_deg": drv_deg,
+                "steer_actual_deg": act_deg,
+                "delta_gyro_deg": dg_deg,
+                "gyro_z": gz,
+                "omega_ref": oref,
+                "v_cmd": 2.8,
+                "v_est": 2.7,
+                "fl_rpm": 1400,
+                "fr_rpm": 1410,
+                "rl_rpm": 1395,
+                "rr_rpm": 1405,
+                "slip_state": "OVERSTEER" if (tick_idx % 10 == 0) else "NORMAL",
+                "flags": fl_bits,
+            })
+            tick_idx += 1
+        logger.record_mcu_400hz(step_counter=fid, samples=batch_samples, ts_offset_s=fid / 60.0)
+        logger.record_frame_bytes(pack_flog_frame(
+            step_counter=fid,
+            ts_offset_s=fid / 60.0,
+            sim_time=fid / 60.0,
+            dt=1.0 / 60.0,
+            tof_ranges_m=[1.8] * 16,
+            v_est=2.7,
+            v_cmd=2.8,
+            v_tgt=2.8,
+            steer_cmd_deg=batch_samples[-1]["driver_steer_deg"],
+            steer_actual_deg=batch_samples[-1]["steer_actual_deg"],
+            gyro_z=batch_samples[-1]["gyro_z"],
+            mode_id=encode_mode_id("KNOWN_LINE"),
+            flags=driving_flags,
+        ))
+    logger.stop()
+
+    _, frames, stats = read_flog_file(logger.flog_path)
+    expected_ticks = n_frames * ticks_per_frame
+    assert len(frames) == n_frames
+    assert stats["mcu_400hz_count"] == expected_ticks, stats["mcu_400hz_count"]
+
+    # 4. Reconstruct .flog -> .db and verify TelemetryLogReader + FlightSession + export + sim_vs_real
+    db_path = tmp_dir / "mcu400.db"
+    rec_sum = reconstruct_flog_to_db(logger.flog_path, str(db_path), current_code=True)
+    assert rec_sum["mcu_400hz_samples"] == expected_ticks
+
+    rdr = TelemetryLogReader(str(db_path))
+    assert rdr.get_summary()["mcu_400hz_samples"] == expected_ticks
+    f10_ticks = rdr.get_mcu_400hz(start_frame=10, end_frame=10)
+    assert len(f10_ticks) == ticks_per_frame
+    rdr.close()
+
+    sess = FlightSession(db_path)
+    assert sess.n_mcu_400hz == expected_ticks
+    dig = sess.build_digest()
+    m4 = dig["kpis"]["mcu_400hz"]
+    assert m4 is not None
+    assert m4["samples"] == expected_ticks
+    assert abs(m4["effective_hz"] - 400.0) < 1.0, m4["effective_hz"]
+    assert abs(m4["lag_driver_to_gyro_ms"] - 50.0) <= 5.0, m4["lag_driver_to_gyro_ms"]
+    assert m4["countersteer_pct"] == 10.0, m4["countersteer_pct"]
+    assert m4["abs_active_pct"]["FL"] == 10.0 and m4["abs_active_pct"]["RL"] == 0.0
+    assert m4["delta_gyro_gt4_pct"] == 10.0
+
+    md = format_digest_markdown(dig)
+    assert "MCU 400 Hz" in md and "E-Diff 400 Hz" in md
+    w_rows = sess.inspect_mcu_400hz(10, 11)
+    assert len(w_rows) == 2 * ticks_per_frame
+    assert "FLFR" in format_mcu_400hz_table(w_rows)
+    fr_info = sess.inspect_frame(10, include_radar=False)
+    assert len(fr_info["mcu_400hz_ticks"]) == ticks_per_frame
+    assert "400 Hz MCU Ticks" in format_frame_markdown(fr_info)
+
+    exp_out = sess.export_bundle(out_dir=tmp_dir / "exp400", formats=("csv", "npz"))
+    assert Path(exp_out["mcu_400hz_csv"]).exists()
+    assert Path(exp_out["mcu_400hz_npz"]).exists()
+
+    sr = sim_vs_real.real_stats(str(db_path))
+    assert sr["source"] == "mcu_400hz" and sr["frames"] == expected_ticks
+    assert abs(sr["lag_ms"] - 50.0) <= 5.0, sr["lag_ms"]
+    print(f"  -> PASSED ({expected_ticks} ticks @ {m4['effective_hz']} Hz, measured lag={m4['lag_driver_to_gyro_ms']} ms)")
+
+
 def main():
     if SCRATCH_DIR.exists():
         shutil.rmtree(SCRATCH_DIR, ignore_errors=True)
@@ -1137,6 +1313,7 @@ def main():
         test_uart_bridge_skips_compensator_on_planner_path()
         test_debug_server_hud_presence_and_flog_sessions(SCRATCH_DIR)
         benchmark_core1_logging_overhead(SCRATCH_DIR)
+        test_mcu_400hz_end_to_end(SCRATCH_DIR)
         print("\nALL FLOG PIPELINE TESTS & BENCHMARKS PASSED!")
     finally:
         shutil.rmtree(SCRATCH_DIR, ignore_errors=True)

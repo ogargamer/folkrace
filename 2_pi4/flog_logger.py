@@ -44,6 +44,7 @@ FLOG_VERSION = 4          # version written by this logger
 FLOG_SUPPORTED_VERSIONS = (1, 2, 3, 4)
 FRAME_SYNC = b"\xFA\xCE"
 EVENT_SYNC = b"\xFA\xCF"  # text event record (v3+)
+MCU400_SYNC = b"\xFA\xD0" # 400 Hz MCU tick batch record (v4+)
 
 # Header prefix: magic(4s), version(H), frame_size(H), session_start_ts(d), meta_len(I), header_crc16(H)
 HEADER_PREFIX_FMT = "<4sHHdIH"
@@ -104,6 +105,15 @@ PI_HEALTH_PERIOD_S = 1.0               # how often the writer thread reads tempe
 # Event record: sync, ts_offset_100us, step_counter, text length, zero-padded text, crc16
 EVENT_HEAD_STRUCT = struct.Struct("<2sIIH")
 EVENT_TEXT_MAX = FRAME_SIZE - EVENT_HEAD_STRUCT.size - 2
+
+# 400 Hz MCU tick batch record (same fixed FRAME_SIZE as frames & events):
+#   sync(2), ts_offset_100us(I), step_counter(I), count(B),
+#   count * 28B Mcu400HzSample (<I11hBB), zero-pad to FRAME_SIZE-2, crc16(H).
+#   349 - 11 - 2 = 336 bytes payload = exactly 12 samples per record (zero padding waste).
+MCU400_HEAD_STRUCT = struct.Struct("<2sIIB")
+MCU400_SAMPLE_STRUCT = struct.Struct("<I11hBB")
+MCU400_SAMPLE_SIZE = MCU400_SAMPLE_STRUCT.size  # 28 bytes
+MCU400_MAX_PER_RECORD = (FRAME_SIZE - MCU400_HEAD_STRUCT.size - 2) // MCU400_SAMPLE_SIZE  # 12
 
 
 class FlogStatus:
@@ -781,6 +791,112 @@ def unpack_flog_event(raw: bytes, session_start_timestamp: float = 0.0) -> Optio
     }
 
 
+def _normalize_mcu400_sample(sample: Any) -> Tuple[int, ...]:
+    """Converts a 14-int sequence or SI dict into packed Mcu400HzSample ints."""
+    if isinstance(sample, dict):
+        slip_id = sample.get("slip_state_id")
+        if slip_id is None:
+            slip_id = encode_slip_state_id(sample.get("slip_state"))
+        return (
+            int(sample.get("mcu_ts_us", sample.get("timestamp_us", 0))) & 0xFFFFFFFF,
+            _clamp_int(float(sample.get("driver_steer_deg", 0.0)) * 10.0, -32768, 32767),
+            _clamp_int(float(sample.get("steer_actual_deg", sample.get("steer_deg", 0.0))) * 10.0, -32768, 32767),
+            _clamp_int(float(sample.get("delta_gyro_deg", 0.0)) * 10.0, -32768, 32767),
+            _clamp_int(float(sample.get("gyro_z", 0.0)) * 1000.0, -32768, 32767),
+            _clamp_int(float(sample.get("omega_ref", 0.0)) * 1000.0, -32768, 32767),
+            _clamp_int(float(sample.get("v_cmd", 0.0)) * 1000.0, -32768, 32767),
+            _clamp_int(float(sample.get("v_est", 0.0)) * 1000.0, -32768, 32767),
+            _clamp_int(float(sample.get("fl_rpm", 0.0)), -32768, 32767),
+            _clamp_int(float(sample.get("fr_rpm", 0.0)), -32768, 32767),
+            _clamp_int(float(sample.get("rl_rpm", 0.0)), -32768, 32767),
+            _clamp_int(float(sample.get("rr_rpm", 0.0)), -32768, 32767),
+            int(slip_id) & 0xFF,
+            int(sample.get("flags", 0)) & 0xFF,
+        )
+    return (
+        int(sample[0]) & 0xFFFFFFFF,
+        _clamp_int(sample[1], -32768, 32767),
+        _clamp_int(sample[2], -32768, 32767),
+        _clamp_int(sample[3], -32768, 32767),
+        _clamp_int(sample[4], -32768, 32767),
+        _clamp_int(sample[5], -32768, 32767),
+        _clamp_int(sample[6], -32768, 32767),
+        _clamp_int(sample[7], -32768, 32767),
+        _clamp_int(sample[8], -32768, 32767),
+        _clamp_int(sample[9], -32768, 32767),
+        _clamp_int(sample[10], -32768, 32767),
+        _clamp_int(sample[11], -32768, 32767),
+        int(sample[12]) & 0xFF,
+        int(sample[13]) & 0xFF,
+    )
+
+
+def pack_flog_mcu400_records(
+    *, step_counter: int, ts_offset_s: float, samples: Sequence[Any]
+) -> List[bytes]:
+    """Packs any number of 400 Hz MCU samples into fixed FRAME_SIZE .flog records (up to 12/record)."""
+    if not samples:
+        return []
+    ticks = _clamp_int(ts_offset_s * 10000.0, 0, 0xFFFFFFFF)
+    step_u32 = int(step_counter) & 0xFFFFFFFF
+    body_len = FRAME_SIZE - 2
+    records: List[bytes] = []
+    for i in range(0, len(samples), MCU400_MAX_PER_RECORD):
+        chunk = samples[i : i + MCU400_MAX_PER_RECORD]
+        buf = bytearray(MCU400_HEAD_STRUCT.pack(MCU400_SYNC, ticks, step_u32, len(chunk)))
+        for s in chunk:
+            buf.extend(MCU400_SAMPLE_STRUCT.pack(*_normalize_mcu400_sample(s)))
+        if len(buf) < body_len:
+            buf.extend(b"\x00" * (body_len - len(buf)))
+        body = bytes(buf)
+        records.append(body + struct.pack("<H", crc16_ccitt(body)))
+    return records
+
+
+def unpack_flog_mcu400_record(
+    raw: bytes, session_start_timestamp: float = 0.0
+) -> Optional[List[Dict[str, Any]]]:
+    """Unpacks and CRC-verifies one 400 Hz MCU batch record (FRAME_SIZE bytes)."""
+    if len(raw) != FRAME_SIZE or raw[:2] != MCU400_SYNC:
+        return None
+    if crc16_ccitt(raw[:-2]) != struct.unpack_from("<H", raw, len(raw) - 2)[0]:
+        return None
+    _, ticks, step_counter, count = MCU400_HEAD_STRUCT.unpack_from(raw)
+    if not (1 <= count <= MCU400_MAX_PER_RECORD):
+        return None
+    ts_offset_s = ticks / 10000.0
+    ts_abs = float(session_start_timestamp) + ts_offset_s
+    out: List[Dict[str, Any]] = []
+    offset = MCU400_HEAD_STRUCT.size
+    for _ in range(count):
+        (
+            ts_us, drv_x10, act_x10, dg_x10, gz_mrad, oref_mrad,
+            vc_mm, ve_mm, fl, fr, rl, rr, slip_id, flags,
+        ) = MCU400_SAMPLE_STRUCT.unpack_from(raw, offset)
+        offset += MCU400_SAMPLE_SIZE
+        out.append({
+            "step_counter": int(step_counter),
+            "ts_offset_s": ts_offset_s,
+            "timestamp": ts_abs,
+            "mcu_ts_us": int(ts_us),
+            "driver_steer_deg": round(drv_x10 / 10.0, 1),
+            "steer_actual_deg": round(act_x10 / 10.0, 1),
+            "delta_gyro_deg": round(dg_x10 / 10.0, 1),
+            "gyro_z": round(gz_mrad / 1000.0, 3),
+            "omega_ref": round(oref_mrad / 1000.0, 3),
+            "v_cmd": round(vc_mm / 1000.0, 3),
+            "v_est": round(ve_mm / 1000.0, 3),
+            "fl_rpm": int(fl),
+            "fr_rpm": int(fr),
+            "rl_rpm": int(rl),
+            "rr_rpm": int(rr),
+            "slip_state_id": int(slip_id),
+            "slip_state": decode_slip_state_id(slip_id),
+            "flags": int(flags),
+        })
+    return out
+
+
 def unpack_flog_frame(
     raw: bytes, session_start_timestamp: float = 0.0, version: int = FLOG_VERSION
 ) -> Optional[Dict[str, Any]]:
@@ -954,7 +1070,7 @@ class BinaryFlightLogger:
         flush_interval_s: float = 0.25,
         batch_frames: int = 15,
         fsync_interval_s: float = 0.50,
-        queue_maxsize: int = 600,
+        queue_maxsize: int = 1200,
         min_free_space_bytes: int = 5 * 1024 * 1024 * 1024,
         max_dir_bytes: int = 10 * 1024 * 1024 * 1024,
     ):
@@ -1135,6 +1251,19 @@ class BinaryFlightLogger:
             self.dropped_frames += 1
             return False
 
+    def record_mcu_400hz(
+        self, step_counter: int, samples: Sequence[Any], ts_offset_s: Optional[float] = None
+    ) -> int:
+        """Non-blocking ingestion of batched 400 Hz MCU samples into fixed-size .flog records."""
+        if not self.running or not samples:
+            return 0
+        t_off = (time.monotonic() - self.session_start_monotonic) if ts_offset_s is None else float(ts_offset_s)
+        enqueued = 0
+        for rec in pack_flog_mcu400_records(step_counter=step_counter, ts_offset_s=t_off, samples=samples):
+            if self.record_frame_bytes(rec):
+                enqueued += 1
+        return enqueued
+
     def _writer_loop(self) -> None:
         try:
             from core_manager import set_core_affinity
@@ -1262,6 +1391,7 @@ class FlogReader:
         self.corrupt_skips = 0
         self.valid_frames = 0
         self.events: List[Dict[str, Any]] = []
+        self.mcu_400hz: List[Dict[str, Any]] = []
 
         with open(self.flog_path, "rb") as fp:
             raw_prefix = fp.read(HEADER_PREFIX_SIZE)
@@ -1278,9 +1408,17 @@ class FlogReader:
         Event records are collected in self.events as they are passed, so when a frame is
         yielded the list holds everything written before it."""
         self.events = []
+        self.mcu_400hz = []
         self.truncated_tail_bytes = 0
         self.corrupt_skips = 0
         self.valid_frames = 0
+
+        if self.version >= 4:
+            syncs = (FRAME_SYNC, EVENT_SYNC, MCU400_SYNC)
+        elif self.version >= 3:
+            syncs = (FRAME_SYNC, EVENT_SYNC)
+        else:
+            syncs = (FRAME_SYNC,)
 
         with open(self.flog_path, "rb") as fp:
             fp.seek(self.data_offset)
@@ -1294,7 +1432,6 @@ class FlogReader:
                     self.truncated_tail_bytes = len(buf)
                     break
 
-                syncs = (FRAME_SYNC, EVENT_SYNC) if self.version >= 3 else (FRAME_SYNC,)
                 if bytes(buf[:2]) not in syncs:
                     idx = min((i for i in (buf.find(s, 1) for s in syncs) if i != -1), default=-1)
                     if idx == -1:
@@ -1314,6 +1451,15 @@ class FlogReader:
                         continue
                     del buf[:self.frame_size]
                     self.events.append(event)
+                    continue
+                if raw_frame[:2] == MCU400_SYNC:
+                    batch = unpack_flog_mcu400_record(raw_frame, self.session_start_timestamp)
+                    if batch is None:
+                        self.corrupt_skips += 2
+                        del buf[:2]
+                        continue
+                    del buf[:self.frame_size]
+                    self.mcu_400hz.extend(batch)
                     continue
                 decoded = unpack_flog_frame(raw_frame, self.session_start_timestamp, self.version)
                 if decoded is None:
@@ -1336,6 +1482,8 @@ def read_flog_file(flog_path: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]
         "truncated_tail_bytes": reader.truncated_tail_bytes,
         "corrupt_skips": reader.corrupt_skips,
         "events": reader.events,
+        "mcu_400hz": reader.mcu_400hz,
+        "mcu_400hz_count": len(reader.mcu_400hz),
     }
     return reader.header, frames, stats
 

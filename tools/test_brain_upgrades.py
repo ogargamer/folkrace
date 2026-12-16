@@ -167,10 +167,13 @@ def test_reverse_distance_and_side_vote():
     wide_right = _walls(left=0.15, right=1.0, front=0.10)
 
     # Breadcrumbs alone would undo the corner (+/-60 deg back along the trail): the gap side must win
+    target_dist = brain.recovery_manager.reverse_dist_m
     for tofs, side in ((wide_left, 1.0), (wide_right, -1.0)):
         travel, sides, state = _run_reverse(brain, tofs, gap_side=side, breadcrumb_yaw=math.radians(-60.0 * side))
         assert sides == {side}, f"Expected nose side {side}, got {sides}"
-        assert 0.24 <= travel <= 0.36, f"Reverse travel {travel:.2f} m"
+        assert target_dist - 0.06 <= travel <= target_dist + 0.06, (
+            f"Reverse travel {travel:.2f} m (target {target_dist:.2f} m)"
+        )
         assert state == StuckRecoveryState.NORMAL_DRIVE
 
     # A clear memory beats a slightly more open wrong side; a weak one loses to the live view
@@ -334,6 +337,12 @@ def test_ramp_and_bridge_speed_limit():
         assert lims.count(deck) * dt <= brain_pc.BRIDGE_MAX_TIME_S + 2 * dt
 
     assert deck not in drive(RampDetector(), (0.0, 0.5), (-14.0, 0.10), (0.0, 1.0)), "a bump is not a climb"
+
+    # After a climb + flat deck, a 7 deg descent must latch on its own (enter=6 deg), and a brief dip
+    # below exit (4 deg) after holding inside the hysteresis band (5 deg) must keep the full hold window.
+    det_desc = RampDetector()
+    desc_lims = drive(det_desc, (0.0, 0.3), (14.0, 0.5), (0.0, 0.3), (-7.0, 0.4), (-5.0, 0.5), (-2.0, 0.15), (-5.0, 0.2))
+    assert desc_lims[-1] == ramp, f"7 deg descent and brief hysteresis bounce must stay latched, got {desc_lims[-1]}"
     print("  -> PASSED")
 
 
@@ -362,6 +371,95 @@ def test_planner_results_ignore_other_planners():
     print("  -> PASSED")
 
 
+def test_brake_for_moving_close_wall_braking():
+    print("\n[Test 7] BRAKE_FOR_MOVING never overrides stop_v into close obstacles...")
+    dt = 1.0 / 60.0
+    genes = {
+        "brake_for_moving": 1,
+        "moving_stop_gap_m": 0.195,
+        "moving_min_speed_mps": 0.907,
+        "moving_max_brake_s": 1.14,
+        "contact_push_s": 0.082,
+    }
+    brain = AutonomousBrain(genes=genes, disable_alt_solver=True)
+    brain.planner.plan = lambda *a, **kw: {
+        "cmd_steer_rad": 0.0,
+        "cmd_speed_mps": 1.5,
+        "shield": {"active": True, "reverse_suggested": True, "chosen_name": "reverse"},
+    }
+
+    # 1. Just above moving_stop_gap_m where stop_v < moving_min_speed: stop_v must cap speed (never 0.907)
+    brain.reset((0.0, 0.0, 0.0))
+    brain.moving_test._moves_s = 0.25
+    brain.rate_limited_speed = 1.2
+    v_cmd, _, telem = brain.step(
+        _open_tofs(0.24), v_est=1.2, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=0.1, full_telemetry=False
+    )
+    expected_stop_v = math.sqrt(2.0 * brain_pc.WALL_BRAKE_DECEL * (0.24 - 0.195))
+    assert brain.braking_for_robot, "Expected braking_for_robot above stop gap"
+    assert telem["v_tgt"] <= expected_stop_v + 0.02 and telem["v_tgt"] < 0.907, (
+        f"moving_min_speed overrode stop_v: v_tgt={telem['v_tgt']}, stop_v={expected_stop_v:.3f}"
+    )
+
+    # 2. Inside moving_stop_gap_m (< 0.195 m) at speed: must brake hard to 0.0 m/s, never +0.91 m/s
+    brain.reset((0.0, 0.0, 0.0))
+    brain.moving_test._moves_s = 0.25
+    brain.rate_limited_speed = 1.0
+    v_cmd, _, telem = brain.step(
+        _open_tofs(0.14), v_est=1.0, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=0.1, full_telemetry=False
+    )
+    assert brain.braking_for_robot, "Expected braking_for_robot while braking down from speed"
+    assert telem["v_tgt"] == 0.0 and v_cmd == 0.0, f"Expected 0.0 m/s brake inside stop gap, got v_cmd={v_cmd}, v_tgt={telem['v_tgt']}"
+
+    # 3. Once slowed down (v_est <= 0.25) with clearance still < moving_stop_gap_m: release cleanly to PIVOT_REVERSE
+    brain.moving_test._moves_s = 0.25
+    v_cmd, _, telem = brain.step(
+        _open_tofs(0.14), v_est=0.20, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=0.12, full_telemetry=False
+    )
+    assert brain.recovery_manager.state == StuckRecoveryState.PIVOT_REVERSE, (
+        f"Expected clean release to PIVOT_REVERSE when clearance did not open, got {brain.recovery_manager.state}"
+    )
+    assert v_cmd <= 0.0, f"Expected non-positive v_cmd on PIVOT_REVERSE release, got {v_cmd}"
+
+    # 4. Wall contact (<= 0.05 m) even at speed: must release immediately to PIVOT_REVERSE (not drive at +0.91/+1.07)
+    brain.reset((0.0, 0.0, 0.0))
+    brain.moving_test._moves_s = 0.25
+    brain.rate_limited_speed = 1.5
+    v_cmd, _, telem = brain.step(
+        _open_tofs(0.04), v_est=1.5, steer_actual_rad=0.0, gyro_z_rad_s=0.0, dt=dt, sim_time_s=0.1, full_telemetry=False
+    )
+    assert brain.recovery_manager.state == StuckRecoveryState.PIVOT_REVERSE, (
+        f"Expected PIVOT_REVERSE on wall contact, got {brain.recovery_manager.state}"
+    )
+    assert not brain.braking_for_robot and v_cmd < 1.5, f"Wall contact must release to decelerating PIVOT_REVERSE: v_cmd={v_cmd}"
+    # Continuing deceleration reaches reverse (< 0.0 m/s) promptly
+    for k in range(1, 10):
+        v_cmd, _, _ = brain.step(
+            _open_tofs(0.04), v_est=max(0.0, 1.5 - 0.2 * k), steer_actual_rad=0.0, gyro_z_rad_s=0.0,
+            dt=dt, sim_time_s=0.1 + k * dt, full_telemetry=False,
+        )
+    assert v_cmd < 0.0, f"Expected PIVOT_REVERSE to command negative speed, got {v_cmd}"
+    print("  -> PASSED")
+
+
+def test_ramp_detector_reset_clears_stale_tilt():
+    print("\n[Test 8] RampDetector.reset() clears stale pre-start tilt & bridge latch...")
+    dt = 1.0 / 60.0
+    det = RampDetector()
+    # Simulate pre-start handling tilt (e.g. picking up and setting down the car)
+    for _ in range(20):
+        det.update(math.radians(15.0), 0.0, dt)
+    for _ in range(5):
+        det.update(0.0, 0.0, dt)
+    assert det.is_on_ramp or det.bridge_timer > 0.0, "Pre-start tilt should have latched ramp/bridge state"
+
+    det.reset()
+    for i in range(50):
+        res = det.update(math.radians(1.1 * (1.0 - i / 50.0)), 0.0, dt)
+        assert not res["is_on_ramp"], f"Stale ramp latch survived reset at frame {i+1}: {res}"
+    print("  -> PASSED")
+
+
 if __name__ == "__main__":
     test_synced_sl_mpc_params()
     test_open_front_stuck_detector()
@@ -371,4 +469,6 @@ if __name__ == "__main__":
     test_param_wiring_and_cleanup()
     test_ramp_and_bridge_speed_limit()
     test_planner_results_ignore_other_planners()
+    test_brake_for_moving_close_wall_braking()
+    test_ramp_detector_reset_clears_stale_tilt()
     print("\nALL BRAIN UPGRADE TESTS PASSED!")

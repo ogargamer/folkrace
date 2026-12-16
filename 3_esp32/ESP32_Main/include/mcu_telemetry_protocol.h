@@ -30,7 +30,15 @@ extern "C" {
 #define MSG_ID_CHASSIS_TELEM     0x01
 #define MSG_ID_TOF_TELEM         0x02
 #define MSG_ID_SLIP_DIAG         0x03
+#define MSG_ID_MCU_400HZ_BATCH   0x04
 #define MSG_ID_MOTION_CMD        0x10
+
+#define MCU_400HZ_MAX_BATCH      8
+#define MCU_400HZ_FLAG_ABS_MASK       0x0F     // bits 0..3: [FL, FR, RL, RR] smart ABS active
+#define MCU_400HZ_FLAG_COUNTERSTEER   (1 << 4) // E-Diff countersteering active
+#define MCU_400HZ_FLAG_RAMP_ACTIVE    (1 << 5) // Ramp speed cap active
+#define MCU_400HZ_FLAG_IMU_VALID      (1 << 6) // IMU fresh and valid on this tick
+#define MCU_400HZ_FLAG_DRIVE_ACTIVE   (1 << 7) // !drive_stopped && !estop_latched
 
 #define FLAG_OVERRIDE_ACTIVE     (1 << 0)  // obeying motion commands (autonomous or manual)
 #define FLAG_BENCH_FAKE_DATA     (1 << 1)
@@ -135,6 +143,38 @@ typedef struct {
     int16_t  accel_mismatch_cm_s2;// |(v_wheel_ref - v_est)/dt - accel_fwd| (cm/s^2, saturates at +-327 m/s^2)
     uint8_t  checksum;            // XOR over all preceding bytes [0 .. 13]
 } SlipDiagPacket;
+
+// =============================================================================
+// 5. 400 HZ CONTROL TICK BATCH PACKET (ESP32 Main -> Pi 4)
+// Captures every Core 1 400 Hz tick, batched and flushed at 100 Hz over UART.
+// Sample Size: 28 Bytes. Wire Size: 5 + count * 28 + 1 bytes (count = 1..8).
+// Checksum byte sits immediately after samples[count - 1].
+// =============================================================================
+typedef struct {
+    uint32_t timestamp_us;        // esp_timer_get_time() at 400 Hz Core 1 tick
+    int16_t  driver_steer_x10;    // Slew-limited driver/MPC steering before gyro assist (deg * 10)
+    int16_t  steer_act_x10;       // Final physical steering after gyro assist & slew (deg * 10)
+    int16_t  delta_gyro_x10;      // Gyro countersteer assist contribution (deg * 10)
+    int16_t  gyro_z_mrad_s;       // IMU yaw rate (mrad/s)
+    int16_t  omega_ref_mrad_s;    // Grip-capped lagged yaw reference (mrad/s)
+    int16_t  v_cmd_mm_s;          // Rate-limited speed command (mm/s)
+    int16_t  v_est_mm_s;          // Fused vehicle velocity (mm/s)
+    int16_t  fl_rpm_act;          // Front-Left actual measured RPM
+    int16_t  fr_rpm_act;          // Front-Right actual measured RPM
+    int16_t  rl_rpm_act;          // Rear-Left actual measured RPM
+    int16_t  rr_rpm_act;          // Rear-Right actual measured RPM
+    uint8_t  slip_state;          // 0=NORMAL, 1=UNDERSTEER, 2=OVERSTEER
+    uint8_t  flags;               // MCU_400HZ_FLAG_* bitmask
+} Mcu400HzSample;
+
+typedef struct {
+    uint8_t        sync[2];       // 0xAA, 0x55
+    uint8_t        msg_type;      // 0x04 (MSG_ID_MCU_400HZ_BATCH)
+    uint8_t        payload_len;   // 1 + count * sizeof(Mcu400HzSample)
+    uint8_t        count;         // Valid samples in batch (1..MCU_400HZ_MAX_BATCH)
+    Mcu400HzSample samples[MCU_400HZ_MAX_BATCH];
+    uint8_t        checksum;      // Written at byte offset (5 + count * sizeof(Mcu400HzSample))
+} Mcu400HzBatchPacket;
 
 #pragma pack(pop)
 

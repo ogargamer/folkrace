@@ -27,7 +27,7 @@ import queue
 import threading
 import gc
 from collections import deque
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 import numpy as np
 
 # Small, frequent collections (~1 ms): one rare big one would stall several control frames on Core 1
@@ -81,6 +81,8 @@ MCU_REBOOT_SEQ_DROP = 50  # ESP32 Main frame counter falling back this far means
 LINK_TIMEOUT_S = 0.25  # 250ms link-loss failsafe (matches MCU bridge & ESP32-STM32)
 TOF_RESUME_MAX_S = 20.0  # Resume by itself if the ToF hub is back within this time; otherwise disarm
 BRAKE_DURATION_S = 2.0  # Active braking hold duration before disabling motor drivers
+RACE_DURATION_S = float(os.environ.get("FOLKRACE_RACE_DURATION_S", "180.0"))  # 0 disables timed stop
+RACE_FINISH_MAX_OVERTIME_S = 25.0  # Safety cap after RACE_DURATION_S if start line is not crossed
 HUD_TELEM_DECIMATION = 4     # 15 Hz live HUD stream only while browser client is attached
 HEARTBEAT_DECIMATION = 30    # 2 Hz lean status heartbeat when no live browser client is attached
 IDLE_HEARTBEAT_DECIMATION = 5  # 2 Hz heartbeat while running at 10 Hz idle loop
@@ -115,6 +117,115 @@ def load_track_map(brain: AutonomousBrain, path: str = TRACK_MAP_PATH) -> str:
     track = brain.known_track
     track.search_while_driving = False  # a search takes longer than the ESP32 waits for a command
     return f"Track map loaded: lap {track.n * track.step_m:.1f} m"
+
+
+class RaceFinishTimer:
+    """Runs for `duration_s` (default 180 s), then stops on the first forward start-line crossing."""
+
+    def __init__(self, duration_s: float = RACE_DURATION_S, max_overtime_s: float = RACE_FINISH_MAX_OVERTIME_S):
+        self.duration_s = max(0.0, float(duration_s))
+        self.max_overtime_s = max(1.0, float(max_overtime_s))
+        self.reset()
+
+    def reset(self) -> None:
+        self.active = False
+        self.start_mono = 0.0
+        self.waiting_for_finish = False
+        self._announced_overtime = False
+        self._start_place: Optional[int] = None
+        self._prev_rel: Optional[int] = None
+        self._flow_start_s: Optional[float] = None
+        self._flow_prev_rel: Optional[float] = None
+
+    def start(self, now_mono: float, known_track: Any = None, flow_query: Any = None) -> None:
+        self.reset()
+        if self.duration_s <= 0.0:
+            return
+        self.active = True
+        self.start_mono = float(now_mono)
+        if known_track is not None:
+            n = int(known_track.n)
+            self._start_place = int(
+                known_track._nearest_place(known_track.start[0], known_track.start[1], 0, n // 2)
+            )
+            if known_track.good:
+                self._prev_rel = (int(known_track.place) - self._start_place) % n
+        if flow_query is not None and float(getattr(flow_query, "confidence", 0.0)) > 0.3:
+            lap_m = float(getattr(flow_query, "lap_length_m", 0.0) or 0.0)
+            if lap_m > 1.0:
+                self._flow_start_s = float(getattr(flow_query, "s_m", 0.0)) % lap_m
+                self._flow_prev_rel = 0.0
+
+    def update(
+        self,
+        now_mono: float,
+        known_track: Any = None,
+        flow_query: Any = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Returns (overtime_note, stop_reason). stop_reason is non-None when braking should start now."""
+        if not self.active:
+            return None, None
+        elapsed = max(0.0, float(now_mono) - self.start_mono)
+        overtime_note: Optional[str] = None
+        crossed = False
+        method = ""
+
+        # Primary: known track map start line (forward wrap across start_place)
+        if known_track is not None and known_track.good:
+            n = int(known_track.n)
+            if self._start_place is None:
+                self._start_place = int(
+                    known_track._nearest_place(known_track.start[0], known_track.start[1], 0, n // 2)
+                )
+            rel = (int(known_track.place) - self._start_place) % n
+            if self._prev_rel is not None and self._prev_rel >= (n // 2) and rel < (n // 2):
+                crossed = True
+                method = "known map start line"
+            self._prev_rel = rel
+        else:
+            self._prev_rel = None
+
+        # Fallback: learned TrackFlow lap phase when KnownTrack is absent or not localized
+        if flow_query is not None and float(getattr(flow_query, "confidence", 0.0)) > 0.3:
+            lap_m = float(getattr(flow_query, "lap_length_m", 0.0) or 0.0)
+            if lap_m > 1.0:
+                s_now = float(getattr(flow_query, "s_m", 0.0))
+                if self._flow_start_s is None:
+                    self._flow_start_s = s_now % lap_m
+                rel_m = (s_now - self._flow_start_s) % lap_m
+                if (
+                    not crossed
+                    and (known_track is None or not known_track.good)
+                    and self._flow_prev_rel is not None
+                    and self._flow_prev_rel >= 0.5 * lap_m
+                    and rel_m < 0.5 * lap_m
+                ):
+                    crossed = True
+                    method = "learned lap start line"
+                self._flow_prev_rel = rel_m
+        else:
+            self._flow_prev_rel = None
+
+        if elapsed < self.duration_s:
+            return None, None
+
+        self.waiting_for_finish = True
+        if not self._announced_overtime:
+            self._announced_overtime = True
+            overtime_note = f"🏁 {self.duration_s:.0f}s elapsed — finishing current lap to start line..."
+
+        if crossed:
+            self.active = False
+            return overtime_note, f"🏁 FINISH ({elapsed:.1f}s, crossed {method}) — braking {BRAKE_DURATION_S:.1f}s to stop"
+
+        if elapsed >= self.duration_s + self.max_overtime_s:
+            self.active = False
+            return overtime_note, (
+                f"🏁 FINISH ({elapsed:.1f}s, {self.max_overtime_s:.0f}s overtime cap) — "
+                f"braking {BRAKE_DURATION_S:.1f}s to stop"
+            )
+
+        return overtime_note, None
 
 
 def stopped_telemetry(mode: str, status: str, recovery_state: str, steer_cmd_deg: float = 0.0) -> Dict[str, Any]:
@@ -246,14 +357,37 @@ def run_path_planner():
     note(map_note)
 
     def open_new_log():
-        """One .flog per Start. A learned track map carries over between runs, so it goes in the header."""
+        """One .flog per Start. Any learned track flow and loaded track map carry over in the header."""
+        state: Dict[str, Any] = {}
+        brain_state: Dict[str, Any] = {}
         track = getattr(brain, "track_flow", None)
-        state = {}
         if track is not None and track.locked:
             try:
-                state = {"brain_state": {"track_flow": encode_state(track, skip_prefix="_rec_")}}
+                brain_state["track_flow"] = encode_state(track, skip_prefix="_rec_")
+            except Exception as e:
+                print(f"[Planner Core 1] Track flow state not saved to the log: {e!r}")
+        kt = getattr(brain, "known_track", None)
+        if kt is not None and isinstance(getattr(kt, "raw_data", None), dict):
+            try:
+                state["track_map"] = kt.raw_data
+                if kt.located:
+                    brain_state["known_track"] = {
+                        "state": kt.state.tolist(),
+                        "cov": kt.cov.tolist(),
+                        "place": int(kt.place),
+                        "i_line": int(kt.i_line),
+                        "fit": float(kt.fit),
+                        "located": bool(kt.located),
+                        "good": bool(kt.good),
+                        "searches": int(kt.searches),
+                        "strikes": int(kt.strikes),
+                        "turned": float(kt.turned),
+                        "at_limit": int(kt.at_limit),
+                    }
             except Exception as e:
                 print(f"[Planner Core 1] Track map not saved to the log: {e!r}")
+        if brain_state:
+            state["brain_state"] = brain_state
         flog_logger.rotate_session(state)
 
     def collect_mcu_log(pkt: Dict[str, Any]):
@@ -335,6 +469,7 @@ def run_path_planner():
 
     step_counter = 0
     sim_time = 0.0
+    race_timer = RaceFinishTimer()
 
     # Kinematic tracking states
     v_actual = 0.0
@@ -361,14 +496,22 @@ def run_path_planner():
                             planner_running = True
                             if hasattr(brain, "reset_traction_estimator"):
                                 brain.reset_traction_estimator()
+                            if getattr(brain, "ramp_detector", None) is not None:
+                                brain.ramp_detector.reset()
+                            race_timer.start(time.monotonic(), brain.known_track, getattr(brain, "last_flow_query", None))
                             open_new_log()
                             dispatch_start_hw()
                             maybe_sync_esp_mu(force=True)
                             note(
                                 f"▶ STARTED (Line calc active, motor drivers enabled, "
-                                f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode})"
+                                f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode}"
+                                + (f", race={race_timer.duration_s:.0f}s+start line" if race_timer.active else "")
+                                + ")"
                             )
                     elif p_cmd == "STOP":
+                        race_timer.reset()
+                        if getattr(brain, "ramp_detector", None) is not None:
+                            brain.ramp_detector.reset()
                         if planner_running:
                             planner_running = False
                             if was_driving_links_ok or was_mcu_main_connected:
@@ -387,14 +530,22 @@ def run_path_planner():
                             planner_running = True
                             if hasattr(brain, "reset_traction_estimator"):
                                 brain.reset_traction_estimator()
+                            if getattr(brain, "ramp_detector", None) is not None:
+                                brain.ramp_detector.reset()
+                            race_timer.start(time.monotonic(), brain.known_track, getattr(brain, "last_flow_query", None))
                             open_new_log()
                             dispatch_start_hw()
                             maybe_sync_esp_mu(force=True)
                             note(
                                 f"▶ STARTED (Line calc active, motor drivers enabled, "
-                                f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode})"
+                                f"mu={brain.mu_val:.2f}, shadow={brain.traction_estimator.shadow_mode}"
+                                + (f", race={race_timer.duration_s:.0f}s+start line" if race_timer.active else "")
+                                + ")"
                             )
                         else:
+                            race_timer.reset()
+                            if getattr(brain, "ramp_detector", None) is not None:
+                                brain.ramp_detector.reset()
                             planner_running = False
                             if was_driving_links_ok or was_mcu_main_connected:
                                 brake_until = time.perf_counter() + BRAKE_DURATION_S
@@ -425,15 +576,20 @@ def run_path_planner():
                     break
 
             # 1. Perception Ingestion: Drain sensor UDP socket to receive latest real-time frame.
-            # Coalesce raw datagrams before JSON decoding so bursty packets never waste Core 1 CPU.
+            # Coalesce raw datagrams before JSON decoding so bursty packets never waste Core 1 CPU,
+            # while preserving every batched 400 Hz MCU sample across all drained datagrams.
             latest_mcu_pkt = None
             raw_mcu_bytes = None
             raw_tof_bytes = None
+            raw_mcu400_packets = []
+            pending_mcu_400hz = []
             now_mono = time.monotonic()
             while True:
                 try:
                     # Full datagram: a smaller buffer silently truncates the JSON and drops all MCU/ToF data
                     raw_bytes, _ = sensor_sock.recvfrom(65535)
+                    if b'"mcu_400hz"' in raw_bytes:
+                        raw_mcu400_packets.append(raw_bytes)
                     if b'"rpms_act"' in raw_bytes:
                         raw_mcu_bytes = raw_bytes
                     if b'"tof_ranges_raw"' in raw_bytes or b'"tof"' in raw_bytes:
@@ -463,6 +619,18 @@ def run_path_planner():
                             last_sensor_time = now_mono
                 except Exception:
                     pass
+
+            if raw_mcu400_packets:
+                for raw_b in raw_mcu400_packets:
+                    try:
+                        if raw_b is raw_mcu_bytes and latest_mcu_pkt is not None:
+                            s_list = latest_mcu_pkt.get("mcu_400hz")
+                        else:
+                            s_list = json.loads(raw_b.decode("utf-8")).get("mcu_400hz")
+                        if s_list:
+                            pending_mcu_400hz.extend(s_list)
+                    except Exception:
+                        pass
 
             if raw_tof_bytes is not None:
                 try:
@@ -621,6 +789,18 @@ def run_path_planner():
                     note(f"ToF sensors: {th_reason}"
                           + (f" — speed limited to {cap:.2f} m/s" if cap is not None else " — back to normal"))
                     last_tof_health_reason = th_reason
+                overtime_note, finish_reason = race_timer.update(
+                    now_mono, brain.known_track, getattr(brain, "last_flow_query", None)
+                )
+                if overtime_note:
+                    note(overtime_note)
+                if finish_reason:
+                    planner_running = False
+                    v_cmd = 0.0
+                    brake_until = time.perf_counter() + BRAKE_DURATION_S
+                    if getattr(brain, "ramp_detector", None) is not None:
+                        brain.ramp_detector.reset()
+                    note(finish_reason)
             else:
                 tof_only_loss = mcu_main_now and axles_ok and not has_live_sensor_feed
                 if planner_running and was_driving_links_ok:
@@ -638,6 +818,7 @@ def run_path_planner():
                     note(f"⏹ ToF hub not back after {TOF_RESUME_MAX_S:.0f}s — disarmed. Press Start to drive again.")
                     tof_lost_at = None
                     planner_running = False
+                    race_timer.reset()
                 was_driving_links_ok = False
                 v_cmd = 0.0
                 # ToF lost mid-corner: keep the last steering while braking instead of
@@ -663,6 +844,8 @@ def run_path_planner():
                 brain.recovery_manager.reset()
                 brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
                 brain.pose_tracker.reset()
+                if getattr(brain, "ramp_detector", None) is not None:
+                    brain.ramp_detector.reset()
                 # Preserve learned track flow across brief stop/starts on the same track;
                 # mark manual pause so slow wrong-way stays disarmed until forward lock re-confirms.
                 # Use NEW_SESSION_RESET_FLOW button to explicitly clear track flow from 0.
@@ -776,6 +959,12 @@ def run_path_planner():
                             ts_offset_s=event_t - flog_logger.session_start_monotonic,
                             text=event_text,
                         ))
+                    if pending_mcu_400hz:
+                        flog_logger.record_mcu_400hz(
+                            step_counter=step_counter,
+                            samples=pending_mcu_400hz,
+                            ts_offset_s=time.monotonic() - flog_logger.session_start_monotonic,
+                        )
 
                     flog_bytes = pack_flog_frame(
                         step_counter=step_counter,

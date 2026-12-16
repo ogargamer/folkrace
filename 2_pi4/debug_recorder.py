@@ -1045,6 +1045,14 @@ class TelemetryLogReader:
         cur.execute("SELECT COUNT(*) FROM frames WHERE anomaly_flags > 0;")
         anom_row = cur.fetchone()
 
+        mcu_400hz_samples = 0
+        has_400 = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcu_400hz' LIMIT 1;"
+        ).fetchone()
+        if has_400:
+            r400 = cur.execute("SELECT COUNT(*) FROM mcu_400hz;").fetchone()
+            mcu_400hz_samples = int(r400[0]) if r400 and r400[0] else 0
+
         conn.close()
 
         total_frames = count_row[0] if count_row else 0
@@ -1059,6 +1067,7 @@ class TelemetryLogReader:
             "schema_version": int((sess_row or {}).get("schema_version") or 1),
             "git_commit": (sess_row or {}).get("git_commit", "") or "",
             "total_frames": total_frames,
+            "mcu_400hz_samples": mcu_400hz_samples,
             "duration_s": round(duration_s, 2),
             "sim_duration_s": round((count_row[4] - count_row[3]) if count_row and count_row[4] else 0.0, 2),
             "driving_seconds": driving_s,
@@ -1176,6 +1185,70 @@ class TelemetryLogReader:
                     "note": r[4],
                     "author": r[5],
                     "created_at": r[6],
+                }
+                for r in cur.fetchall()
+            ]
+        finally:
+            conn.close()
+
+    def get_mcu_400hz(
+        self,
+        start_frame: Optional[int] = None,
+        end_frame: Optional[int] = None,
+        limit: int = 4000,
+    ) -> List[Dict[str, Any]]:
+        """Returns 400 Hz MCU tick rows from the mcu_400hz table (empty list on older DBs)."""
+        conn = _open_sqlite_ro(self.db_path)
+        try:
+            cur = conn.cursor()
+            exists = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcu_400hz' LIMIT 1;"
+            ).fetchone()
+            if not exists:
+                return []
+            where = []
+            params: List[Any] = []
+            if start_frame is not None:
+                where.append("frame_id >= ?")
+                params.append(int(start_frame))
+            if end_frame is not None:
+                where.append("frame_id <= ?")
+                params.append(int(end_frame))
+            where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+            params.append(int(limit))
+            cur.execute(
+                f"""
+                SELECT sample_id, frame_id, step_counter, timestamp, sim_time, mcu_ts_us,
+                       driver_steer_deg, steer_actual_deg, delta_gyro_deg,
+                       gyro_z, omega_ref, v_cmd, v_est,
+                       fl_rpm, fr_rpm, rl_rpm, rr_rpm, slip_state, flags
+                FROM mcu_400hz{where_sql}
+                ORDER BY sample_id ASC
+                LIMIT ?;
+                """,
+                params,
+            )
+            return [
+                {
+                    "sample_id": int(r[0]),
+                    "frame_id": int(r[1]),
+                    "step_counter": int(r[2]),
+                    "timestamp": float(r[3]),
+                    "sim_time": round(float(r[4]), 3),
+                    "mcu_ts_us": int(r[5]),
+                    "driver_steer_deg": round(float(r[6]), 1),
+                    "steer_actual_deg": round(float(r[7]), 1),
+                    "delta_gyro_deg": round(float(r[8]), 1),
+                    "gyro_z": round(float(r[9]), 3),
+                    "omega_ref": round(float(r[10]), 3),
+                    "v_cmd": round(float(r[11]), 3),
+                    "v_est": round(float(r[12]), 3),
+                    "fl_rpm": int(r[13]),
+                    "fr_rpm": int(r[14]),
+                    "rl_rpm": int(r[15]),
+                    "rr_rpm": int(r[16]),
+                    "slip_state": str(r[17]),
+                    "flags": int(r[18]),
                 }
                 for r in cur.fetchall()
             ]

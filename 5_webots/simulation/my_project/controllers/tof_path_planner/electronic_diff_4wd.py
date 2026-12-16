@@ -45,14 +45,15 @@ THRESH_SPIN = SLIP_THRESH_SPIN_RAD_S      # rad/s gross yaw rate divergence thre
 
 # Yaw reference & gyro assist (1:1 mirror of ESP32 electronic_diff.cpp)
 GYRO_YAW_REF_TAU_S = 0.055                # 55 ms chassis + servo yaw-rate buildup lag
-GYRO_YAW_REF_UNWIND_TAU_S = 0.020         # 20 ms fast unwind when straightening out
+GYRO_YAW_REF_UNWIND_TAU_S = 0.045         # 45 ms yaw-rate unwind lag (prevents false oversteer kicks on turn exits)
 TV_YAW_REF_TAU_S = 0.012                  # 12 ms short-lag uncapped yaw target for Rear TV
 YAW_ACCEL_LPF_TAU_S = 0.00531             # ~30 Hz 1st-order LPF on yaw accel
-GYRO_DEADBAND_RAD_S = 0.28                # IMU yaw-rate noise deadband for servo countersteer
-GYRO_KP_STEER = 0.105                     # Proportional gyro countersteer gain (rad / (rad/s))
-GYRO_KD_STEER = 0.004                     # Derivative yaw damper gain (rad / (rad/s^2))
+GYRO_DEADBAND_RAD_S = 0.38                # IMU yaw-rate soft deadband for servo countersteer
+GYRO_KP_STEER = 0.105                     # Proportional gyro countersteer gain at <= v_ref (rad / (rad/s))
+GYRO_KD_STEER = 0.004                     # Derivative yaw damper gain at <= v_ref (rad / (rad/s^2))
+GYRO_GAIN_SCALE_VREF_MPS = 0.88           # 1/v gain-scheduling knee (keeps open-loop Kp*v/L ~ 0.70, ~3 dB margin)
 GYRO_KD_RECOVERY_SCALE = 0.15             # Attenuate D-term during spin recovery
-GYRO_MAX_RATE_RAD_S = 12.0                # Countersteer slew cap (rad/s)
+GYRO_MAX_RATE_RAD_S = 12.0                # Countersteer slew cap (rad/s) kept high to avoid phase lag
 GYRO_FULL_SPEED_MPS = 0.60                # Speed where gyro assist reaches 100% authority
 
 # Reactive slip telemetry latch timers
@@ -225,6 +226,8 @@ class ElectronicDifferential4WD:
         bypass_speed_envelope: bool = False,
         accel_fwd: Optional[float] = None,
         wheel_v_act: Optional[Any] = None,
+        imu_valid: bool = True,
+        speed_cap_mps: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Calculates actuator setpoints given desired longitudinal velocity and virtual steering angle.
@@ -234,6 +237,33 @@ class ElectronicDifferential4WD:
         safe_dt = dt if dt > 1e-5 else (1.0 / 120.0)
         safe_mu = max(0.10, float(mu))
         v_curr_val = float(v_curr) if v_curr is not None else self.rate_limited_speed
+        imu_ok = bool(imu_valid) and (gyro_z_rad_s is not None) and math.isfinite(float(gyro_z_rad_s))
+        safe_gyro_z = float(gyro_z_rad_s) if imu_ok else 0.0
+        active_speed_cap = (
+            min(self.v_max, float(speed_cap_mps))
+            if (speed_cap_mps is not None and math.isfinite(float(speed_cap_mps)) and float(speed_cap_mps) > 0.0)
+            else 0.0
+        )
+        v_wheel_cap = active_speed_cap if active_speed_cap > 0.0 else self.v_max
+
+        if isinstance(wheel_v_act, dict):
+            w_act = [wheel_v_act.get("FL"), wheel_v_act.get("FR"), wheel_v_act.get("RL"), wheel_v_act.get("RR")]
+        elif wheel_v_act is not None and len(wheel_v_act) == 4:
+            w_act = list(wheel_v_act)
+        else:
+            w_act = None
+
+        v_wheel_meas = None
+        if w_act is not None:
+            valid_w = sorted(float(v) for v in w_act if v is not None and math.isfinite(float(v)))
+            if len(valid_w) == 4:
+                v_wheel_meas = 0.5 * (valid_w[1] + valid_w[2])
+            elif len(valid_w) == 3:
+                v_wheel_meas = valid_w[1]
+            elif len(valid_w) == 2:
+                v_wheel_meas = 0.5 * (valid_w[0] + valid_w[1])
+            elif len(valid_w) == 1:
+                v_wheel_meas = valid_w[0]
 
         # ---------------------------------------------------------------------
         # 1. Driver Steering Intent (Speed-Capped & Asymmetric Slew)
@@ -284,29 +314,35 @@ class ElectronicDifferential4WD:
         self.omega_ref += alpha_ref * (omega_ref_target - self.omega_ref)
 
         # 2c. ~30 Hz 1st-order LPF on yaw accel
-        if self._has_prev_gyro:
-            d_gyro_raw = (gyro_z_rad_s - self.prev_gyro_z) / safe_dt
-            alpha_d = safe_dt / (YAW_ACCEL_LPF_TAU_S + safe_dt)
-            self.gyro_z_dot_filt += alpha_d * (d_gyro_raw - self.gyro_z_dot_filt)
-        self.prev_gyro_z = gyro_z_rad_s
-        self._has_prev_gyro = True
+        if not imu_ok:
+            self.prev_gyro_z = 0.0
+            self.gyro_z_dot_filt = 0.0
+            self._has_prev_gyro = False
+        else:
+            if self._has_prev_gyro:
+                d_gyro_raw = (safe_gyro_z - self.prev_gyro_z) / safe_dt
+                alpha_d = safe_dt / (YAW_ACCEL_LPF_TAU_S + safe_dt)
+                self.gyro_z_dot_filt += alpha_d * (d_gyro_raw - self.gyro_z_dot_filt)
+            self.prev_gyro_z = safe_gyro_z
+            self._has_prev_gyro = True
 
         # ---------------------------------------------------------------------
         # 3. Coordinated Continuous PD Gyro-Assisted Steering (Option B1)
         # ---------------------------------------------------------------------
         excess_yaw = 0.0
-        if self.omega_ref > 1e-4:
-            if gyro_z_rad_s > self.omega_ref:
-                excess_yaw = gyro_z_rad_s - self.omega_ref
-            elif gyro_z_rad_s < 0.0:
-                excess_yaw = gyro_z_rad_s
-        elif self.omega_ref < -1e-4:
-            if gyro_z_rad_s < self.omega_ref:
-                excess_yaw = gyro_z_rad_s - self.omega_ref
-            elif gyro_z_rad_s > 0.0:
-                excess_yaw = gyro_z_rad_s
-        else:
-            excess_yaw = gyro_z_rad_s
+        if imu_ok:
+            if self.omega_ref > 1e-4:
+                if safe_gyro_z > self.omega_ref:
+                    excess_yaw = safe_gyro_z - self.omega_ref
+                elif safe_gyro_z < 0.0:
+                    excess_yaw = safe_gyro_z
+            elif self.omega_ref < -1e-4:
+                if safe_gyro_z < self.omega_ref:
+                    excess_yaw = safe_gyro_z - self.omega_ref
+                elif safe_gyro_z > 0.0:
+                    excess_yaw = safe_gyro_z
+            else:
+                excess_yaw = safe_gyro_z
 
         speed_abs = abs(v_yaw)
         gyro_fade = 0.0
@@ -315,11 +351,14 @@ class ElectronicDifferential4WD:
         speed_sign = 1.0 if v_yaw >= 0.0 else -1.0
 
         raw_delta_gyro = 0.0
-        if self.gyro_assist_enabled and gyro_fade > 0.0 and abs(excess_yaw) > GYRO_DEADBAND_RAD_S:
+        if imu_ok and self.gyro_assist_enabled and gyro_fade > 0.0 and abs(excess_yaw) > GYRO_DEADBAND_RAD_S:
             excess_db = math.copysign(abs(excess_yaw) - GYRO_DEADBAND_RAD_S, excess_yaw)
             d_weight = min(1.0, abs(excess_db) / 0.25)
             kd_scale = 1.0 if (excess_yaw * self.gyro_z_dot_filt >= 0.0) else GYRO_KD_RECOVERY_SCALE
-            pd_raw = -(GYRO_KP_STEER * excess_db) - (d_weight * kd_scale * GYRO_KD_STEER * self.gyro_z_dot_filt)
+            gyro_speed_scale = (GYRO_GAIN_SCALE_VREF_MPS / speed_abs) if speed_abs > GYRO_GAIN_SCALE_VREF_MPS else 1.0
+            pd_raw = gyro_speed_scale * (
+                -(GYRO_KP_STEER * excess_db) - (d_weight * kd_scale * GYRO_KD_STEER * self.gyro_z_dot_filt)
+            )
             if excess_yaw > 0.0:
                 pd_raw = min(0.0, pd_raw)
             else:
@@ -351,6 +390,8 @@ class ElectronicDifferential4WD:
         # 4. Torque-Envelope Speed Target, Overspeed Ceiling & V_trq,ff (Option A1)
         # ---------------------------------------------------------------------
         effective_target_v = float(target_v)
+        if active_speed_cap > 0.0:
+            effective_target_v = max(-active_speed_cap, min(active_speed_cap, effective_target_v))
         if bypass_speed_envelope:
             self.rate_limited_speed = effective_target_v
         else:
@@ -365,9 +406,11 @@ class ElectronicDifferential4WD:
                     effective_target_v = max(effective_target_v, -v_emerg)
 
             # Directional collision resync (never snap across zero away from effective_target_v)
-            if self.rate_limited_speed > (v_curr_val + COLLISION_RESYNC_MARGIN_MPS):
+            resync_hi = max(0.0, v_curr_val) + COLLISION_RESYNC_MARGIN_MPS
+            resync_lo = min(0.0, v_curr_val) - COLLISION_RESYNC_MARGIN_MPS
+            if self.rate_limited_speed > resync_hi:
                 self.rate_limited_speed = max(min(effective_target_v, 0.0), v_curr_val)
-            elif self.rate_limited_speed < (v_curr_val - COLLISION_RESYNC_MARGIN_MPS):
+            elif self.rate_limited_speed < resync_lo:
                 self.rate_limited_speed = min(max(effective_target_v, 0.0), v_curr_val)
 
             if effective_target_v <= v_curr_val:
@@ -396,12 +439,24 @@ class ElectronicDifferential4WD:
             elif self.rate_limited_speed < 0.0:
                 self.rate_limited_speed = max(self.rate_limited_speed, min(0.0, v_curr_val) - max_overspeed)
 
-            if v_curr_val > ABS_MIN_SPEED_MPS and effective_target_v < v_curr_val:
+            # Guard ABS floor/ceiling to same-sign deceleration so biased/opposite-sign v_curr
+            # never traps launches at 0 or holds negative RPMs during standstill braking,
+            # and never exceeds measured wheel speed.
+            if v_curr_val > ABS_MIN_SPEED_MPS and prev_v > 0.0 and effective_target_v < v_curr_val and effective_target_v >= 0.0:
                 abs_floor = min(prev_v, v_curr_val - max_underspeed)
-                self.rate_limited_speed = max(self.rate_limited_speed, abs_floor)
-            elif v_curr_val < -ABS_MIN_SPEED_MPS and effective_target_v > v_curr_val:
+                if v_wheel_meas is not None:
+                    abs_floor = min(abs_floor, max(0.0, v_wheel_meas))
+                if abs_floor > 0.0:
+                    self.rate_limited_speed = max(self.rate_limited_speed, abs_floor)
+            elif v_curr_val < -ABS_MIN_SPEED_MPS and prev_v < 0.0 and effective_target_v > v_curr_val and effective_target_v < 0.0:
                 abs_ceil = max(prev_v, v_curr_val + max_underspeed)
-                self.rate_limited_speed = min(self.rate_limited_speed, abs_ceil)
+                if v_wheel_meas is not None:
+                    abs_ceil = max(abs_ceil, min(0.0, v_wheel_meas))
+                if abs_ceil < 0.0:
+                    self.rate_limited_speed = min(self.rate_limited_speed, abs_ceil)
+
+            if active_speed_cap > 0.0:
+                self.rate_limited_speed = max(-active_speed_cap, min(active_speed_cap, self.rate_limited_speed))
 
         # Longitudinal acceleration feedforward (V_trq,ff = Ka * a_x_cmd)
         v_ff_target = self.rate_limited_speed if (self.rate_limited_speed < -0.05 and effective_target_v >= 0.0) else effective_target_v
@@ -414,7 +469,7 @@ class ElectronicDifferential4WD:
 
         # 50 ms LPF on longitudinal accel for physical weight-transfer estimation
         alpha_ax = safe_dt / (ACCEL_FWD_LPF_TAU_S + safe_dt)
-        if accel_fwd is not None and math.isfinite(float(accel_fwd)):
+        if imu_ok and accel_fwd is not None and math.isfinite(float(accel_fwd)):
             ax_clamped = max(-ACCEL_CLAMP_MPS2, min(ACCEL_CLAMP_MPS2, float(accel_fwd)))
             self.accel_fwd_filt += alpha_ax * (ax_clamped - self.accel_fwd_filt)
         elif self._has_prev_v_curr:
@@ -448,7 +503,9 @@ class ElectronicDifferential4WD:
         # ---------------------------------------------------------------------
         # 6. Standstill Guard
         # ---------------------------------------------------------------------
-        if abs(self.rate_limited_speed) < 0.001 and abs(v_curr_val) < 0.05:
+        if abs(self.rate_limited_speed) < 0.001 and (
+            abs(v_curr_val) < 0.05 or (abs(effective_target_v) < 0.001 and v_curr_val < 0.05)
+        ):
             self.omega_ref = 0.0
             self.omega_tv_target = 0.0
             self._prev_delta_gyro_rad = 0.0
@@ -487,7 +544,7 @@ class ElectronicDifferential4WD:
         # ---------------------------------------------------------------------
         # 7. Reverse Guard (Symmetric 4WD kinematic allocation, zero TV)
         # ---------------------------------------------------------------------
-        yaw_error = gyro_z_rad_s - self.omega_ref
+        yaw_error = (safe_gyro_z - self.omega_ref) if imu_ok else 0.0
         if effective_target_v < -0.05 or (self.rate_limited_speed < -0.05 and v_curr_val < 0.05):
             self.slip_state = SLIP_NORMAL
             half_Wr_omega = omega_cmd * (self.W_r * 0.5)
@@ -503,8 +560,8 @@ class ElectronicDifferential4WD:
 
             v_peak = max(abs(v_FL), abs(v_FR), abs(v_RL), abs(v_RR))
             scale = 1.0
-            if v_peak > self.v_max:
-                scale = self.v_max / v_peak
+            if v_peak > v_wheel_cap:
+                scale = v_wheel_cap / v_peak
                 v_FL *= scale
                 v_FR *= scale
                 v_RL *= scale
@@ -551,25 +608,25 @@ class ElectronicDifferential4WD:
         us_frac = 0.0
         raw_slip = SLIP_NORMAL
 
-        if speed_abs >= self.v_slip_gate:
+        if imu_ok and speed_abs >= self.v_slip_gate:
             os_frac = max(0.0, min(1.0, (abs(excess_yaw) - 0.25) / 0.95))
 
             if os_frac <= 0.05 and abs(self.driver_steer_rad) > 0.08 and abs(self.omega_tv_target) > 0.60:
                 turn_sign = 1.0 if self.driver_steer_rad >= 0.0 else -1.0
-                us_deficit = (self.omega_tv_target - gyro_z_rad_s) * turn_sign
+                us_deficit = (self.omega_tv_target - safe_gyro_z) * turn_sign
                 us_frac = max(0.0, min(1.0, (us_deficit - 0.20) / 1.80))
 
             dyn_thresh = max(max(self.thresh_spin * 2.2, 0.95), 0.40 * abs(self.omega_ref))
-            if self.omega_ref > 0.10 and (gyro_z_rad_s - self.omega_ref) > dyn_thresh:
+            if self.omega_ref > 0.10 and (safe_gyro_z - self.omega_ref) > dyn_thresh:
                 raw_slip = SLIP_OVERSTEER
-            elif self.omega_ref < -0.10 and (self.omega_ref - gyro_z_rad_s) > dyn_thresh:
+            elif self.omega_ref < -0.10 and (self.omega_ref - safe_gyro_z) > dyn_thresh:
                 raw_slip = SLIP_OVERSTEER
-            elif abs(gyro_z_rad_s) > max(1.35, self.thresh_spin * 3.0) and (gyro_z_rad_s * self.omega_ref <= 0.0):
+            elif abs(safe_gyro_z) > max(1.35, self.thresh_spin * 3.0) and (safe_gyro_z * self.omega_ref <= 0.0):
                 raw_slip = SLIP_OVERSTEER
             elif us_frac > 0.45:
                 raw_slip = SLIP_UNDERSTEER
 
-        if speed_abs < self.v_slip_gate:
+        if not imu_ok or speed_abs < self.v_slip_gate:
             self.slip_state = SLIP_NORMAL
             self._slip_hold_timer = 0.0
             self._understeer_confirm_timer = 0.0
@@ -595,15 +652,15 @@ class ElectronicDifferential4WD:
                 self.slip_state = SLIP_NORMAL
 
         is_os = os_frac > 0.05
-        is_countersteering = is_os and ((delta * gyro_z_rad_s) <= 0.03 * abs(gyro_z_rad_s))
+        is_countersteering = is_os and ((delta * safe_gyro_z) <= 0.03 * abs(safe_gyro_z))
 
         # ---------------------------------------------------------------------
         # 9. Front Axle Kamm Friction Circle (Weight Transfer + L/R Load Split)
         # ---------------------------------------------------------------------
         static_front_frac = max(0.25, min(0.75, (-REAR_AXLE_OFFSET_M) / max(0.05, self.L)))
-        a_y_meas = abs(v_yaw * gyro_z_rad_s)
+        a_y_meas = abs(v_yaw * safe_gyro_z) if imu_ok else 0.0
         a_y_cmd = abs(v_yaw * self.omega_tv_target)
-        a_y_front = max(a_y_meas, 0.85 * a_y_cmd)
+        a_y_front = max(a_y_meas, 0.85 * a_y_cmd) if imu_ok else a_y_cmd
         fy_front = static_front_frac * VEHICLE_MASS * a_y_front
 
         brake_frac = 0.0
@@ -649,8 +706,8 @@ class ElectronicDifferential4WD:
             v_f_min_base *= us_brk_scale
             v_f_ff_base = (v_f_ff_base * (1.0 - us_frac)) if a_x_cmd >= 0.0 else max(v_f_min_base, v_ff_front_base * us_brk_scale)
 
-        lat_sig = v_yaw * gyro_z_rad_s + 0.35 * v_yaw * self.omega_tv_target
-        lat_load = max(0.0, min(1.0, a_y_meas / max(1.0, safe_mu * GRAVITY_G)))
+        lat_sig = (v_yaw * safe_gyro_z + 0.35 * v_yaw * self.omega_tv_target) if imu_ok else (v_yaw * self.omega_tv_target)
+        lat_load = max(0.0, min(1.0, (a_y_meas if imu_ok else a_y_cmd) / max(1.0, safe_mu * GRAVITY_G)))
 
         v_min_FL, v_max_FL = v_f_min_base, v_f_max_base
         v_min_FR, v_max_FR = v_f_min_base, v_f_max_base
@@ -671,8 +728,8 @@ class ElectronicDifferential4WD:
         # ---------------------------------------------------------------------
         delta_omega_tv = 0.0
         delta_vtrq_tv = 0.0
-        if self.rear_tv_enabled and speed_abs >= self.v_slip_gate:
-            e_psi = (-excess_yaw) if is_os else (self.omega_tv_target - gyro_z_rad_s)
+        if imu_ok and self.rear_tv_enabled and speed_abs >= self.v_slip_gate and abs(self.rate_limited_speed) >= 0.05:
+            e_psi = (-excess_yaw) if is_os else (self.omega_tv_target - safe_gyro_z)
             e_db = 0.0
             if abs(e_psi) > TV_DEADBAND_RAD_S:
                 e_db = math.copysign(abs(e_psi) - TV_DEADBAND_RAD_S, e_psi)
@@ -691,7 +748,7 @@ class ElectronicDifferential4WD:
         # 11. Asymmetric Rear V_trq Bounds Across Cornering States
         # ---------------------------------------------------------------------
         if is_os:
-            spin_left = (gyro_z_rad_s > 0.0) if abs(gyro_z_rad_s) > 0.05 else (excess_yaw > 0.0)
+            spin_left = (safe_gyro_z > 0.0) if abs(safe_gyro_z) > 0.05 else (excess_yaw > 0.0)
             outer_max = VTRQ_FULL_V * max(0.0, 1.0 - 1.4 * os_frac)
             inner_max = (
                 (VTRQ_FULL_V * max(0.10, 0.35 * (1.0 - 0.6 * os_frac)))
@@ -753,30 +810,28 @@ class ElectronicDifferential4WD:
             s_base = ABS_SLIP_DUST + mu_t * (ABS_SLIP_CLEAN - ABS_SLIP_DUST)
             s_abs = s_base * (1.0 - ABS_LAT_SLIP_TAPER * lat_load)
 
-            fl_gx = v_curr_val - 0.5 * self.W_f * gyro_z_rad_s
-            fr_gx = v_curr_val + 0.5 * self.W_f * gyro_z_rad_s
-            front_gy = self.L * gyro_z_rad_s
+            abs_yaw_rate = safe_gyro_z if imu_ok else omega_cmd
+            fl_gx = v_curr_val - 0.5 * self.W_f * abs_yaw_rate
+            fr_gx = v_curr_val + 0.5 * self.W_f * abs_yaw_rate
+            front_gy = self.L * abs_yaw_rate
             v_gnd = [
                 max(0.0, fl_gx * math.cos(steer_left) + front_gy * math.sin(steer_left)),
                 max(0.0, fr_gx * math.cos(steer_right) + front_gy * math.sin(steer_right)),
-                max(0.0, v_curr_val - 0.5 * self.W_r * gyro_z_rad_s),
-                max(0.0, v_curr_val + 0.5 * self.W_r * gyro_z_rad_s),
+                max(0.0, v_curr_val - 0.5 * self.W_r * abs_yaw_rate),
+                max(0.0, v_curr_val + 0.5 * self.W_r * abs_yaw_rate),
             ]
             v_cmds = [v_FL, v_FR, v_RL, v_RR]
             v_mins = [v_min_FL, v_min_FR, v_min_RL, v_min_RR]
             v_ffs = [v_ff_FL, v_ff_FR, v_ff_RL, v_ff_RR]
 
-            if isinstance(wheel_v_act, dict):
-                w_act = [wheel_v_act.get("FL"), wheel_v_act.get("FR"), wheel_v_act.get("RL"), wheel_v_act.get("RR")]
-            elif wheel_v_act is not None and len(wheel_v_act) == 4:
-                w_act = list(wheel_v_act)
-            else:
-                w_act = None
-
             for i in range(4):
                 if v_gnd[i] <= ABS_ENABLE_SPEED_MPS:
                     continue
                 v_floor = max(0.0, min(v_gnd[i] * (1.0 - s_abs), v_gnd[i] - ABS_MIN_DROP_MPS))
+                if w_act is not None and w_act[i] is not None and math.isfinite(float(w_act[i])):
+                    v_floor = min(v_floor, max(0.0, float(w_act[i])))
+                if active_speed_cap > 0.0:
+                    v_floor = min(v_floor, active_speed_cap)
                 if v_cmds[i] < v_floor:
                     v_cmds[i] = v_floor
                     abs_active_mask |= (1 << i)
@@ -796,8 +851,8 @@ class ElectronicDifferential4WD:
 
         v_peak = max(abs(v_FL), abs(v_FR), abs(v_RL), abs(v_RR))
         scale = 1.0
-        if v_peak > self.v_max:
-            scale = self.v_max / v_peak
+        if v_peak > v_wheel_cap:
+            scale = v_wheel_cap / v_peak
             v_FL *= scale
             v_FR *= scale
             v_RL *= scale

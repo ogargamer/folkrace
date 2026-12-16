@@ -12,7 +12,7 @@
 """
 
 import struct
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Sequence, Tuple
 
 # Sync Bytes
 MCU_SYNC = b"\xAA\x55"
@@ -21,8 +21,26 @@ PI_SYNC = b"\x55\xAA"
 MSG_ID_CHASSIS_TELEM = 0x01
 MSG_ID_TOF_TELEM = 0x02
 MSG_ID_SLIP_DIAG = 0x03
+MSG_ID_MCU_400HZ_BATCH = 0x04
 MSG_ID_TOF_SUB_TELEM = 0x05
 MSG_ID_MOTION_CMD = 0x10
+
+MCU_400HZ_MAX_BATCH = 8
+MCU_400HZ_FLAG_ABS_MASK = 0x0F
+MCU_400HZ_FLAG_COUNTERSTEER = 1 << 4
+MCU_400HZ_FLAG_RAMP_ACTIVE = 1 << 5
+MCU_400HZ_FLAG_IMU_VALID = 1 << 6
+MCU_400HZ_FLAG_DRIVE_ACTIVE = 1 << 7
+
+# 400 Hz control tick sample (ESP32_Main Mcu400HzSample, 28 bytes packed):
+#   timestamp_us(I), driver_steer_x10(h), steer_act_x10(h), delta_gyro_x10(h),
+#   gyro_z_mrad_s(h), omega_ref_mrad_s(h), v_cmd_mm_s(h), v_est_mm_s(h),
+#   fl_rpm_act(h), fr_rpm_act(h), rl_rpm_act(h), rr_rpm_act(h),
+#   slip_state(B), flags(B)
+MCU_400HZ_SAMPLE_FORMAT = "<I11hBB"
+MCU_400HZ_SAMPLE_STRUCT = struct.Struct(MCU_400HZ_SAMPLE_FORMAT)
+MCU_400HZ_SAMPLE_SIZE = MCU_400HZ_SAMPLE_STRUCT.size  # 28 bytes
+MCU_400HZ_HEADER_SIZE = 5  # sync(2), msg_type(1), payload_len(1), count(1)
 
 # Struct formats (little-endian '<', packed)
 # Chassis: sync(2), msg_type(B), len(B), seq(I), ts(I),
@@ -153,6 +171,116 @@ def decode_slip_diag_packet(data: bytes) -> Optional[Dict[str, Any]]:
         "slip_axle_disc": round(axle_mm / 1000.0, 3),         # m/s
         "slip_accel_mismatch": round(accel_cm / 100.0, 2),    # m/s^2 (saturates at +-327)
     }
+
+
+def _clamp_i16(val: float) -> int:
+    iv = int(round(val))
+    return -32768 if iv < -32768 else (32767 if iv > 32767 else iv)
+
+
+def mcu_400hz_sample_to_raw(sample: Any) -> Tuple[int, ...]:
+    """Normalizes a 14-int sequence or SI dict into the packed 14-int Mcu400HzSample tuple."""
+    if isinstance(sample, dict):
+        slip_id = sample.get("slip_state_id")
+        if slip_id is None:
+            slip_map = {"NORMAL": 0, "UNDERSTEER": 1, "OVERSTEER": 2, "SPIN": 3}
+            slip_id = slip_map.get(str(sample.get("slip_state", "NORMAL")).upper(), 0)
+        return (
+            int(sample.get("mcu_ts_us", sample.get("timestamp_us", 0))) & 0xFFFFFFFF,
+            _clamp_i16(float(sample.get("driver_steer_deg", 0.0)) * 10.0),
+            _clamp_i16(float(sample.get("steer_actual_deg", sample.get("steer_deg", 0.0))) * 10.0),
+            _clamp_i16(float(sample.get("delta_gyro_deg", 0.0)) * 10.0),
+            _clamp_i16(float(sample.get("gyro_z", 0.0)) * 1000.0),
+            _clamp_i16(float(sample.get("omega_ref", 0.0)) * 1000.0),
+            _clamp_i16(float(sample.get("v_cmd", 0.0)) * 1000.0),
+            _clamp_i16(float(sample.get("v_est", 0.0)) * 1000.0),
+            _clamp_i16(float(sample.get("fl_rpm", 0.0))),
+            _clamp_i16(float(sample.get("fr_rpm", 0.0))),
+            _clamp_i16(float(sample.get("rl_rpm", 0.0))),
+            _clamp_i16(float(sample.get("rr_rpm", 0.0))),
+            int(slip_id) & 0xFF,
+            int(sample.get("flags", 0)) & 0xFF,
+        )
+    if len(sample) != 14:
+        raise ValueError(f"Expected 14 fields in Mcu400HzSample, got {len(sample)}")
+    return (
+        int(sample[0]) & 0xFFFFFFFF,
+        _clamp_i16(sample[1]),
+        _clamp_i16(sample[2]),
+        _clamp_i16(sample[3]),
+        _clamp_i16(sample[4]),
+        _clamp_i16(sample[5]),
+        _clamp_i16(sample[6]),
+        _clamp_i16(sample[7]),
+        _clamp_i16(sample[8]),
+        _clamp_i16(sample[9]),
+        _clamp_i16(sample[10]),
+        _clamp_i16(sample[11]),
+        int(sample[12]) & 0xFF,
+        int(sample[13]) & 0xFF,
+    )
+
+
+def mcu_400hz_raw_to_dict(raw: Sequence[int]) -> Dict[str, Any]:
+    """Converts a 14-int raw Mcu400HzSample tuple/list into SI/degree fields."""
+    slip_map = {0: "NORMAL", 1: "UNDERSTEER", 2: "OVERSTEER", 3: "SPIN"}
+    slip_id = int(raw[12])
+    flags = int(raw[13])
+    return {
+        "mcu_ts_us": int(raw[0]),
+        "driver_steer_deg": round(int(raw[1]) / 10.0, 1),
+        "steer_actual_deg": round(int(raw[2]) / 10.0, 1),
+        "delta_gyro_deg": round(int(raw[3]) / 10.0, 1),
+        "gyro_z": round(int(raw[4]) / 1000.0, 3),
+        "omega_ref": round(int(raw[5]) / 1000.0, 3),
+        "v_cmd": round(int(raw[6]) / 1000.0, 3),
+        "v_est": round(int(raw[7]) / 1000.0, 3),
+        "fl_rpm": int(raw[8]),
+        "fr_rpm": int(raw[9]),
+        "rl_rpm": int(raw[10]),
+        "rr_rpm": int(raw[11]),
+        "slip_state_id": slip_id,
+        "slip_state": slip_map.get(slip_id, "NORMAL"),
+        "flags": flags,
+    }
+
+
+def encode_mcu_400hz_batch(samples: Sequence[Any]) -> bytes:
+    """Encodes 1..MCU_400HZ_MAX_BATCH 400 Hz samples into a wire Mcu400HzBatchPacket."""
+    cnt = len(samples)
+    if not (1 <= cnt <= MCU_400HZ_MAX_BATCH):
+        raise ValueError(f"Mcu400Hz batch count must be 1..{MCU_400HZ_MAX_BATCH}, got {cnt}")
+    payload_len = 1 + cnt * MCU_400HZ_SAMPLE_SIZE
+    out = bytearray(struct.pack("<2sBBB", MCU_SYNC, MSG_ID_MCU_400HZ_BATCH, payload_len, cnt))
+    for s in samples:
+        out.extend(MCU_400HZ_SAMPLE_STRUCT.pack(*mcu_400hz_sample_to_raw(s)))
+    out.append(calc_checksum(out))
+    return bytes(out)
+
+
+def decode_mcu_400hz_batch(data: bytes) -> Optional[Dict[str, Any]]:
+    """Decodes a variable-length Mcu400HzBatchPacket into compact 14-int sample lists."""
+    if len(data) < MCU_400HZ_HEADER_SIZE + MCU_400HZ_SAMPLE_SIZE + 1:
+        return None
+    if data[:2] != MCU_SYNC or data[2] != MSG_ID_MCU_400HZ_BATCH:
+        return None
+    payload_len = data[3]
+    cnt = data[4]
+    if not (1 <= cnt <= MCU_400HZ_MAX_BATCH):
+        return None
+    if payload_len != (1 + cnt * MCU_400HZ_SAMPLE_SIZE):
+        return None
+    pkt_size = MCU_400HZ_HEADER_SIZE + cnt * MCU_400HZ_SAMPLE_SIZE + 1
+    if len(data) < pkt_size:
+        return None
+    if calc_checksum(data[: pkt_size - 1]) != data[pkt_size - 1]:
+        return None
+    samples: List[List[int]] = []
+    offset = MCU_400HZ_HEADER_SIZE
+    for _ in range(cnt):
+        samples.append(list(MCU_400HZ_SAMPLE_STRUCT.unpack_from(data, offset)))
+        offset += MCU_400HZ_SAMPLE_SIZE
+    return {"count": cnt, "samples": samples}
 
 
 def decode_tof_packet(data: bytes) -> Optional[Dict[str, Any]]:

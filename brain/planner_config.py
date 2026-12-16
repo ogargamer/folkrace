@@ -67,6 +67,13 @@ from brain.vehicle_params import (
     GRID_Y_MAX,
     GRID_RES,
     R_INFLATION_M,
+    RAMP_SPEED_LIMIT_MPS,
+    BRIDGE_SPEED_LIMIT_MPS,
+    RAMP_ENTER_PITCH_DEG,
+    RAMP_ENTER_TILT_DEG,
+    RAMP_EXIT_PITCH_DEG,
+    RAMP_EXIT_TILT_DEG,
+    RAMP_HOLD_TIME_S,
 )
 
 # ==============================================================================
@@ -346,21 +353,15 @@ AWW_EARLY_EXIT_MIN_HALF_WIDTH_M: float = 0.08       # meters min close-range lat
 
 # ==============================================================================
 # 8. RAMP DETECTION & SPEED GOVERNOR
+# (Core thresholds & limits synced from brain/vehicle_config.json via vehicle_params.py)
 # ==============================================================================
 
 ENABLE_RAMP_DETECTION: bool = True
-RAMP_SPEED_LIMIT_MPS: float = 2.7       # Speed limit (m/s) on the inclines
-# Deck limit: past the crest the car flies 2*v^2*tan(12 deg)/g, 0.4 m at 3.0 m/s, onto a 1.1 m descent. Above
-# ~3.3 m/s too little of the descent is left to brake for the hairpin. ESP32 Main caps at the same speed (kRampSpeedLimitMps).
-BRIDGE_SPEED_LIMIT_MPS: float = 3.0     # Speed limit (m/s) on the flat deck between the climb and the descent
+# RAMP_SPEED_LIMIT_MPS, BRIDGE_SPEED_LIMIT_MPS, RAMP_ENTER_PITCH_DEG, RAMP_ENTER_TILT_DEG,
+# RAMP_EXIT_PITCH_DEG, RAMP_EXIT_TILT_DEG, RAMP_HOLD_TIME_S are imported from brain.vehicle_params.
 BRIDGE_MAX_TIME_S: float = 0.80         # The deck limit always ends after this time, whatever the IMU says
 BRIDGE_MIN_CLIMB_S: float = 0.20        # Only an incline held this long counts as a climb (bumps do not)
 BRIDGE_REARM_S: float = 3.0             # An opposite incline this soon after a climb is its descent, not a new climb
-RAMP_ENTER_PITCH_DEG: float = 8.0       # Pitch angle (deg) threshold to trigger ramp mode
-RAMP_ENTER_TILT_DEG: float = 9.0        # Combined tilt hypot(roll, pitch) (deg) threshold
-RAMP_EXIT_PITCH_DEG: float = 5.0        # Pitch hysteresis exit floor (deg)
-RAMP_EXIT_TILT_DEG: float = 6.0         # Tilt hysteresis exit floor (deg)
-RAMP_HOLD_TIME_S: float = 0.30          # Hold latch duration (s) across ramp apex / transition
 
 
 # ==============================================================================
@@ -518,18 +519,30 @@ LINE_HEADING_GAIN: float = 3.0          # guide: on q_heading
 LINE_MARGIN_M: float = 0.02             # guide: the target stays this far inside the free corridor
 LINE_BLOCKED_SPEED: float = 0.80        # guide: share of the line's speed where something stands on the line
 LINE_GRIP: float = 20.0                 # guide: cornering the optimiser may plan with; the line's speeds keep the limit
+LINE_REJOIN_MODE: int = 1               # guide: 0 = direct fixed-line pull (legacy), 1 = 3-lookahead Frenet Hermite rejoin
+LINE_STEER_RATE_GAIN: float = 30.0      # guide: multiplier on QP steering-rate penalty P_vdelta
+LINE_HORIZON_EXP: float = 1.5           # guide: horizon ramp exponent on P_d[k] (0 = flat)
+LINE_STRAIGHT_CTE_FLOOR: float = 0.12   # guide: fraction of CTE weight kept on straights (1.0 = constant)
+LINE_CURV_SCAN_M: float = 1.20          # guide: lookahead distance (m) to detect upcoming corner curvature
+LINE_KAPPA_LEAD_S: float = 0.04         # guide: curvature feedforward phase lead (s)
+LINE_LOOKAHEAD_1_M: float = 0.45        # guide: near Frenet Hermite rejoin distance (m)
+LINE_LOOKAHEAD_2_M: float = 1.00        # guide: mid Frenet Hermite rejoin distance (m)
+LINE_LOOKAHEAD_3_M: float = 1.80        # guide: far Frenet Hermite rejoin distance (m)
+LINE_LOOKAHEAD_W1: float = 0.25         # guide: weight on lookahead 1
+LINE_LOOKAHEAD_W2: float = 0.45         # guide: weight on lookahead 2
+LINE_LOOKAHEAD_W3: float = 0.30         # guide: weight on lookahead 3
 # LINE_CONVERGE_*, LINE_STEER_LEAD_S and LINE_CLEAR_M are the follower's alone
 LINE_CONVERGE_M: float = 0.22           # half of an offset is steered away on this way...
 LINE_CONVERGE_S: float = 0.06           # ...plus this much per m/s
 LINE_STEER_LEAD_S: float = 0.02
-LINE_SPEED_LEAD_S: float = -0.10         # negative: the motors answer sooner than the steering
+LINE_SPEED_LEAD_S: float = 0.0           # aligned with actuator-latency anchor (negative <= -0.10 clamped to guide_s[0] and killed braking FF)
 LINE_SPEED_TAU_S: float = 0.12          # the ESP32 turns this speed error (s) into acceleration
-LINE_LAT_ACCEL: float = 8.0             # speed limit in turns tighter than the line's
+LINE_LAT_ACCEL: float = 7.8             # speed limit in turns tighter than the line's
 LINE_WHEELBASE_M: float = 0.144         # tan(steer) = curvature * (this + LINE_UNDERSTEER * speed^2)
 LINE_UNDERSTEER: float = 0.0042
 LINE_COSTMAP_M: float = 0.60            # so far ahead the line must be free in the costmap, like any other path
 LINE_CLEAR_M: float = 0.14              # room around returns the map does not explain, from the car's middle line
-LINE_SPEED_SCALE: float = 1.10          # on the speeds of the line
+LINE_SPEED_SCALE: float = 1.03          # on the speeds of the line (keeps headroom for real-world wheel_scale & braking)
 
 # Robots ahead (brain/robot_ahead.py). The two switches can also be genes of the same name in small letters.
 BRAKE_FOR_MOVING: int = 1               # 1 = brake instead of reversing while the thing close ahead moves

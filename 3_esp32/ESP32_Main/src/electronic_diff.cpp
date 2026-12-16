@@ -5,16 +5,17 @@
 #endif
 
 namespace {
-// Yaw reference & gyro assist
+// Yaw reference & gyro assist (400 Hz loop + 400 Hz SPI gyro; unwind tau matched to physical yaw decay)
 constexpr float kGyroYawRefTauS = 0.055f;         // 55 ms chassis + servo yaw-rate buildup lag
-constexpr float kGyroYawRefUnwindTauS = 0.020f;   // 20 ms fast unwind when straightening out
+constexpr float kGyroYawRefUnwindTauS = 0.045f;   // 45 ms yaw-rate unwind lag (prevents false oversteer kicks on turn exits)
 constexpr float kTvYawRefTauS = 0.012f;           // 12 ms short-lag uncapped yaw target for Rear TV
 constexpr float kYawAccelLpfTauS = 0.00531f;      // ~30 Hz 1st-order LPF on clock-beat yaw accel
-constexpr float kGyroDeadbandRadS = 0.28f;        // IMU yaw-rate noise deadband for servo countersteer
-constexpr float kGyroKpSteer = 0.105f;            // Proportional gyro countersteer gain (rad / (rad/s))
-constexpr float kGyroKdSteer = 0.004f;            // Derivative yaw damper gain (rad / (rad/s^2))
+constexpr float kGyroDeadbandRadS = 0.38f;        // IMU yaw-rate soft deadband for servo countersteer
+constexpr float kGyroKpSteer = 0.105f;            // Proportional gyro countersteer gain at <= v_ref (rad / (rad/s))
+constexpr float kGyroKdSteer = 0.004f;            // Derivative yaw damper gain at <= v_ref (rad / (rad/s^2))
+constexpr float kGyroGainScaleVRefMps = 0.88f;    // 1/v gain-scheduling knee (keeps open-loop Kp*v/L ~ 0.70, ~3 dB margin)
 constexpr float kGyroKdRecoveryScale = 0.15f;     // Attenuate D-term during spin recovery so it won't unwind countersteer
-constexpr float kGyroMaxRateRadS = 12.0f;         // Countersteer slew cap (rad/s) to reject landing/shock spikes
+constexpr float kGyroMaxRateRadS = 12.0f;         // Countersteer slew cap (rad/s) kept high to avoid phase lag
 constexpr float kGyroFullSpeedMps = 0.60f;        // Speed where gyro assist reaches 100% authority
 
 // Reactive slip telemetry latch timers (used for telemetry diagnostics)
@@ -227,12 +228,19 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     uint64_t gyro_ts_us,
     uint8_t wheel_health_mask,
     float accel_fwd_m_s2,
-    const float* wheel_v_act_mps
+    const float* wheel_v_act_mps,
+    float speed_cap_mps
 ) {
     ElectronicDiffOutputs out;
     out.abs_active_mask = 0;
     const float safe_dt = (dt > 1e-5f) ? dt : CONTROL_LOOP_DT_S;
     const float safe_mu = fmaxf(0.10f, mu);
+    const bool imu_valid = std::isfinite(gyro_z_rad_s);
+    const float safe_gyro_z = imu_valid ? gyro_z_rad_s : 0.0f;
+    const float active_speed_cap = (std::isfinite(speed_cap_mps) && speed_cap_mps > 0.0f)
+                                       ? fminf(v_max_wheel_, speed_cap_mps)
+                                       : 0.0f;
+    const float v_wheel_cap = (active_speed_cap > 0.0f) ? active_speed_cap : v_max_wheel_;
 
     const bool fl_ok = (wheel_health_mask & WHEEL_BIT_FL) != 0;
     const bool fr_ok = (wheel_health_mask & WHEEL_BIT_FR) != 0;
@@ -244,7 +252,7 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
 
     float ka_front = kKa4wdFront;
     float ka_rear  = kKa4wdRear;
-    bool effective_rear_tv = rear_tv_enabled_;
+    bool effective_rear_tv = rear_tv_enabled_ && imu_valid;
     if (front_ok_cnt == 2 && rear_ok_cnt == 2) {
         // 4WD: symmetric 4WD + Rear TV + full front FF
         ka_front = kKa4wdFront;
@@ -332,29 +340,33 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     out.omega_ref = omega_ref_;
 
     // 2c. Clock-beat guard: differentiate gyro_z only on fresh BNO086 report with true inter-packet dt
-    if (gyro_seq != 0U) {
+    if (!imu_valid) {
+        prev_gyro_z_ = 0.0f;
+        gyro_z_dot_filt_ = 0.0f;
+        has_prev_gyro_ = false;
+    } else if (gyro_seq != 0U) {
         if (gyro_seq != prev_gyro_seq_) {
             if (has_prev_gyro_ && gyro_ts_us > prev_gyro_ts_us_) {
                 float dt_gyro = (float)(gyro_ts_us - prev_gyro_ts_us_) * 1e-6f;
                 if (dt_gyro <= 0.050f) {
                     float safe_dt_gyro = fmaxf(0.0015f, dt_gyro);
-                    float d_gyro_raw = (gyro_z_rad_s - prev_gyro_z_) / safe_dt_gyro;
+                    float d_gyro_raw = (safe_gyro_z - prev_gyro_z_) / safe_dt_gyro;
                     float alpha_d = safe_dt_gyro / (kYawAccelLpfTauS + safe_dt_gyro);
                     gyro_z_dot_filt_ += alpha_d * (d_gyro_raw - gyro_z_dot_filt_);
                 }
             }
-            prev_gyro_z_ = gyro_z_rad_s;
+            prev_gyro_z_ = safe_gyro_z;
             prev_gyro_seq_ = gyro_seq;
             prev_gyro_ts_us_ = gyro_ts_us;
             has_prev_gyro_ = true;
         }
     } else {
         if (has_prev_gyro_) {
-            float d_gyro_raw = (gyro_z_rad_s - prev_gyro_z_) / safe_dt;
+            float d_gyro_raw = (safe_gyro_z - prev_gyro_z_) / safe_dt;
             float alpha_d = safe_dt / (kYawAccelLpfTauS + safe_dt);
             gyro_z_dot_filt_ += alpha_d * (d_gyro_raw - gyro_z_dot_filt_);
         }
-        prev_gyro_z_ = gyro_z_rad_s;
+        prev_gyro_z_ = safe_gyro_z;
         has_prev_gyro_ = true;
     }
     out.yaw_accel_filt = gyro_z_dot_filt_;
@@ -364,20 +376,22 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // -------------------------------------------------------------------------
     // Strictly zero throughout normal turn-in / understeer [0 .. omega_ref_]
     float excess_yaw = 0.0f;
-    if (omega_ref_ > 1e-4f) {
-        if (gyro_z_rad_s > omega_ref_) {
-            excess_yaw = gyro_z_rad_s - omega_ref_;
-        } else if (gyro_z_rad_s < 0.0f) {
-            excess_yaw = gyro_z_rad_s;
+    if (imu_valid) {
+        if (omega_ref_ > 1e-4f) {
+            if (safe_gyro_z > omega_ref_) {
+                excess_yaw = safe_gyro_z - omega_ref_;
+            } else if (safe_gyro_z < 0.0f) {
+                excess_yaw = safe_gyro_z;
+            }
+        } else if (omega_ref_ < -1e-4f) {
+            if (safe_gyro_z < omega_ref_) {
+                excess_yaw = safe_gyro_z - omega_ref_;
+            } else if (safe_gyro_z > 0.0f) {
+                excess_yaw = safe_gyro_z;
+            }
+        } else {
+            excess_yaw = safe_gyro_z;
         }
-    } else if (omega_ref_ < -1e-4f) {
-        if (gyro_z_rad_s < omega_ref_) {
-            excess_yaw = gyro_z_rad_s - omega_ref_;
-        } else if (gyro_z_rad_s > 0.0f) {
-            excess_yaw = gyro_z_rad_s;
-        }
-    } else {
-        excess_yaw = gyro_z_rad_s;
     }
 
     float speed_abs = fabsf(v_yaw);
@@ -388,11 +402,14 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     float speed_sign = (v_yaw >= 0.0f) ? 1.0f : -1.0f;
 
     float raw_delta_gyro = 0.0f;
-    if (gyro_assist_enabled_ && gyro_fade > 0.0f && fabsf(excess_yaw) > kGyroDeadbandRadS) {
+    if (imu_valid && gyro_assist_enabled_ && gyro_fade > 0.0f && fabsf(excess_yaw) > kGyroDeadbandRadS) {
         float excess_db = copysignf(fabsf(excess_yaw) - kGyroDeadbandRadS, excess_yaw);
         float d_weight = fminf(1.0f, fabsf(excess_db) / 0.25f);
         float kd_scale = (excess_yaw * gyro_z_dot_filt_ >= 0.0f) ? 1.0f : kGyroKdRecoveryScale;
-        float pd_raw = -(kGyroKpSteer * excess_db) - (d_weight * kd_scale * kGyroKdSteer * gyro_z_dot_filt_);
+        float gyro_speed_scale = (speed_abs > kGyroGainScaleVRefMps) ? (kGyroGainScaleVRefMps / speed_abs) : 1.0f;
+        float pd_raw = gyro_speed_scale * (
+            -(kGyroKpSteer * excess_db) - (d_weight * kd_scale * kGyroKdSteer * gyro_z_dot_filt_)
+        );
         if (excess_yaw > 0.0f) {
             pd_raw = fminf(0.0f, pd_raw);
         } else {
@@ -437,6 +454,9 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // 4. Torque-Envelope Speed Target, Overspeed Ceiling & V_trq,ff (Option A1)
     // -------------------------------------------------------------------------
     float effective_target_v = target_v;
+    if (active_speed_cap > 0.0f) {
+        effective_target_v = fmaxf(-active_speed_cap, fminf(active_speed_cap, effective_target_v));
+    }
     // Emergency-only high-mu sanity ceiling (1.30 g); SL-MPC owns normal corner speeds
     float steer_for_cap = fmaxf(fabsf(driver_steer_rad_), fabsf(capped_target_delta));
     float tan_steer_cap = fabsf(tanf(steer_for_cap));
@@ -451,9 +471,11 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     }
 
     // Directional collision resync (never snap across zero away from effective_target_v)
-    if (rate_limited_speed_ > (v_curr + 0.85f)) {
+    const float resync_hi = fmaxf(0.0f, v_curr) + 0.85f;
+    const float resync_lo = fminf(0.0f, v_curr) - 0.85f;
+    if (rate_limited_speed_ > resync_hi) {
         rate_limited_speed_ = fmaxf(fminf(effective_target_v, 0.0f), v_curr);
-    } else if (rate_limited_speed_ < (v_curr - 0.85f)) {
+    } else if (rate_limited_speed_ < resync_lo) {
         rate_limited_speed_ = fminf(fmaxf(effective_target_v, 0.0f), v_curr);
     }
 
@@ -486,12 +508,62 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         rate_limited_speed_ = fmaxf(rate_limited_speed_, fminf(0.0f, v_curr) - max_overspeed);
     }
 
-    if (v_curr > 0.30f && effective_target_v < v_curr) {
+    // Measured healthy-wheel median speed so anti-lock floors can never sit above actual wheels
+    bool has_wheel_meas = false;
+    float v_wheel_meas = 0.0f;
+    if (wheel_v_act_mps != nullptr) {
+        float w_act[4];
+        int w_cnt = 0;
+        const bool w_ok[4] = {fl_ok, fr_ok, rl_ok, rr_ok};
+        for (int i = 0; i < 4; ++i) {
+            if (w_ok[i] && std::isfinite(wheel_v_act_mps[i])) {
+                w_act[w_cnt++] = wheel_v_act_mps[i];
+            }
+        }
+        if (w_cnt > 0) {
+            for (int i = 1; i < w_cnt; ++i) {
+                float key = w_act[i];
+                int j = i - 1;
+                while (j >= 0 && w_act[j] > key) {
+                    w_act[j + 1] = w_act[j];
+                    j--;
+                }
+                w_act[j + 1] = key;
+            }
+            has_wheel_meas = true;
+            if (w_cnt == 4) {
+                v_wheel_meas = 0.5f * (w_act[1] + w_act[2]);
+            } else if (w_cnt == 3) {
+                v_wheel_meas = w_act[1];
+            } else if (w_cnt == 2) {
+                v_wheel_meas = 0.5f * (w_act[0] + w_act[1]);
+            } else {
+                v_wheel_meas = w_act[0];
+            }
+        }
+    }
+
+    // Guard ABS floor/ceiling to same-sign deceleration so biased/opposite-sign v_curr never traps
+    // launches at 0 or holds negative RPMs during standstill braking, and never exceeds measured wheel speed.
+    if (v_curr > 0.30f && prev_v > 0.0f && effective_target_v < v_curr && effective_target_v >= 0.0f) {
         float abs_floor = fminf(prev_v, v_curr - max_underspeed);
-        rate_limited_speed_ = fmaxf(rate_limited_speed_, abs_floor);
-    } else if (v_curr < -0.30f && effective_target_v > v_curr) {
+        if (has_wheel_meas) {
+            abs_floor = fminf(abs_floor, fmaxf(0.0f, v_wheel_meas));
+        }
+        if (abs_floor > 0.0f) {
+            rate_limited_speed_ = fmaxf(rate_limited_speed_, abs_floor);
+        }
+    } else if (v_curr < -0.30f && prev_v < 0.0f && effective_target_v > v_curr && effective_target_v < 0.0f) {
         float abs_ceil = fmaxf(prev_v, v_curr + max_underspeed);
-        rate_limited_speed_ = fminf(rate_limited_speed_, abs_ceil);
+        if (has_wheel_meas) {
+            abs_ceil = fmaxf(abs_ceil, fminf(0.0f, v_wheel_meas));
+        }
+        if (abs_ceil < 0.0f) {
+            rate_limited_speed_ = fminf(rate_limited_speed_, abs_ceil);
+        }
+    }
+    if (active_speed_cap > 0.0f) {
+        rate_limited_speed_ = fmaxf(-active_speed_cap, fminf(active_speed_cap, rate_limited_speed_));
     }
     out.rate_limited_v = rate_limited_speed_;
 
@@ -508,7 +580,7 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     float v_ff_rear_base  = ka_rear  * a_x_cmd;
 
     // 50 ms LPF on longitudinal accel for physical weight-transfer estimation
-    bool has_meas_accel = std::isfinite(accel_fwd_m_s2);
+    bool has_meas_accel = imu_valid && std::isfinite(accel_fwd_m_s2);
     float alpha_ax = safe_dt / (kAccelFwdLpfTauS + safe_dt);
     if (has_meas_accel) {
         float ax_clamped = fmaxf(-kAccelClampMps2, fminf(kAccelClampMps2, accel_fwd_m_s2));
@@ -547,7 +619,8 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // -------------------------------------------------------------------------
     // 6. Standstill Guard
     // -------------------------------------------------------------------------
-    if (fabsf(rate_limited_speed_) < 0.001f && fabsf(v_curr) < 0.05f) {
+    if (fabsf(rate_limited_speed_) < 0.001f &&
+        (fabsf(v_curr) < 0.05f || (fabsf(effective_target_v) < 0.001f && v_curr < 0.05f))) {
         omega_ref_ = 0.0f;
         omega_tv_target_ = 0.0f;
         prev_delta_gyro_rad_ = 0.0f;
@@ -580,7 +653,7 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // 7. Reverse Guard (Symmetric 4WD kinematic allocation, zero TV)
     // -------------------------------------------------------------------------
     if (effective_target_v < -0.05f || (rate_limited_speed_ < -0.05f && v_curr < 0.05f)) {
-        out.yaw_error = gyro_z_rad_s - omega_ref_;
+        out.yaw_error = imu_valid ? (safe_gyro_z - omega_ref_) : 0.0f;
         out.slip_state = SLIP_NORMAL;
         out.is_countersteering = false;
         out.delta_omega_tv = 0.0f;
@@ -603,8 +676,8 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         if (rl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RL));
         if (rr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RR));
         out.scale_factor = 1.0f;
-        if (v_peak > v_max_wheel_) {
-            out.scale_factor = v_max_wheel_ / v_peak;
+        if (v_peak > v_wheel_cap) {
+            out.scale_factor = v_wheel_cap / v_peak;
             out.v_FL *= out.scale_factor;
             out.v_FR *= out.scale_factor;
             out.v_RL *= out.scale_factor;
@@ -642,33 +715,33 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // -------------------------------------------------------------------------
     // 8. Cornering State Classification (5-State Model + Hysteretic Telemetry)
     // -------------------------------------------------------------------------
-    out.yaw_error = gyro_z_rad_s - omega_ref_;
+    out.yaw_error = imu_valid ? (safe_gyro_z - omega_ref_) : 0.0f;
     float os_frac = 0.0f;
     float us_frac = 0.0f;
     VehicleSlipState raw_slip = SLIP_NORMAL;
 
-    if (speed_abs >= v_slip_gate_) {
+    if (imu_valid && speed_abs >= v_slip_gate_) {
         os_frac = fmaxf(0.0f, fminf(1.0f, (fabsf(excess_yaw) - 0.25f) / 0.95f));
 
         if (os_frac <= 0.05f && fabsf(driver_steer_rad_) > 0.08f && fabsf(omega_tv_target_) > 0.60f) {
             float turn_sign = (driver_steer_rad_ >= 0.0f) ? 1.0f : -1.0f;
-            float us_deficit = (omega_tv_target_ - gyro_z_rad_s) * turn_sign;
+            float us_deficit = (omega_tv_target_ - safe_gyro_z) * turn_sign;
             us_frac = fmaxf(0.0f, fminf(1.0f, (us_deficit - 0.20f) / 1.80f));
         }
 
         float dyn_thresh = fmaxf(fmaxf(thresh_spin_ * 2.2f, 0.95f), 0.40f * fabsf(omega_ref_));
-        if (omega_ref_ > 0.10f && (gyro_z_rad_s - omega_ref_) > dyn_thresh) {
+        if (omega_ref_ > 0.10f && (safe_gyro_z - omega_ref_) > dyn_thresh) {
             raw_slip = SLIP_OVERSTEER;
-        } else if (omega_ref_ < -0.10f && (omega_ref_ - gyro_z_rad_s) > dyn_thresh) {
+        } else if (omega_ref_ < -0.10f && (omega_ref_ - safe_gyro_z) > dyn_thresh) {
             raw_slip = SLIP_OVERSTEER;
-        } else if (fabsf(gyro_z_rad_s) > fmaxf(1.35f, thresh_spin_ * 3.0f) && (gyro_z_rad_s * omega_ref_ <= 0.0f)) {
+        } else if (fabsf(safe_gyro_z) > fmaxf(1.35f, thresh_spin_ * 3.0f) && (safe_gyro_z * omega_ref_ <= 0.0f)) {
             raw_slip = SLIP_OVERSTEER;
         } else if (us_frac > 0.45f) {
             raw_slip = SLIP_UNDERSTEER;
         }
     }
 
-    if (speed_abs < v_slip_gate_) {
+    if (!imu_valid || speed_abs < v_slip_gate_) {
         slip_state_ = SLIP_NORMAL;
         slip_hold_timer_ = 0.0f;
         understeer_confirm_timer_ = 0.0f;
@@ -699,16 +772,16 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     out.slip_state = slip_state_;
 
     bool is_os = (os_frac > 0.05f);
-    bool is_countersteering = is_os && ((current_steer_rad_ * gyro_z_rad_s) <= 0.03f * fabsf(gyro_z_rad_s));
+    bool is_countersteering = is_os && ((current_steer_rad_ * safe_gyro_z) <= 0.03f * fabsf(safe_gyro_z));
     out.is_countersteering = is_countersteering;
 
     // -------------------------------------------------------------------------
     // 9. Front Axle Kamm Friction Circle (Weight Transfer + L/R Load Split)
     // -------------------------------------------------------------------------
     const float static_front_frac = fmaxf(0.25f, fminf(0.75f, (-VEHICLE_REAR_AXLE_OFFSET_M) / fmaxf(0.05f, L_)));
-    const float a_y_meas = fabsf(v_yaw * gyro_z_rad_s);
+    const float a_y_meas = imu_valid ? fabsf(v_yaw * safe_gyro_z) : 0.0f;
     const float a_y_cmd  = fabsf(v_yaw * omega_tv_target_);
-    const float a_y_front = fmaxf(a_y_meas, 0.85f * a_y_cmd);
+    const float a_y_front = imu_valid ? fmaxf(a_y_meas, 0.85f * a_y_cmd) : a_y_cmd;
     const float fy_front = static_front_frac * VEHICLE_MASS_KG * a_y_front;
 
     // Smooth brake engagement ramp (eliminates binary 0.10 m/s threshold chatter)
@@ -767,8 +840,10 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     }
 
     // Shared lateral load metrics for both front L/R split, rear L/R split, and smart ABS
-    const float lat_sig = v_yaw * gyro_z_rad_s + 0.35f * v_yaw * omega_tv_target_;
-    const float lat_load = fmaxf(0.0f, fminf(1.0f, a_y_meas / fmaxf(1.0f, safe_mu * GRAVITY_G_CONST)));
+    const float lat_sig = imu_valid
+                              ? (v_yaw * safe_gyro_z + 0.35f * v_yaw * omega_tv_target_)
+                              : (v_yaw * omega_tv_target_);
+    const float lat_load = fmaxf(0.0f, fminf(1.0f, (imu_valid ? a_y_meas : a_y_cmd) / fmaxf(1.0f, safe_mu * GRAVITY_G_CONST)));
 
     float v_min_FL = v_f_min_base, v_max_FL = v_f_max_base;
     float v_min_FR = v_f_min_base, v_max_FR = v_f_max_base;
@@ -807,8 +882,8 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     // -------------------------------------------------------------------------
     float delta_omega_tv = 0.0f;
     float delta_vtrq_tv = 0.0f;
-    if (effective_rear_tv && speed_abs >= v_slip_gate_) {
-        float e_psi = is_os ? (-excess_yaw) : (omega_tv_target_ - gyro_z_rad_s);
+    if (effective_rear_tv && speed_abs >= v_slip_gate_ && fabsf(rate_limited_speed_) >= 0.05f) {
+        float e_psi = is_os ? (-excess_yaw) : (omega_tv_target_ - safe_gyro_z);
         float e_db = 0.0f;
         if (fabsf(e_psi) > kTvDeadbandRadS) {
             e_db = copysignf(fabsf(e_psi) - kTvDeadbandRadS, e_psi);
@@ -834,7 +909,7 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
     float v_min_RR, v_max_RR, v_ff_RR;
 
     if (is_os) {
-        bool spin_left = (fabsf(gyro_z_rad_s) > 0.05f) ? (gyro_z_rad_s > 0.0f) : (excess_yaw > 0.0f);
+        bool spin_left = (fabsf(safe_gyro_z) > 0.05f) ? (safe_gyro_z > 0.0f) : (excess_yaw > 0.0f);
         float outer_max = kVtrqFullV * fmaxf(0.0f, 1.0f - 1.4f * os_frac);
         float inner_max = is_countersteering
                               ? (kVtrqFullV * fmaxf(0.10f, 0.35f * (1.0f - 0.6f * os_frac)))
@@ -930,15 +1005,16 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         const float s_base = kAbsSlipDust + mu_t * (kAbsSlipClean - kAbsSlipDust);
         const float s_abs = s_base * (1.0f - kAbsLatSlipTaper * lat_load);
 
-        // Expected road speed at each contact patch using measured gyro_z (immune to understeer omega_cmd bias)
-        const float fl_gx = v_curr - 0.5f * W_f_ * gyro_z_rad_s;
-        const float fr_gx = v_curr + 0.5f * W_f_ * gyro_z_rad_s;
-        const float front_gy = L_ * gyro_z_rad_s;
+        // Expected road speed at each contact patch using measured gyro_z (or kinematic omega_cmd if IMU stale)
+        const float abs_yaw_rate = imu_valid ? safe_gyro_z : out.omega_cmd;
+        const float fl_gx = v_curr - 0.5f * W_f_ * abs_yaw_rate;
+        const float fr_gx = v_curr + 0.5f * W_f_ * abs_yaw_rate;
+        const float front_gy = L_ * abs_yaw_rate;
         const float v_gnd[4] = {
             fmaxf(0.0f, fl_gx * cosf(out.steer_left_rad) + front_gy * sinf(out.steer_left_rad)),
             fmaxf(0.0f, fr_gx * cosf(out.steer_right_rad) + front_gy * sinf(out.steer_right_rad)),
-            fmaxf(0.0f, v_curr - 0.5f * W_r_ * gyro_z_rad_s),
-            fmaxf(0.0f, v_curr + 0.5f * W_r_ * gyro_z_rad_s)
+            fmaxf(0.0f, v_curr - 0.5f * W_r_ * abs_yaw_rate),
+            fmaxf(0.0f, v_curr + 0.5f * W_r_ * abs_yaw_rate)
         };
         float* v_cmd_ptrs[4]  = {&out.v_FL, &out.v_FR, &out.v_RL, &out.v_RR};
         float* vmin_ptrs[4]   = {&out.vtrq_min_FL, &out.vtrq_min_FR, &out.vtrq_min_RL, &out.vtrq_min_RR};
@@ -948,7 +1024,14 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
             if (v_gnd[i] <= kAbsEnableSpeedMps) continue;
 
             // Layer 1: Preventive per-wheel slip-ratio speed floor (post-Ackermann, post-TV)
-            const float v_floor = fmaxf(0.0f, fminf(v_gnd[i] * (1.0f - s_abs), v_gnd[i] - kAbsMinDropMps));
+            float v_floor = fmaxf(0.0f, fminf(v_gnd[i] * (1.0f - s_abs), v_gnd[i] - kAbsMinDropMps));
+            if (wheel_v_act_mps != nullptr && std::isfinite(wheel_v_act_mps[i])) {
+                // Never allow an anti-lock floor above the wheel's own measured speed
+                v_floor = fminf(v_floor, fmaxf(0.0f, wheel_v_act_mps[i]));
+            }
+            if (active_speed_cap > 0.0f) {
+                v_floor = fminf(v_floor, active_speed_cap);
+            }
             if (*v_cmd_ptrs[i] < v_floor) {
                 *v_cmd_ptrs[i] = v_floor;
                 out.abs_active_mask |= (uint8_t)(1u << i);
@@ -970,15 +1053,15 @@ ElectronicDiffOutputs IRAM_ATTR ElectronicDifferential4WD::update(
         }
     }
 
-    // Proportional saturation scaling (preserve turning radius at speed limit)
+    // Proportional saturation scaling (preserve turning radius at speed limit / ramp cap)
     float v_peak = 0.0f;
     if (fl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_FL));
     if (fr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_FR));
     if (rl_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RL));
     if (rr_ok) v_peak = fmaxf(v_peak, fabsf(out.v_RR));
     out.scale_factor = 1.0f;
-    if (v_peak > v_max_wheel_) {
-        out.scale_factor = v_max_wheel_ / v_peak;
+    if (v_peak > v_wheel_cap) {
+        out.scale_factor = v_wheel_cap / v_peak;
         out.v_FL *= out.scale_factor;
         out.v_FR *= out.scale_factor;
         out.v_RL *= out.scale_factor;

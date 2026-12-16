@@ -1113,11 +1113,25 @@ class AutonomousBrain:
             and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE
             and self.moving_test.brake_instead(f_tof, dt)
         ):
-            # A robot, not a wall: it drives on, so stay behind it instead of reversing
-            wants_reverse = False
-            self.braking_for_robot = True
+            # A robot, not a wall: it drives on, so stay behind it instead of reversing.
+            # Never let moving_min_speed override stop_v into close obstacles: brake down to
+            # 0.0 m/s inside moving_stop_gap_m and release cleanly to PIVOT_REVERSE on wall
+            # contact or once slowed down without clearance opening.
             stop_v = math.sqrt(2.0 * WALL_BRAKE_DECEL * max(0.0, f_tof - self.moving_stop_gap_m))
-            raw_target_speed = max(self.moving_min_speed, min(max(0.0, v_est), stop_v))
+            if is_wall_contact or (f_tof <= self.moving_stop_gap_m and v_est <= 0.25):
+                wants_reverse = True
+                if self.contact_push_s > 0.0:
+                    self._push_time_s = self.contact_push_s
+            else:
+                wants_reverse = False
+                self.braking_for_robot = True
+                if f_tof <= self.moving_stop_gap_m:
+                    raw_target_speed = 0.0
+                    self._firm_braking = True
+                else:
+                    raw_target_speed = min(stop_v, max(self.moving_min_speed, max(0.0, v_est)))
+                    if stop_v < v_est:
+                        self._firm_braking = True
         if self.contact_push_s > 0.0:
             if wants_reverse and self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
                 # A light robot gives way when pushed, a wall stops the car: push on only while it still moves

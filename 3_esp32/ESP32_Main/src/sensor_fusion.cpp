@@ -5,6 +5,21 @@
 #define PI_F 3.14159265358979323846f
 #endif
 
+namespace {
+constexpr float kFusionAccelMaxMps2  = 11.28f;  // ~1.15 g physical longitudinal accel bound (matches electronic_diff kEnvAccelMaxMps2)
+constexpr float kImpactAccelMps2       = 20.0f;   // Shock/impact threshold (wall crash or hard crest/landing spike)
+constexpr float kHardCrashAccelMps2    = 30.0f;   // Opposing horizontal shock threshold for wheelspin crash impulse
+constexpr float kCrashWheelDropMaxMps  = 0.65f;   // Instant crash reset when wheels dropped below this speed
+constexpr float kCrashWheelDropFrac    = 0.50f;   // Or dropped below 50% of pre-impact |v_est_|
+constexpr float kHardCrashImpulseMps   = 1.50f;   // Sustained opposing delta-v impulse required when wheels keep spinning
+constexpr float kCrashImpulseDecayMps2 = 15.0f;   // Leaky decay rate so 1-tick ringing dips do not wipe real impacts
+constexpr float kEnvelopeMarginMps   = 0.60f;   // Max |v_pred - v_wheel_ref| deviation (tightened from 1.50 m/s)
+constexpr float kImpactWheelBeta     = 0.35f;   // Wheel-reference blend weight when rejecting a non-stopping shock spike
+constexpr float kPitchRateSpikeRadS  = 2.0f;    // Pitch rate (rad/s) where crest/landing transitions raise wheel trust
+constexpr float kPitchRateFullRadS   = 6.0f;    // Pitch rate (rad/s) for maximum wheel trust boost
+constexpr float kPitchSpikeWheelBeta = 0.45f;   // Wheel-reference blend ceiling during high pitch-rate spikes
+} // namespace
+
 IMUEncoderFusion::IMUEncoderFusion(
     float wheel_radius,
     float track_rear,
@@ -21,13 +36,15 @@ IMUEncoderFusion::IMUEncoderFusion(
     v_est_(0.0f),
     yaw_est_(0.0f),
     total_distance_m_(0.0f),
-    slip_ratio_(0.0f) {}
+    slip_ratio_(0.0f),
+    crash_impulse_mps_(0.0f) {}
 
 void IMUEncoderFusion::reset() {
     v_est_ = 0.0f;
     yaw_est_ = 0.0f;
     total_distance_m_ = 0.0f;
     slip_ratio_ = 0.0f;
+    crash_impulse_mps_ = 0.0f;
 }
 
 FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
@@ -41,10 +58,14 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     float dt,
     float front_vtrq_avg,
     float rear_vtrq_avg,
-    uint8_t wheel_health_mask
+    uint8_t wheel_health_mask,
+    bool imu_valid,
+    float pitch_rate_rad_s,
+    float accel_z_m_s2
 ) {
     FusionOutputs out;
     float step_dt = (dt > 0.0f) ? dt : dt_;
+    const bool use_imu = imu_valid && std::isfinite(gyro_z_rad_s) && std::isfinite(accel_fwd_m_s2);
 
     const bool fl_ok = (wheel_health_mask & WHEEL_BIT_FL) != 0;
     const bool fr_ok = (wheel_health_mask & WHEEL_BIT_FR) != 0;
@@ -89,13 +110,18 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     out.v_rear_avg = v_rear_avg;
     out.v_front_avg = v_front_avg;
 
-    // 4. Project each healthy wheel onto chassis centerline (sign: +gyro_z = left turn)
+    // 4. Project each healthy wheel onto chassis centerline (sign: +gyro_z = left turn).
+    // When IMU is stale/offline, derive kinematic yaw rate from healthy wheels + steer.
+    const float v_kin_base = has_rear ? v_rear_avg : v_front_avg;
+    const float eff_gyro_z = use_imu
+                                 ? gyro_z_rad_s
+                                 : ((v_kin_base * tanf(steer_rad)) / fmaxf(0.05f, L_));
     float w[4];
     int n = 0;
-    if (rl_ok) w[n++] = v_rl + 0.5f * W_r_ * gyro_z_rad_s;
-    if (rr_ok) w[n++] = v_rr - 0.5f * W_r_ * gyro_z_rad_s;
-    if (fl_ok) w[n++] = v_fl_proj + 0.5f * W_f_ * gyro_z_rad_s;
-    if (fr_ok) w[n++] = v_fr_proj - 0.5f * W_f_ * gyro_z_rad_s;
+    if (rl_ok) w[n++] = v_rl + 0.5f * W_r_ * eff_gyro_z;
+    if (rr_ok) w[n++] = v_rr - 0.5f * W_r_ * eff_gyro_z;
+    if (fl_ok) w[n++] = v_fl_proj + 0.5f * W_f_ * eff_gyro_z;
+    if (fr_ok) w[n++] = v_fr_proj - 0.5f * W_f_ * eff_gyro_z;
 
     // Insertion sort ascending over n <= 4 healthy wheels
     for (int i = 1; i < n; i++) {
@@ -157,16 +183,25 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
 
     // 6. Dynamic Slip Estimation (only across healthy pairs/axles)
     float diff_error = 0.0f;
-    if (rl_ok && rr_ok) {
-        float rear_diff_yaw_rate = (v_rr - v_rl) / fmaxf(0.01f, W_r_);
-        diff_error = fabsf(rear_diff_yaw_rate - gyro_z_rad_s);
-    } else if (fl_ok && fr_ok) {
-        float front_diff_yaw_rate = (v_fr_proj - v_fl_proj) / fmaxf(0.01f, W_f_);
-        diff_error = fabsf(front_diff_yaw_rate - gyro_z_rad_s);
+    if (use_imu) {
+        if (rl_ok && rr_ok) {
+            float rear_diff_yaw_rate = (v_rr - v_rl) / fmaxf(0.01f, W_r_);
+            diff_error = fabsf(rear_diff_yaw_rate - gyro_z_rad_s);
+        } else if (fl_ok && fr_ok) {
+            float front_diff_yaw_rate = (v_fr_proj - v_fl_proj) / fmaxf(0.01f, W_f_);
+            diff_error = fabsf(front_diff_yaw_rate - gyro_z_rad_s);
+        }
     }
     float axle_discrepancy = (has_front && has_rear) ? fabsf(v_front_avg - v_rear_avg) : 0.0f;
-    float wheel_accel = (v_wheel_ref - v_est_) / fmaxf(1e-4f, step_dt);
-    float accel_mismatch = fabsf(wheel_accel - accel_fwd_m_s2);
+    const bool is_impact = use_imu && (fabsf(accel_fwd_m_s2) > kImpactAccelMps2);
+    const float accel_for_fusion = is_impact
+                                       ? 0.0f
+                                       : fmaxf(-kFusionAccelMaxMps2, fminf(kFusionAccelMaxMps2, accel_fwd_m_s2));
+    float accel_mismatch = 0.0f;
+    if (use_imu && !is_impact) {
+        float wheel_accel = (v_wheel_ref - v_est_) / fmaxf(1e-4f, step_dt);
+        accel_mismatch = fabsf(wheel_accel - accel_for_fusion);
+    }
 
     float slip_indicator = fminf(1.0f,
         (diff_error / 4.0f) * 0.40f +
@@ -197,27 +232,74 @@ FusionOutputs IRAM_ATTR IMUEncoderFusion::update(
     float beta_slip = 0.20f - 0.165f * slip_indicator;
     float beta = fminf(beta_trq, beta_slip);
 
-    bool is_crash_impact = (fabsf(v_wheel_ref) < 0.20f && fabsf(accel_fwd_m_s2) > 20.0f);
+    // Trust wheel reference more while pitch is spiking (crest transition / landing)
+    if (use_imu && std::isfinite(pitch_rate_rad_s)) {
+        float pitch_t = fminf(1.0f, fmaxf(0.0f,
+            (fabsf(pitch_rate_rad_s) - kPitchRateSpikeRadS) / (kPitchRateFullRadS - kPitchRateSpikeRadS)));
+        if (pitch_t > 0.0f) {
+            float beta_pitch = beta + pitch_t * (kPitchSpikeWheelBeta - beta);
+            beta = fmaxf(beta, beta_pitch);
+        }
+    }
 
-    if (fabsf(v_wheel_ref) < 0.02f && fabsf(accel_fwd_m_s2) < 0.20f && max_axle_vtrq < 0.50f) {
-        v_est_ = 0.0f;
-    } else if (is_crash_impact) {
-        v_est_ = 0.0f;
+    if (!use_imu) {
+        // Wheel-only odometry fallback when IMU is stale or offline
+        crash_impulse_mps_ = 0.0f;
+        if (n == 0 || (fabsf(v_wheel_ref) < 0.02f && max_axle_vtrq < 0.50f)) {
+            v_est_ = 0.0f;
+        } else {
+            v_est_ = v_wheel_ref;
+        }
     } else {
-        float v_pred = v_est_ + accel_fwd_m_s2 * step_dt;
-        float envelope_margin = 1.50f;
-        float v_pred_clamped = fminf(v_wheel_ref + envelope_margin,
-                                     fmaxf(v_wheel_ref - envelope_margin, v_pred));
+        // Directional crash impact check:
+        // Only reset v_est to 0 when the shock opposes the direction of travel (e.g. accel_fwd < -20 while
+        // moving forward, or > +20 while reversing) and is predominantly horizontal rather than a vertical landing.
+        // Same-direction crest spikes (+21..+54 m/s^2 forward) and vertical landings never zero speed or inflate v_est.
+        // When wheels are still spinning smoothly above the wheel-drop gate (ramp seams/curb shocks), require a
+        // sustained opposing deceleration impulse (leaky accumulator) before resetting to 0.
+        const float v_dir = (fabsf(v_est_) > 0.15f) ? v_est_ : v_wheel_ref;
+        const bool impact_opposes_motion =
+            (fabsf(v_dir) <= 0.15f) || ((v_dir * accel_fwd_m_s2) < 0.0f);
+        const bool impact_is_vertical =
+            std::isfinite(accel_z_m_s2) && (fabsf(accel_z_m_s2) > fabsf(accel_fwd_m_s2));
+        const bool is_stopping_impact = is_impact && impact_opposes_motion && !impact_is_vertical;
+        const bool wheels_dropped =
+            (fabsf(v_wheel_ref) < kCrashWheelDropMaxMps) ||
+            (fabsf(v_est_) > 0.40f && fabsf(v_wheel_ref) < kCrashWheelDropFrac * fabsf(v_est_));
 
-        v_est_ = (1.0f - beta) * v_pred_clamped + beta * v_wheel_ref;
+        if (is_stopping_impact && fabsf(accel_fwd_m_s2) > kHardCrashAccelMps2) {
+            crash_impulse_mps_ += fabsf(accel_fwd_m_s2) * step_dt;
+        } else {
+            crash_impulse_mps_ = fmaxf(0.0f, crash_impulse_mps_ - kCrashImpulseDecayMps2 * step_dt);
+        }
+
+        const bool is_crash_impact =
+            is_stopping_impact &&
+            (wheels_dropped || crash_impulse_mps_ >= kHardCrashImpulseMps);
+
+        if (fabsf(v_wheel_ref) < 0.02f && fabsf(accel_fwd_m_s2) < 0.20f && max_axle_vtrq < 0.50f) {
+            v_est_ = 0.0f;
+            crash_impulse_mps_ = 0.0f;
+        } else if (is_crash_impact) {
+            v_est_ = 0.0f;
+            crash_impulse_mps_ = 0.0f;
+        } else {
+            // Non-stopping shock (same-direction crest spike or vertical landing): reject jump and pull toward wheels
+            float v_pred = is_impact ? v_est_ : (v_est_ + accel_for_fusion * step_dt);
+            float beta_eff = is_impact ? fmaxf(beta, kImpactWheelBeta) : beta;
+            float v_pred_clamped = fminf(v_wheel_ref + kEnvelopeMarginMps,
+                                         fmaxf(v_wheel_ref - kEnvelopeMarginMps, v_pred));
+
+            v_est_ = (1.0f - beta_eff) * v_pred_clamped + beta_eff * v_wheel_ref;
+        }
     }
 
     // 8. Distance and Heading Integration
     total_distance_m_ += v_est_ * step_dt;
-    yaw_est_ += gyro_z_rad_s * step_dt;
+    yaw_est_ += eff_gyro_z * step_dt;
 
     out.v_est = v_est_;
-    out.yaw_rate = gyro_z_rad_s;
+    out.yaw_rate = eff_gyro_z;
     out.yaw_est = yaw_est_;
     out.total_distance_m = total_distance_m_;
 

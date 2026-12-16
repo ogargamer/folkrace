@@ -128,10 +128,13 @@ class LineSolver:
         # What the car meets along the middle of the track: slope and speed limit
         step = geo["lap"] / len(geo["s"])
         self.lap_slope = (np.roll(geo["rise"], -1) - np.roll(geo["rise"], 1)) / (2.0 * step)
-        steep = np.abs(self.lap_slope) > SLOPE_MIN
-        self.lap_vmax = np.where(steep, min(a.v_max, cfg.RAMP_SPEED_LIMIT_MPS), a.v_max)
+        steep_up = self.lap_slope > SLOPE_MIN
+        steep_dn = self.lap_slope < -SLOPE_MIN
+        self.lap_vmax = np.where(steep_up, min(a.v_max, cfg.RAMP_SPEED_LIMIT_MPS), a.v_max)
+        # Keep descent capped at min(ramp, bridge) so the line never accelerates downhill past the crest limit
+        self.lap_vmax[steep_dn] = min(a.v_max, cfg.RAMP_SPEED_LIMIT_MPS, cfg.BRIDGE_SPEED_LIMIT_MPS)
         top = geo["rise"].max()
-        self.lap_vmax[~steep & (geo["rise"] > max(0.05, 0.8 * top))] = min(a.v_max, cfg.BRIDGE_SPEED_LIMIT_MPS)
+        self.lap_vmax[~steep_up & ~steep_dn & (geo["rise"] > max(0.05, 0.8 * top))] = min(a.v_max, cfg.BRIDGE_SPEED_LIMIT_MPS)
         self.set_reference(gaussian_filter1d(geo["mid"], 0.22 / STEP_M, axis=0, mode="wrap"))
 
     def set_reference(self, line: np.ndarray) -> None:
@@ -384,11 +387,11 @@ def main() -> int:
     ap.add_argument("world")
     ap.add_argument("--out", help="map file (default: data/<world name>_map.json)")
     ap.add_argument("--picture")
-    ap.add_argument("--wall-gap", type=float, default=0.14, help="middle of the car to the wall, m")
+    ap.add_argument("--wall-gap", type=float, default=0.20, help="middle of the car to the wall, m")
     ap.add_argument("--pillar-gap", type=float, default=0.26, help="middle of the car to the edge of a pillar, m")
     ap.add_argument("--lat-accel", type=float, default=6.6, help="cornering, m/s2")
     ap.add_argument("--accel", type=float, default=6.0, help="m/s2")
-    ap.add_argument("--brake", type=float, default=5.5, help="m/s2")
+    ap.add_argument("--brake", type=float, default=4.8, help="m/s2")
     ap.add_argument("--v-max", type=float, default=cfg.V_MAX_CRUISE)
     ap.add_argument("--min-radius", type=float, default=0.25, help="tightest turn, m")
     ap.add_argument("--smooth", type=float, default=2e-5, help="weight against fast changes of curvature")

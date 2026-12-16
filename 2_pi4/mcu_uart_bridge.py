@@ -22,6 +22,7 @@ import select
 import json
 import glob
 import threading
+from collections import deque
 from typing import Optional, Dict, Any, Tuple, List, Set
 
 CURR_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -35,6 +36,10 @@ from mcu_telemetry_protocol import (
     MSG_ID_SLIP_DIAG,
     SLIP_DIAG_SIZE,
     decode_slip_diag_packet,
+    MSG_ID_MCU_400HZ_BATCH,
+    MCU_400HZ_MAX_BATCH,
+    MCU_400HZ_SAMPLE_SIZE,
+    decode_mcu_400hz_batch,
     MSG_ID_TOF_TELEM,
     MSG_ID_TOF_SUB_TELEM,
     CHASSIS_SIZE,
@@ -163,6 +168,23 @@ class BinaryStreamParser:
                     if decoded:
                         del self.buffer[:SLIP_DIAG_SIZE]
                         yield (MSG_ID_SLIP_DIAG, decoded)
+                    else:
+                        del self.buffer[:2]
+                elif msg_type_or_sensor_id == MSG_ID_MCU_400HZ_BATCH:
+                    if len(self.buffer) < 5:
+                        break
+                    payload_len = self.buffer[3]
+                    cnt = self.buffer[4]
+                    if not (1 <= cnt <= MCU_400HZ_MAX_BATCH) or payload_len != (1 + cnt * MCU_400HZ_SAMPLE_SIZE):
+                        del self.buffer[:2]
+                        continue
+                    pkt_size = 5 + cnt * MCU_400HZ_SAMPLE_SIZE + 1
+                    if len(self.buffer) < pkt_size:
+                        break
+                    decoded = decode_mcu_400hz_batch(bytes(self.buffer[:pkt_size]))
+                    if decoded:
+                        del self.buffer[:pkt_size]
+                        yield (MSG_ID_MCU_400HZ_BATCH, decoded)
                     else:
                         del self.buffer[:2]
                 else:
@@ -518,6 +540,7 @@ class MCU_UART_Bridge:
         self.lock = threading.Lock()
         self.latest_chassis: Dict[str, Any] = {}
         self.latest_slip_diag: Dict[str, Any] = {}  # raw slip_ratio inputs; paired with latest_chassis by seq
+        self.pending_mcu_400hz: deque = deque(maxlen=128)  # 320 ms buffer of raw 14-int 400 Hz samples
         self.latest_esp_servo_center_us: Optional[float] = None
         self.latest_esp_servo_trim_us: Optional[float] = None
         self.latest_esp_servo_cal: Optional[Dict[str, Any]] = None
@@ -1019,6 +1042,11 @@ class MCU_UART_Bridge:
             elif msg_type == MSG_ID_SLIP_DIAG:
                 self.latest_slip_diag = pkt
                 return False  # diagnostics only: never triggers a dispatch
+            elif msg_type == MSG_ID_MCU_400HZ_BATCH:
+                samples = pkt.get("samples")
+                if samples:
+                    self.pending_mcu_400hz.extend(samples)
+                return False  # batched 400 Hz ticks: flushed on next planner dispatch
             elif msg_type == MSG_ID_TOF_SUB_TELEM:
                 now_rx = time.monotonic()
                 sensor_id = pkt.get("sensor_id", 0)
@@ -1183,6 +1211,11 @@ class MCU_UART_Bridge:
                 debug_telemetry["tof_target0_status"] = t0_st_list
                 debug_telemetry["tof_target1_status"] = t1_st_list
                 debug_telemetry["tof_anchor_proj"] = list(self.compensator.compute_projected_anchor(v_curr, w_curr, 0.01667))
+
+            # Drain accumulated 400 Hz MCU samples ONLY onto planner telemetry (never bloat live WS HUD)
+            if send_planner and self.pending_mcu_400hz:
+                telemetry["mcu_400hz"] = list(self.pending_mcu_400hz)
+                self.pending_mcu_400hz.clear()
 
         try:
             if send_planner:
