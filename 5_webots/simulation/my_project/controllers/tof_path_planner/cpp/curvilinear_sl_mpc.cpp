@@ -1084,7 +1084,7 @@ public:
           shield_straight_y[shield_straight_cnt] = by;
           shield_straight_cnt++;
         }
-        if (k < 4 && s_cum < skip_s) {
+        if (k < 4 && std::hypot(bx, by) < skip_s) {
           if (shield_straight_safe)
             mpc_safe_s = s_cum;
           continue;
@@ -1130,10 +1130,11 @@ public:
         }
       }
       // Guided inside-apex graze guard: when following the known racing line,
-      // a brief side-wall inflation skim (<= 14 cm blocked arc) that emerges
-      // cleanly into >= 12 cm (>= 3 steps) of clear track ahead is an apex
-      // graze, not a head-on wall/opponent collision.
+      // a brief side-wall inflation skim (<= 14 cm blocked arc) beyond immediate
+      // bumper range that emerges cleanly into >= 12 cm (>= 3 steps) of clear
+      // track ahead is an apex graze, not a head-on wall/opponent collision.
       if (is_guided && !shield_straight_safe &&
+          mpc_hit_step > 5 && mpc_safe_s >= min_check_dist &&
           blocked_arc_s <= 0.14 && tail_clear_steps >= 3 && tail_clear_s >= 0.12) {
         shield_straight_safe = true;
       }
@@ -1274,7 +1275,13 @@ public:
     if (ml_clean || mr_clean) {
       bool go_left = ml_clean && (!mr_clean || pick_left_tiebreak());
       shield_active = true;
-      if (go_left) {
+      if (shield_straight_zero_safe &&
+          (is_guided || std::abs(cmd_steer) < 0.30) &&
+          ((go_left && cmd_steer < -0.05) || (!go_left && cmd_steer > 0.05))) {
+        // Straightening to 0.0 is already verified collision-free: avoid slamming
+        // opposite lock across zero when a guided or moderate turn clipped an edge.
+        cmd_steer = 0.0;
+      } else if (go_left) {
         cmd_steer = (cmd_steer > +mid_steer && shield_k1_l_safe)
                         ? std::min(+full_steer, cmd_steer)
                         : +mid_steer;

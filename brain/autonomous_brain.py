@@ -665,6 +665,34 @@ class AutonomousBrain:
             self._brake_hold_frames = 0
         return target
 
+    def reset_idle(self) -> None:
+        """Resets transient run state between runs while preserving learned TrackFlow and KnownTrack."""
+        self.costmap.clear()
+        self.costmap.reset_path_scout()
+        self.pose_tracker.reset()
+        self.recovery_manager.reset()
+        self.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
+        self.ramp_detector.reset()
+        self.moving_test.reset()
+        self.lap_robot.reset()
+        self.track_flow.mark_manual_pause()
+        if hasattr(self.planner, "reset_active_target"):
+            self.planner.reset_active_target()
+        self.active_steer = 0.0
+        self.cached_target_steer = 0.0
+        self.cached_target_speed = 0.0
+        self.rate_limited_speed = 0.0
+        self._vel_stall_timer = 0.0
+        self._close_stall_timer = 0.0
+        self._shield_rev_streak = 0
+        self._post_recovery_grace_s = 0.0
+        self._gap_side_mem = 0.0
+        self._push_time_s = 0.0
+        self._firm_braking = False
+        self._brake_hold_speed = 0.0
+        self._brake_hold_frames = 0
+        self._line_wait_s = 0.0
+
     def reset(self, start_pose: Tuple[float, float, float] = (0.0, 0.0, 0.0)) -> None:
         """Resets all internal filters, costmap, pose tracker, and recovery state machines."""
         self.costmap.clear()
@@ -959,10 +987,21 @@ class AutonomousBrain:
             side_now = max(-1.0, min(1.0, -xg / 0.60))
             self._gap_side_mem += min(1.0, dt / REV_GAP_MEMORY_TAU_S) * (side_now - self._gap_side_mem)
 
-        # 6c. Brake in time for a wall ahead
+        # 6c. Brake in time for a wall or slower rival ahead
         if not on_line:  # the line's speeds know the wall already
             raw_target_speed = self._limit_speed_for_wall(raw_target_speed, v_est, f_tof, xg, yg)
         else:
+            if (
+                self.known_robot_moves
+                and self.lap_robot.found
+                and self.lap_robot.unseen_s <= 0.15
+                and (f_tof < 0.90 or self.lap_robot.gap < 0.70)
+            ):
+                d_follow = max(0.0, self.lap_robot.gap - 0.25)
+                v_follow = math.sqrt(max(0.0, self.lap_robot.speed) ** 2 + 2.0 * WALL_BRAKE_DECEL * d_follow)
+                raw_target_speed = min(raw_target_speed, max(self.v_cruise_min * 0.7, v_follow))
+            if (not self.ramp_detector.is_on_ramp and f_tof < 0.35) or f_tof < 0.22:
+                raw_target_speed = self._limit_speed_for_wall(raw_target_speed, v_est, f_tof, xg, yg)
             self._firm_braking = True
 
         # 7. Candidate Gap Scout Target for Early Exit (primary target only — what SL-MPC will execute)
@@ -989,7 +1028,13 @@ class AutonomousBrain:
             if self.known_track is not None:
                 known_err = self.known_track.heading_error()
                 if known_err is not None:
-                    known_ww = abs(known_err) >= math.radians(115.0)
+                    # Reject marginal KnownTrack re-localization against a confident forward TrackFlow lock
+                    marginal_vs_flow = (
+                        flow_q.forward_veto
+                        and flow_q.confidence >= 0.75
+                        and self.known_track.fit < 0.75
+                    )
+                    known_ww = (abs(known_err) >= math.radians(115.0)) and not marginal_vs_flow
                     known_fwd_veto = abs(known_err) <= math.radians(65.0)
                     known_tgt_yaw = wrap_to_pi(nav_pose[2] - known_err)
             aww_status = self.watchdog.update(

@@ -229,16 +229,32 @@ def _create_v2_db(
 
 def _reset_brain_idle(brain: AutonomousBrain) -> None:
     """Resets internal brain state identically to path_planner_runner.py idle/link-loss path."""
-    brain.rate_limited_speed = 0.0
-    brain.cached_target_speed = 0.0
-    brain.cached_target_steer = 0.0
-    brain._vel_stall_timer = 0.0
-    if hasattr(brain, "_close_stall_timer"):
-        brain._close_stall_timer = 0.0
-    brain.recovery_manager.reset()
-    brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
-    brain.pose_tracker.reset()
-    brain.track_flow.mark_manual_pause()
+    if hasattr(brain, "reset_idle"):
+        brain.reset_idle()
+    else:
+        brain.costmap.clear()
+        if hasattr(brain.costmap, "reset_path_scout"):
+            brain.costmap.reset_path_scout()
+        if hasattr(brain.planner, "reset_active_target"):
+            brain.planner.reset_active_target()
+        brain.rate_limited_speed = 0.0
+        brain.cached_target_speed = 0.0
+        brain.cached_target_steer = 0.0
+        brain._vel_stall_timer = 0.0
+        if hasattr(brain, "_close_stall_timer"):
+            brain._close_stall_timer = 0.0
+        brain.recovery_manager.reset()
+        brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
+        brain.pose_tracker.reset()
+        if getattr(brain, "moving_test", None) is not None:
+            brain.moving_test.reset()
+        if getattr(brain, "lap_robot", None) is not None:
+            brain.lap_robot.reset()
+        if getattr(brain, "ramp_detector", None) is not None:
+            brain.ramp_detector.reset()
+        brain.track_flow.mark_manual_pause()
+    if hasattr(brain, "reset_traction_estimator"):
+        brain.reset_traction_estimator()
 
 
 def _replay_recorded_code(

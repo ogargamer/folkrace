@@ -825,20 +825,26 @@ def run_path_planner():
                         note("⏹ STOPPED (Brake complete, motor drivers disabled, servo centered)")
                 else:
                     run_mode_val = 0
-                brain.rate_limited_speed = 0.0
-                brain.cached_target_speed = 0.0
-                brain.cached_target_steer = 0.0
-                brain._vel_stall_timer = 0.0
-                brain.recovery_manager.reset()
-                brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
-                brain.pose_tracker.reset()
-                if getattr(brain, "ramp_detector", None) is not None:
-                    brain.ramp_detector.reset()
-                # Preserve learned track flow across brief stop/starts on the same track;
-                # mark manual pause so slow wrong-way stays disarmed until forward lock re-confirms.
-                # Use NEW_SESSION_RESET_FLOW button to explicitly clear track flow from 0.
-                if getattr(brain, "track_flow", None) is not None:
-                    brain.track_flow.mark_manual_pause()
+                # Clear transient run state (costmap, MPC warm-start, pose, recovery, rival trackers) while
+                # keeping learned track_flow and known_track across runs. Use NEW_SESSION_RESET_FLOW to clear track_flow.
+                if hasattr(brain, "reset_idle"):
+                    brain.reset_idle()
+                else:
+                    brain.rate_limited_speed = 0.0
+                    brain.cached_target_speed = 0.0
+                    brain.cached_target_steer = 0.0
+                    brain._vel_stall_timer = 0.0
+                    brain.recovery_manager.reset()
+                    brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
+                    brain.pose_tracker.reset()
+                    if getattr(brain, "moving_test", None) is not None:
+                        brain.moving_test.reset()
+                    if getattr(brain, "lap_robot", None) is not None:
+                        brain.lap_robot.reset()
+                    if getattr(brain, "ramp_detector", None) is not None:
+                        brain.ramp_detector.reset()
+                    if getattr(brain, "track_flow", None) is not None:
+                        brain.track_flow.mark_manual_pause()
                 mode_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "STANDBY")
                 status_str = "BRAKING" if run_mode_val == 1 else ("STOPPED" if not planner_running else "OFFLINE")
                 brain_telem = stopped_telemetry(

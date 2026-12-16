@@ -37,7 +37,7 @@ _ZONES = tuple((r[1], r[2], math.cos(r[3]), math.sin(r[3]), math.atan2(math.cos(
 _SENSOR_Y = _ZONES[0][1]
 _MOVING_MIN_DY = 0.85  # straight-ahead zones only (|bearing| <= ~28 deg); covers |x| < 0.16m without side-wall corners
 _MOVING_MAX_BEARING_RAD = math.radians(45.0)  # look-back FOV guard so out-of-view spots never mismatch
-_MOVING_CONFIRM_FRAMES = 2  # consecutive positive frames required so 1-frame ToF blips never latch
+_MOVING_CONFIRM_FRAMES = 3  # consecutive positive frames required so brief wall/floor blips never latch
 
 # Confirmation gates for LapRobot: prevent 1-frame blips, wall grazes, and stationary corners from latching
 _LAP_CONFIRM_HITS = 5
@@ -130,22 +130,32 @@ class MovingThingTest:
         sensor_y = _SENSOR_Y
         for back in cfg.MOVING_LOOK_BACK:
             (qx, qy, qyaw), old = frames[-1 - back]
-            c, s = math.cos(qyaw), math.sin(qyaw)
+            cq, sq = math.cos(qyaw), math.sin(qyaw)
             ddx = wx - qx
             ddy = wy - qy
-            x = c * ddx + s * ddy
-            y = -s * ddx + c * ddy - sensor_y
-            if y <= 0.0:
+            vx = cq * ddx + sq * ddy
+            vy = -sq * ddx + cq * ddy
+            if vy <= sensor_y:
                 continue
-            bearing = math.atan2(x, y)
-            if abs(bearing) > _MOVING_MAX_BEARING_RAD:
+            if abs(math.atan2(vx, vy - sensor_y)) > _MOVING_MAX_BEARING_RAD:
                 continue
-            dist = math.hypot(x, y)
-            best_r = 1e9
-            for (_, _, _, _, b), r in zip(zones, old):
-                if r > min_r and -zone_rad < b - bearing < zone_rad and r < best_r:
-                    best_r = r
-            if best_r < 1e8 and abs(dist - best_r) > min_chg:
+            best_ang = zone_rad
+            best_diff = 0.0
+            matched = False
+            for (zx0, zy0, zdx, zdy, _), rz in zip(zones, old):
+                if rz <= min_r:
+                    continue
+                rx = vx - zx0
+                ry = vy - zy0
+                along = rx * zdx + ry * zdy
+                if along <= 0.0:
+                    continue
+                ang_err = math.atan2(abs(rx * zdy - ry * zdx), along)
+                if ang_err < best_ang:
+                    best_ang = ang_err
+                    best_diff = abs(along - rz)
+                    matched = True
+            if matched and best_diff > min_chg:
                 votes += 1
                 if votes >= min_votes:
                     return True

@@ -128,6 +128,15 @@ class MovingThingCase(unittest.TestCase):
             test_ramp.update(r, (0.0, k * 2.0 * DT, 0.0), DT, pitch_rad=math.radians(12.0))
             self.assertEqual(test_ramp._moves_s, 0.0, f"Steep ramp pitch triggered MovingThingTest at k={k}")
 
+        # Brief 2-frame forward ToF blip (shorter than _MOVING_CONFIRM_FRAMES=3) must not latch MovingThingTest
+        test_blip = MovingThingTest()
+        for k in range(30):
+            r = [2.4] * 16
+            if k in (14, 15):
+                r[1] = r[9] = 0.55
+            test_blip.update(r, (0.0, k * 1.8 * DT, 0.0), DT)
+            self.assertEqual(test_blip._moves_s, 0.0, f"2-frame blip triggered MovingThingTest at k={k}")
+
 
 class LapRobotCase(unittest.TestCase):
     def test_speed_and_memory(self) -> None:

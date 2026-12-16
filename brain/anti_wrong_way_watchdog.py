@@ -805,6 +805,7 @@ class AntiWrongWayWatchdog:
         self.post_recovery_cooldown_s = 0.0
         self._last_update_s: Optional[float] = None
         self._was_in_rec_180: bool = False
+        self._was_in_recovery: bool = False
         self._last_frozen: bool = False
 
     def set_duration_scale(self, scale: float):
@@ -828,6 +829,7 @@ class AntiWrongWayWatchdog:
         self.post_recovery_cooldown_s = 0.0
         self._last_update_s = None
         self._was_in_rec_180 = False
+        self._was_in_recovery = False
         self._last_frozen = False
         if seed_pose is not None and not (self.mode == WrongWayOptionMode.DISABLED or self.mode == "DISABLED"):
             self.breadcrumb_watchdog.seed_initial_breadcrumbs(
@@ -940,6 +942,8 @@ class AntiWrongWayWatchdog:
             or getattr(state, "name", "") == "CORRECTIVE_180"
             or getattr(state, "value", "") == "CORRECTIVE_180"
         )
+        state_str = getattr(state, "value", getattr(state, "name", str(state)))
+        in_recovery = state_str not in ("DRIVE", "NORMAL_DRIVE")
         if is_rec_180 != self._was_in_rec_180:
             self.consecutive_ww_steps = 0
             self.ww_confirm_s = 0.0
@@ -947,12 +951,15 @@ class AntiWrongWayWatchdog:
             if self._was_in_rec_180 and not is_rec_180:
                 self.post_recovery_cooldown_s = self.post_recovery_cooldown_duration_s
             self._was_in_rec_180 = is_rec_180
+        if in_recovery != self._was_in_recovery:
+            self.consecutive_ww_steps = 0
+            self.ww_confirm_s = 0.0
+            self._known_ww_confirm_s = 0.0
+            self._was_in_recovery = in_recovery
 
         # 1. Check Line-of-Sight Breadcrumb Overlap BEFORE recording new breadcrumbs
         #    so we can detect occluded opposing in-lane trails and prevent overwrite.
         status = WrongWayStatus()
-        state_str = getattr(state, "value", getattr(state, "name", str(state)))
-        in_recovery = state_str not in ("DRIVE", "NORMAL_DRIVE")
         is_ww, score, target_yaw, rays = self.breadcrumb_watchdog.check_wrong_way(
             x,
             y,
@@ -981,7 +988,7 @@ class AntiWrongWayWatchdog:
             )
 
         # Update Tier-0 KnownTrack wrong-way confirmation timer
-        if is_rec_180 or self.post_recovery_cooldown_s > 0.0:
+        if is_rec_180 or in_recovery or self.post_recovery_cooldown_s > 0.0:
             self._known_ww_confirm_s = 0.0
         elif known_track_wrong_way:
             self._known_ww_confirm_s = min(1.0, self._known_ww_confirm_s + dt_step)
@@ -1067,6 +1074,11 @@ class AntiWrongWayWatchdog:
 
         # 4. Post-recovery cooldown & bounded multi-step/time confirmation filter
         if is_rec_180:
+            self.consecutive_ww_steps = 0
+            self.ww_confirm_s = 0.0
+        elif in_recovery:
+            status.is_wrong_way = False
+            status.corrective_action = "NONE"
             self.consecutive_ww_steps = 0
             self.ww_confirm_s = 0.0
         elif self.post_recovery_cooldown_s > 0.0:
