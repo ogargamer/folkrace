@@ -189,5 +189,74 @@ class KnownTrackTest(unittest.TestCase):
         self.assertNotIn("KNOWN_LINE", brain.mode_desc)
 
 
+class MakeTrackMapTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tools_dir = os.path.join(REPO_ROOT, "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import make_track_map as mtm
+        self.mtm = mtm
+
+    def test_turn_in_signal_peaks_on_corner_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "ring.json")
+            ring(p, straight=3.0, radius=1.0)
+            d = json.load(open(p, encoding="utf-8"))
+        places = np.array(d["places"])
+        n = len(places)
+        step = 0.05
+        geo = {
+            "s": np.arange(n) * step, "lap": n * step,
+            "mid": places[:, :2], "rise": places[:, 2],
+            "left": places[:, 3:5], "right": places[:, 5:7],
+        }
+        _, k_entry = self.mtm.track_turn_in_signal(geo)
+        # Ring turns left (+kappa) after the lower straight: k_entry should be positive on entry and stronger
+        # right before the turn starts than deep at mid-apex.
+        entry_idx = int(round(1.0 / step))    # 0.5 m before left arc starts
+        apex_idx = int(round((1.5 + 0.5 * math.pi) / step))
+        self.assertGreater(k_entry[entry_idx], 0.3)
+        self.assertGreater(k_entry[entry_idx], k_entry[apex_idx])
+
+    def test_wall_clearance_includes_outer_bumper_sweep(self) -> None:
+        # Point at exactly wall_gap=0.20 m from right wall: zero penalty straight, nonzero when turning left (right is outside)
+        p = np.array([[[0.0, 0.0]]])
+        walls_l = np.array([[[-0.80, 0.0]]])
+        walls_r = np.array([[[0.20, 0.0]]])
+        pen_straight = self.mtm.wall_clearance_penalty(p, np.array([[0.0]]), walls_l, walls_r, 0.20, 0.075, 0.1015)[0]
+        pen_left = self.mtm.wall_clearance_penalty(p, np.array([[2.5]]), walls_l, walls_r, 0.20, 0.075, 0.1015)[0]
+        pen_right = self.mtm.wall_clearance_penalty(p, np.array([[-2.5]]), walls_l, walls_r, 0.20, 0.075, 0.1015)[0]
+        self.assertAlmostEqual(pen_straight, 0.0, places=9)
+        self.assertGreater(pen_left, 0.0)
+        self.assertAlmostEqual(pen_right, 0.0, places=9)
+
+    def test_open_sides_ignores_raised_bridge_deck(self) -> None:
+        # Two perpendicular segments crossing at (0,0): ground goes +Y (rise=0), bridge goes +X (rise=0.32)
+        t = np.linspace(-1.0, 1.0, 41)
+        mid = np.vstack([np.column_stack([np.zeros_like(t), t]), np.column_stack([t, np.zeros_like(t)])])
+        rise = np.r_[np.zeros_like(t), np.full_like(t, 0.32)]
+        left = np.vstack([np.column_stack([np.full_like(t, -0.5), t]), np.column_stack([t, np.full_like(t, 0.5)])])
+        right = np.vstack([np.column_stack([np.full_like(t, 0.5), t]), np.column_stack([t, np.full_like(t, -0.5)])])
+        geo = {"mid": mid, "rise": rise, "left": left, "right": right}
+        args = type("A", (), {"wall_gap": 0.20, "pillar_gap": 0.26})()
+        # Obstacle at x=-0.25, y=0.0 on the floor (left side of the +Y ground track -> only passing right (-1.0) fits)
+        sides = self.mtm.open_sides(geo, [(-0.25, 0.0, 0.10)], args)
+        self.assertEqual(sides, [-1.0])
+
+    def test_speed_limits_respects_downhill_braking_reduction(self) -> None:
+        n = 40
+        ds = np.full((1, n), 0.05)
+        k = np.zeros((1, n))
+        k[0, 20:] = 2.5
+        v_flat = np.full((1, n), 4.0)
+        v_flat[0, 20:] = 1.6
+        v_dn = v_flat.copy()
+        self.mtm.speed_limits(v_flat, k, ds, np.zeros(n), np.ones(n), 6.6, 4.8, 6.0)
+        slope = -0.30
+        cos_s = 1.0 / math.sqrt(1.0 + slope * slope)
+        self.mtm.speed_limits(v_dn, k, ds, np.full(n, 9.81 * slope * cos_s), np.full(n, cos_s), 6.6, 4.8, 6.0)
+        self.assertLess(v_dn[0, 10], v_flat[0, 10])
+
+
 if __name__ == "__main__":
     unittest.main()

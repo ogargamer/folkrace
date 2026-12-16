@@ -1072,6 +1072,9 @@ class FlightSession:
             hits.setdefault(code, []).append(fid)
             detail.setdefault(code, set()).add(what)
 
+        armed_seen = False
+        pre_arm_estop_frames: List[int] = []
+
         for f in self.frames:
             p = f["payload"]
             fid = f["frame_id"]
@@ -1094,17 +1097,28 @@ class FlightSession:
                         hit("MOTOR_FAULT", fid, f"{axle} {motor}")
                 if st.get("stall_warning"):
                     hit("MOTOR_STALL_WARNING", fid, axle)
-            if (p.get("flags") or {}).get("estop_latched"):
-                hit("ESTOP_LATCHED", fid, "ESP32 Main")
+            estop_now = bool((p.get("flags") or {}).get("estop_latched"))
+            if not estop_now or abs(float(f.get("v_real", 0.0))) > 0.05:
+                armed_seen = True
+            if estop_now:
+                if armed_seen:
+                    hit("ESTOP_LATCHED", fid, "ESP32 Main")
+                else:
+                    pre_arm_estop_frames.append(fid)
             if f.get("mcu_tof_connected") is not False:  # a lost hub is already a LINK_DROP
                 for sid, online in (p.get("tof_sensor_online") or {}).items():
                     if not online:
                         hit("TOF_SENSOR_OFFLINE", fid, f"sensor {sid}")
 
+        if pre_arm_estop_frames and not armed_seen:
+            for fid in pre_arm_estop_frames:
+                hit("NEVER_ARMED", fid, "ESP32 Main stayed E-stop latched for the whole session")
+
         kinds = {
             "MOTOR_FAULT": ("CRITICAL", "POWERTRAIN", "STM32 reported a motor fault"),
             "MOTOR_STALL_WARNING": ("WARN", "POWERTRAIN", "STM32 reported a motor stall"),
             "ESTOP_LATCHED": ("CRITICAL", "SAFETY", "E-stop latched during an autonomous run"),
+            "NEVER_ARMED": ("WARN", "SAFETY", "E-stop never unlatched during the autonomous run"),
             "TOF_SENSOR_OFFLINE": ("WARN", "SENSORS", "ToF sensor offline while the hub was connected"),
             "PI_UNDERVOLTAGE": ("CRITICAL", "COMPUTE", "Raspberry Pi under-voltage"),
             "PI_THROTTLED": ("WARN", "COMPUTE", "Raspberry Pi slowed down"),

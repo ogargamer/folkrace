@@ -86,10 +86,11 @@ R_INFLATION_M: float = 0.075
 # 6. RAMP DETECTION & SPEED GOVERNOR (SHARED BY PI 4 & ESP32)                    #
 # ============================================================================== #
 RAMP_SPEED_LIMIT_MPS: float = 2.5
-BRIDGE_SPEED_LIMIT_MPS: float = 2.2
-RAMP_ENTER_PITCH_DEG: float = 6.0
-RAMP_ENTER_TILT_DEG: float = 7.0
-RAMP_EXIT_PITCH_DEG: float = 4.0
-RAMP_EXIT_TILT_DEG: float = 5.0
-RAMP_HOLD_TIME_S: float = 0.3
+RAMP_CLIMB_SPEED_LIMIT_MPS: float = 3.0
+BRIDGE_SPEED_LIMIT_MPS: float = 2.5
+RAMP_ENTER_PITCH_DEG: float = 6.5
+RAMP_ENTER_TILT_DEG: float = 12.0
+RAMP_EXIT_PITCH_DEG: float = 4.5
+RAMP_EXIT_TILT_DEG: float = 9.0
+RAMP_HOLD_TIME_S: float = 0.24
 

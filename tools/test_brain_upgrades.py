@@ -317,12 +317,17 @@ def test_ramp_and_bridge_speed_limit():
                 out.append(r["speed_limit"] if r["is_on_ramp"] else None)
         return out
 
-    ramp, deck = brain_pc.RAMP_SPEED_LIMIT_MPS, brain_pc.BRIDGE_SPEED_LIMIT_MPS
-    assert deck != ramp
+    # Verify default RampDetector picks up synced config limits, then use distinct ramp/deck
+    # speeds to distinguish climb/descent frames from bridge-deck frames in the state machine.
+    default_det = RampDetector()
+    assert default_det.speed_limit_mps == brain_pc.RAMP_SPEED_LIMIT_MPS
+    assert default_det.climb_speed_limit_mps == brain_pc.RAMP_CLIMB_SPEED_LIMIT_MPS
+    assert default_det.bridge_speed_limit_mps == brain_pc.BRIDGE_SPEED_LIMIT_MPS
+    ramp, climb, deck = 2.5, 3.0, 2.2
     for up in (-14.0, 14.0):  # either IMU pitch sign may be the climb
-        det = RampDetector()
+        det = RampDetector(speed_limit_mps=ramp, climb_speed_limit_mps=climb, bridge_speed_limit_mps=deck)
         lims = drive(det, (0.0, 0.5), (up, 0.5))
-        assert lims[0] is None and lims[-1] == ramp and deck not in lims
+        assert lims[0] is None and lims[-1] == climb and deck not in lims
         assert drive(det, (0.0, 0.5))[-1] == deck, "flat deck after the climb"
         assert drive(det, (-up, 0.4))[-1] == ramp, "descent"
         lims = drive(det, (0.0, 1.5))
@@ -336,13 +341,27 @@ def test_ramp_and_bridge_speed_limit():
         lims = drive(det, (up, 0.5), (0.0, 1.5), (-up, 0.5), (0.0, 1.5))
         assert lims.count(deck) * dt <= brain_pc.BRIDGE_MAX_TIME_S + 2 * dt
 
-    assert deck not in drive(RampDetector(), (0.0, 0.5), (-14.0, 0.10), (0.0, 1.0)), "a bump is not a climb"
+    assert deck not in drive(RampDetector(speed_limit_mps=ramp, bridge_speed_limit_mps=deck), (0.0, 0.5), (-14.0, 0.10), (0.0, 1.0)), "a bump is not a climb"
 
-    # After a climb + flat deck, a 7 deg descent must latch on its own (enter=6 deg), and a brief dip
-    # below exit (4 deg) after holding inside the hysteresis band (5 deg) must keep the full hold window.
-    det_desc = RampDetector()
+    # After a climb + flat deck, a 7 deg descent must latch on its own (enter=6.5 deg), and a brief dip
+    # below exit (4.5 deg) after holding inside the hysteresis band (5 deg) must keep the full hold window.
+    det_desc = RampDetector(speed_limit_mps=ramp, bridge_speed_limit_mps=deck)
     desc_lims = drive(det_desc, (0.0, 0.3), (14.0, 0.5), (0.0, 0.3), (-7.0, 0.4), (-5.0, 0.5), (-2.0, 0.15), (-5.0, 0.2))
     assert desc_lims[-1] == ramp, f"7 deg descent and brief hysteresis bounce must stay latched, got {desc_lims[-1]}"
+
+    # Flat-ground braking accel bleed-through (~-7.5 deg filtered pitch for 0.35s) must NOT arm the bridge deck timer,
+    # and normal cornering body roll (5 deg roll + 2.5 deg pitch) after ramp exit must NOT keep is_on_ramp latched.
+    det_brake = RampDetector(speed_limit_mps=ramp, bridge_speed_limit_mps=deck)
+    brake_lims = drive(det_brake, (0.0, 0.3), (-7.5, 0.35), (0.0, 0.5))
+    assert deck not in brake_lims, "Braking pitch dive (-7.5 deg) must not arm bridge deck timer"
+    det_roll = RampDetector(speed_limit_mps=ramp, bridge_speed_limit_mps=deck)
+    # Full climb -> deck -> descent, then flat cornering (2.5 deg pitch, 5.0 deg roll): must clear after hold_time_s
+    for p_deg, n_f in ((14.0, 30), (0.0, 15), (-14.0, 30)):
+        for _ in range(n_f):
+            det_roll.update(math.radians(p_deg), 0.0, dt)
+    for _ in range(25):  # 0.42s on flat corner (2.5 deg pitch, 5.0 deg roll) -> must clear after hold_time_s=0.24s
+        res_roll = det_roll.update(math.radians(2.5), math.radians(5.0), dt)
+    assert not res_roll["is_on_ramp"], f"Cornering roll kept is_on_ramp latched on flat ground: {res_roll}"
     print("  -> PASSED")
 
 

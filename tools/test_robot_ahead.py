@@ -63,6 +63,52 @@ class MovingThingCase(unittest.TestCase):
         off = AutonomousBrain(genes={"brake_for_moving": 0, "known_robot_moves": 0})
         self.assertFalse(off.brake_for_moving or off.known_robot_moves)
 
+    def test_known_track_masks_walls_before_picking_nearest_spot(self) -> None:
+        """On a localized KnownTrack, stationary walls never trigger MovingThingTest, while a moving robot behind
+        a closer inner wall still triggers brake_instead()."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ring.json")
+            ring(path)
+            track = KnownTrack(path, "true")
+        place = track._nearest_place(*track.start[:2], 0, track.n // 2)
+        v = 2.0
+
+        # 1. Empty ring track: wall-explained rays are masked -> zero moving_s triggers
+        test_empty = MovingThingTest()
+        for k in range(80):
+            way = k * DT * v / track.step_m
+            pl = int(place + way) % track.n
+            me = track.mid[pl]
+            yaw = track.heading[pl]
+            track.true_pose = (me[0], me[1], yaw)
+            r = track._view(np.array([[*track.true_pose, 1.0]]), pl, kt_mod._RAYS)[0][0]
+            track.update(r, track.true_pose, yaw, v, odom_now=track.true_pose)
+            test_empty.update(r, track.true_pose, DT, known_track=track)
+            self.assertEqual(test_empty._moves_s, 0.0, f"Empty KnownTrack wall triggered MovingThingTest at k={k}")
+
+        # 2. Moving robot at ~0.55 m straight ahead while a closer known wall ray is at 0.35 m in the forward cone
+        test_opp = MovingThingTest()
+        for k in range(30):
+            car_y = -2.0 * (30 - k) * DT
+            opp_y = 0.55 - 1.2 * (30 - k) * DT
+            r = corridor(car_y, opp_y, 0.08)
+            # Pick a wall-explained zone inside the forward cone (|x| < half_w) and set it closer (0.35 m) than opp (0.55 m)
+            wall_z = None
+            for z, (x0, y0, dx, dy, _) in enumerate(_ZONES):
+                if abs(x0 + 0.35 * dx) < kt_mod.cfg.MOVING_HALF_WIDTH_M and dy > 0.5 and r[z] > 0.70:
+                    wall_z = z
+                    break
+            self.assertIsNotNone(wall_z)
+            r[wall_z] = 0.35
+            # Mock a localized KnownTrack whose off_map_zone_mask marks everything EXCEPT wall_z as off-map
+            class _StubTrack:
+                good = True
+                def off_map_zone_mask(self) -> int:
+                    return 0xFFFF & ~(1 << wall_z)
+            test_opp.update(r, (0.0, car_y, 0.0), DT, known_track=_StubTrack())
+        self.assertGreater(test_opp._moves_s, 0.0, "Closer known wall ray hid moving opponent behind it")
+        self.assertTrue(test_opp.brake_instead(0.55, DT))
+
 
 class LapRobotCase(unittest.TestCase):
     def test_speed_and_memory(self) -> None:

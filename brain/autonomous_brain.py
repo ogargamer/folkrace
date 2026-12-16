@@ -346,6 +346,7 @@ class AutonomousBrain:
         self.rate_limited_speed = 0.0
         self.was_recovering = False
         self._vel_stall_timer = 0.0
+        self._close_stall_timer = 0.0
         self._shield_rev_streak = 0
         self._post_recovery_grace_s = 0.0
         self._gap_side_mem = 0.0  # +1 = planner's gap was left, -1 = right
@@ -380,8 +381,8 @@ class AutonomousBrain:
             elif self.traction_estimator.enabled and not self.traction_estimator.shadow_mode:
                 self.set_dynamic_mu(self.traction_estimator.mu_est)
 
-    def use_known_track(self, path: Optional[str], position: str = "matched") -> None:
-        """Drive with a map and racing line from tools/make_track_map.py. None = without."""
+    def use_known_track(self, path: Optional[Any], position: str = "matched") -> None:
+        """Drive with a map and racing line from tools/make_track_map.py (path or loaded dict). None = without."""
         self.known_track = KnownTrack(path, position) if path else None
         self.planner.set_guide(None)
 
@@ -696,6 +697,7 @@ class AutonomousBrain:
         self.rate_limited_speed = 0.0
         self.was_recovering = False
         self._vel_stall_timer = 0.0
+        self._close_stall_timer = 0.0
         self._shield_rev_streak = 0
         self._post_recovery_grace_s = 0.0
         self._gap_side_mem = 0.0  # +1 = planner's gap was left, -1 = right
@@ -831,8 +833,6 @@ class AutonomousBrain:
             place=(wrap_to_pi(tof_pose[2] - flow_frame), flow_q.s_m - since_tof, flow_q.confidence, flow_q.lap_length_m),
         )
 
-        self.moving_test.update(true_tofs, tof_pose, dt)
-
         # 2d. Own place on the map made before the race, if there is one
         chip_motion = self._chip_motion(tof_age_s, v_est, gyro_z_rad_s, dt)
         if self.known_track is not None:
@@ -841,6 +841,7 @@ class AutonomousBrain:
                 wrap_to_pi(tof_pose[2] - flow_frame), v_est, None if chip_motion is None else np.reshape(chip_motion, (4, 3)),
                 pitch=pitch_rad, odom_now=(self.pose_tracker.x, self.pose_tracker.y, self.pose_tracker.yaw),
             )
+        self.moving_test.update(true_tofs, tof_pose, dt, known_track=self.known_track)
         self.lap_robot.update(self.known_track, v_est, dt)
 
         # Phase-aware & traffic-gated gap bias direction:
@@ -1055,14 +1056,19 @@ class AutonomousBrain:
 
         # 9. Stuck Detection & Shield Reverse Evaluation
         _shield_cur = plan_res.get("shield", {})
-        is_close_stall = (min_fwd_dist < 0.20 and v_est < 0.35 and raw_target_speed > 0.5)
         if self.recovery_manager.state == StuckRecoveryState.NORMAL_DRIVE:
+            if min_fwd_dist < 0.20 and v_est < 0.35 and raw_target_speed > 0.5:
+                self._close_stall_timer += dt
+            else:
+                self._close_stall_timer = 0.0
             if abs(v_est) < 0.12 and abs(raw_target_speed) > 0.50:
                 self._vel_stall_timer += dt
             else:
                 self._vel_stall_timer = 0.0
         else:
+            self._close_stall_timer = 0.0
             self._vel_stall_timer = 0.0
+        is_close_stall = (self._close_stall_timer >= 0.05)
         is_vel_stall = (self._vel_stall_timer >= 0.60)
         is_stall = is_close_stall or is_vel_stall
         if self._post_recovery_grace_s > 0.0:
@@ -1088,7 +1094,7 @@ class AutonomousBrain:
         elif self._post_recovery_grace_s > 0.0 and min_fwd_dist > 0.14:
             shield_reverse = False
             raw_target_speed = min(raw_target_speed, self.v_cruise_min)
-        elif min_fwd_dist <= 0.22 or v_est <= 0.75:
+        elif min_fwd_dist <= 0.22 or (v_est <= 0.75 and min_fwd_dist <= 0.45):
             shield_reverse = (self._shield_rev_streak >= 1)
         elif self._shield_rev_streak < max(2, self.shield_rev_confirm_frames):
             # High speed with >0.22m clearance: brake hard + best-clearance steer first
@@ -1150,6 +1156,7 @@ class AutonomousBrain:
                 arc_clearance=_arc_cl, heading_err=float(theta_g),
                 is_left_pinned=_is_l_pin, is_right_pinned=_is_r_pin,
             )
+            self._close_stall_timer = 0.0
             self._vel_stall_timer = 0.0
             self.recovery_manager.trigger_emergency_recovery(
                 heading_err=float(theta_g),
@@ -1215,6 +1222,7 @@ class AutonomousBrain:
             if self.was_recovering:
                 self.was_recovering = False
                 self.active_steer = steer_actual_rad
+                self._close_stall_timer = 0.0
                 self._vel_stall_timer = 0.0
                 self._shield_rev_streak = 0
                 self._post_recovery_grace_s = 0.25

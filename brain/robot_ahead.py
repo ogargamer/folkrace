@@ -57,8 +57,9 @@ class MovingThingTest:
         self._moves_s = 0.0   # the last proof holds this much longer
         self._braked_s = 0.0  # how long reversing has been put off lately
 
-    def update(self, ranges: Sequence[float], pose: Pose, dt: float) -> None:
-        """One ToF frame (0 = no return) and the pose it was measured at."""
+    def update(self, ranges: Sequence[float], pose: Pose, dt: float, known_track: Optional[KnownTrack] = None) -> None:
+        """One ToF frame (0 = no return) and the pose it was measured at.
+        When a localized KnownTrack is provided, wall-explained rays are masked out before selecting the nearest spot."""
         frames = self._frames
         if frames:
             lp = frames[-1][0]
@@ -71,10 +72,11 @@ class MovingThingTest:
         self._moves_s = ms if ms > 0.0 else 0.0
         bs = self._braked_s - cfg.MOVING_FORGET * dt
         self._braked_s = bs if bs > 0.0 else 0.0
-        if len(frames) == frames.maxlen and self._has_moved():
+        zone_mask = known_track.off_map_zone_mask() if (known_track is not None and known_track.good) else None
+        if len(frames) == frames.maxlen and self._has_moved(zone_mask):
             self._moves_s = cfg.MOVING_HOLD_S
 
-    def _has_moved(self) -> bool:
+    def _has_moved(self, zone_mask: Optional[int] = None) -> bool:
         frames = self._frames
         (px, py, yaw), ranges = frames[-1]
         min_r = cfg.MOVING_MIN_RANGE_M
@@ -84,7 +86,9 @@ class MovingThingTest:
         spot_x = 0.0
         spot_y = 1e9
         found_spot = False
-        for (x0, y0, dx, dy, _), r in zip(zones, ranges):
+        for z, ((x0, y0, dx, dy, _), r) in enumerate(zip(zones, ranges)):
+            if zone_mask is not None and not (zone_mask & (1 << z)):
+                continue
             if min_r < r < max_r:
                 x = x0 + r * dx
                 if -half_w < x < half_w:

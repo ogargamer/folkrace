@@ -1207,7 +1207,7 @@ class BinaryFlightLogger:
         new_created_at = now_dt.isoformat()
         new_start_ts = time.time()
         new_flog_path = os.path.join(self.output_dir, f"{new_session_id}.flog")
-        new_meta = {k: v for k, v in self.meta.items() if k != "brain_state"}
+        new_meta = {k: v for k, v in self.meta.items() if k not in ("brain_state", "track_map")}
         new_meta["session_id"] = new_session_id
         new_meta["created_at"] = new_created_at
         new_meta.update(extra_meta or {})

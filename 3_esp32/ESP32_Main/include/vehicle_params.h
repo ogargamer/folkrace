@@ -64,11 +64,12 @@
 
 // --- Ramp Detection & Speed Governor (Shared with Pi 4 planner_config.py) ---
 #define RAMP_SPEED_LIMIT_MPS        2.50f
-#define BRIDGE_SPEED_LIMIT_MPS      2.20f
-#define RAMP_ENTER_PITCH_DEG        6.00f
-#define RAMP_ENTER_TILT_DEG         7.00f
-#define RAMP_EXIT_PITCH_DEG         4.00f
-#define RAMP_EXIT_TILT_DEG          5.00f
-#define RAMP_HOLD_TIME_S            0.30f
+#define RAMP_CLIMB_SPEED_LIMIT_MPS  3.00f
+#define BRIDGE_SPEED_LIMIT_MPS      2.50f
+#define RAMP_ENTER_PITCH_DEG        6.50f
+#define RAMP_ENTER_TILT_DEG         12.00f
+#define RAMP_EXIT_PITCH_DEG         4.50f
+#define RAMP_EXIT_TILT_DEG          9.00f
+#define RAMP_HOLD_TIME_S            0.24f
 
 #endif // VEHICLE_PARAMS_H

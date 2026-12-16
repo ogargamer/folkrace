@@ -68,6 +68,7 @@ from brain.vehicle_params import (
     GRID_RES,
     R_INFLATION_M,
     RAMP_SPEED_LIMIT_MPS,
+    RAMP_CLIMB_SPEED_LIMIT_MPS,
     BRIDGE_SPEED_LIMIT_MPS,
     RAMP_ENTER_PITCH_DEG,
     RAMP_ENTER_TILT_DEG,
@@ -360,7 +361,8 @@ ENABLE_RAMP_DETECTION: bool = True
 # RAMP_SPEED_LIMIT_MPS, BRIDGE_SPEED_LIMIT_MPS, RAMP_ENTER_PITCH_DEG, RAMP_ENTER_TILT_DEG,
 # RAMP_EXIT_PITCH_DEG, RAMP_EXIT_TILT_DEG, RAMP_HOLD_TIME_S are imported from brain.vehicle_params.
 BRIDGE_MAX_TIME_S: float = 0.80         # The deck limit always ends after this time, whatever the IMU says
-BRIDGE_MIN_CLIMB_S: float = 0.20        # Only an incline held this long counts as a climb (bumps do not)
+BRIDGE_MIN_CLIMB_S: float = 0.25        # Only an incline held this long counts as a climb (bumps do not)
+BRIDGE_MIN_CLIMB_PITCH_DEG: float = 9.0 # Minimum filtered pitch for bridge climb (rejects flat braking accel bleed-through)
 BRIDGE_REARM_S: float = 3.0             # An opposite incline this soon after a climb is its descent, not a new climb
 
 
@@ -542,7 +544,7 @@ LINE_WHEELBASE_M: float = 0.144         # tan(steer) = curvature * (this + LINE_
 LINE_UNDERSTEER: float = 0.0042
 LINE_COSTMAP_M: float = 0.60            # so far ahead the line must be free in the costmap, like any other path
 LINE_CLEAR_M: float = 0.14              # room around returns the map does not explain, from the car's middle line
-LINE_SPEED_SCALE: float = 1.03          # on the speeds of the line (keeps headroom for real-world wheel_scale & braking)
+LINE_SPEED_SCALE: float = 1.00          # on the speeds of the line (keeps headroom for real-world wheel_scale & braking)
 
 # Robots ahead (brain/robot_ahead.py). The two switches can also be genes of the same name in small letters.
 BRAKE_FOR_MOVING: int = 1               # 1 = brake instead of reversing while the thing close ahead moves

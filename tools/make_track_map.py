@@ -51,27 +51,43 @@ STEP_M = 0.05             # places along the lap
 CONTROL_M = 0.30          # distance between the free points of the line
 SLOPE_MIN = 0.04          # rise per metre from which a place counts as incline
 ALL_SIDES_UP_TO = 4       # pillars with two usable sides: up to here every combination, above one change at a time
-G = 9.81
+G = cfg.GRAVITY_G
+HULL_HALF_WIDTH_M = cfg.R_INFLATION_M  # 0.15 m hull width / 2 (only_front_tofs.proto)
+HULL_FRONT_OVERHANG_M = 0.1015         # 0.203 m hull length / 2 (outer front corner sweep in turns)
+STEER_HEADROOM_FRAC = 0.82             # keep ~18% steering lock free for MPC tracking & understeer
+TOF_FOV_HALF_RAD = 1.36                # +-78 deg (156 deg front ToF rig FOV)
 
 
 @jit
 def speed_limits(v: np.ndarray, k: np.ndarray, ds: np.ndarray, g_slope: np.ndarray,
-                 lat_accel: float, brake: float, accel: float) -> None:
-    """Lowers the speeds [line, point] to what braking and accelerating allow, twice round the lap."""
+                 cos_slope: np.ndarray, lat_accel: float, brake: float, accel: float) -> None:
+    """Lowers the speeds [line, point] to what braking and accelerating allow (Kamm circle + slope), twice round the lap."""
     n = v.shape[1]
     for b in range(v.shape[0]):
-        for i in range(2 * n - 1, -1, -1):
-            i %= n
+        for idx in range(2 * n - 1, -1, -1):
+            i = idx % n
             j = (i + 1) % n
-            side = min(1.0, v[b, j] ** 2 * k[b, j] / lat_accel)
-            dec = max(0.3, brake * math.sqrt(1.0 - side ** 2) + g_slope[i])
-            v[b, i] = min(v[b, i], math.sqrt(v[b, j] ** 2 + 2.0 * dec * ds[b, i]))
-        for i in range(2 * n):
-            i %= n
+            lat_i = max(0.5, lat_accel * cos_slope[i])
+            k_seg = k[b, i] if k[b, i] > k[b, j] else k[b, j]
+            side_j = min(1.0, v[b, j] * v[b, j] * k_seg / lat_i)
+            dec = max(0.15, brake * cos_slope[i] * math.sqrt(max(0.0, 1.0 - side_j * side_j)) + g_slope[i])
+            v_pred = min(v[b, i], math.sqrt(v[b, j] * v[b, j] + 2.0 * dec * ds[b, i]))
+            v_mid = 0.5 * (v_pred + v[b, j])
+            side_m = min(1.0, v_mid * v_mid * k_seg / lat_i)
+            dec = max(0.15, brake * cos_slope[i] * math.sqrt(max(0.0, 1.0 - side_m * side_m)) + g_slope[i])
+            v[b, i] = min(v[b, i], math.sqrt(v[b, j] * v[b, j] + 2.0 * dec * ds[b, i]))
+        for idx in range(2 * n):
+            i = idx % n
             j = (i - 1) % n
-            side = min(1.0, v[b, j] ** 2 * k[b, j] / lat_accel)
-            acc = max(0.3, accel * math.sqrt(1.0 - side ** 2) - g_slope[j])
-            v[b, i] = min(v[b, i], math.sqrt(v[b, j] ** 2 + 2.0 * acc * ds[b, j]))
+            lat_j = max(0.5, lat_accel * cos_slope[j])
+            k_seg = k[b, i] if k[b, i] > k[b, j] else k[b, j]
+            side_j = min(1.0, v[b, j] * v[b, j] * k_seg / lat_j)
+            acc = max(0.25, accel * cos_slope[j] * math.sqrt(max(0.0, 1.0 - side_j * side_j)) - g_slope[j])
+            v_pred = min(v[b, i], math.sqrt(v[b, j] * v[b, j] + 2.0 * acc * ds[b, j]))
+            v_mid = 0.5 * (v_pred + v[b, j])
+            side_m = min(1.0, v_mid * v_mid * k_seg / lat_j)
+            acc = max(0.25, accel * cos_slope[j] * math.sqrt(max(0.0, 1.0 - side_m * side_m)) - g_slope[j])
+            v[b, i] = min(v[b, i], math.sqrt(v[b, j] * v[b, j] + 2.0 * acc * ds[b, j]))
 
 
 @jit
@@ -90,8 +106,118 @@ def line_path(ref: np.ndarray, normal: np.ndarray, off: np.ndarray) -> Tuple[np.
             h, j = (i - 1) % n, (i + 1) % n
             bx, by = p[b, i, 0] - p[b, h, 0], p[b, i, 1] - p[b, h, 1]
             fx, fy = p[b, j, 0] - p[b, i, 0], p[b, j, 1] - p[b, i, 1]
-            kappa[b, i] = math.atan2(bx * fy - by * fx, bx * fx + by * fy) / (0.5 * (ds[b, i] + ds[b, h]))
+            kappa[b, i] = math.atan2(bx * fy - by * fx, bx * fx + by * fy) / max(0.5 * (ds[b, i] + ds[b, h]), 1e-9)
     return p, ds, kappa
+
+
+@jit
+def wall_clearance_penalty(p: np.ndarray, kappa: np.ndarray, walls_l: np.ndarray, walls_r: np.ndarray,
+                           wall_gap: float, half_w: float, overhang: float) -> np.ndarray:
+    """True Euclidean wall clearance penalty including outer front bumper sweep in tight turns."""
+    m, n, _ = p.shape
+    nw = walls_l.shape[1]
+    out = np.zeros(m)
+    for b in range(m):
+        acc = 0.0
+        for i in range(n):
+            px, py = p[b, i, 0], p[b, i, 1]
+            dl2 = 1e9
+            dr2 = 1e9
+            for j in range(nw):
+                dx = px - walls_l[i, j, 0]
+                dy = py - walls_l[i, j, 1]
+                d2 = dx * dx + dy * dy
+                if d2 < dl2:
+                    dl2 = d2
+                dx = px - walls_r[i, j, 0]
+                dy = py - walls_r[i, j, 1]
+                d2 = dx * dx + dy * dy
+                if d2 < dr2:
+                    dr2 = d2
+            k = kappa[b, i]
+            ak = abs(k)
+            sweep = 0.5 * overhang * overhang * ak / (1.0 + half_w * ak)
+            gap_l = wall_gap + (sweep if k < 0.0 else 0.0)
+            gap_r = wall_gap + (sweep if k > 0.0 else 0.0)
+            dl = math.sqrt(dl2)
+            dr = math.sqrt(dr2)
+            if dl < gap_l:
+                e = gap_l - dl
+                acc += e * e
+            if dr < gap_r:
+                e = gap_r - dr
+                acc += e * e
+        out[b] = 400.0 * acc
+    return out
+
+
+def track_turn_in_signal(geo: Dict[str, np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+    """Track centerline unit normal (+left) and corner-entry curvature signal (+left bend ahead, -right bend ahead).
+
+    Peaks on corner approach/turn-in (0.25..1.15 m ahead) and relaxes once deep inside a same-direction bend,
+    encouraging a slightly wider outside-in turn-in for earlier ToF sightline while still clipping a late apex.
+    """
+    mid = geo["mid"]
+    step = geo["lap"] / len(geo["s"])
+    sm = gaussian_filter1d(mid, 0.20 / step, axis=0, mode="wrap")
+    d1 = (np.roll(sm, -1, axis=0) - np.roll(sm, 1, axis=0)) / (2.0 * step)
+    d2 = (np.roll(sm, -1, axis=0) - 2.0 * sm + np.roll(sm, 1, axis=0)) / (step * step)
+    sp = np.hypot(d1[:, 0], d1[:, 1])
+    k_mid = (d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) / np.maximum(sp ** 3, 1e-6)
+
+    t = np.roll(mid, -1, axis=0) - np.roll(mid, 1, axis=0)
+    t /= np.maximum(np.hypot(t[:, 0], t[:, 1])[:, None], 1e-9)
+    n_mid = np.column_stack([-t[:, 1], t[:, 0]])
+
+    shifts = np.arange(int(round(0.25 / step)), int(round(1.15 / step)) + 1)
+    wts = np.exp(-0.5 * ((shifts * step - 0.65) / 0.30) ** 2)
+    wts /= wts.sum()
+    k_ahead = np.zeros_like(k_mid)
+    for sh, w in zip(shifts, wts):
+        k_ahead += w * np.roll(k_mid, -int(sh))
+    same_dir = np.maximum(0.0, np.sign(k_ahead) * k_mid)
+    k_entry = k_ahead / (1.0 + 0.55 * same_dir)
+    return n_mid, k_entry
+
+
+def measure_entry_sightline(geo: Dict[str, np.ndarray], line: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+    """Mean and 25th-percentile unobstructed ToF sightline (m) along track centerline on corner entries."""
+    left, right, mid = geo["left"], geo["right"], geo["mid"]
+    _, k_entry = track_turn_in_signal(geo)
+    n_p = len(mid)
+    step_m = geo["lap"] / n_p
+    xy, pl = line["xy"], line["place"]
+    entry_idx = np.flatnonzero(np.abs(k_entry[pl]) > 0.55)
+    if not len(entry_idx):
+        return None, None
+    tang = np.roll(xy, -1, 0) - np.roll(xy, 1, 0)
+    tang /= np.maximum(np.hypot(*tang.T)[:, None], 1e-9)
+    vis = []
+    for i in entry_idx:
+        p0 = xy[i]
+        h0 = math.atan2(tang[i, 1], tang[i, 0])
+        w_idx = (pl[i] + np.arange(-1, 54)) % n_p
+        w_nxt = (w_idx + 1) % n_p
+        a = np.vstack([left[w_idx], right[w_idx]])
+        b = np.vstack([left[w_nxt], right[w_nxt]])
+        e = b - a
+        best = 0.30
+        for s in range(6, 49):
+            j = (pl[i] + s) % n_p
+            ray = mid[j] - p0
+            if abs(math.remainder(math.atan2(ray[1], ray[0]) - h0, 2.0 * math.pi)) > TOF_FOV_HALF_RAD:
+                break
+            den = ray[0] * e[:, 1] - ray[1] * e[:, 0]
+            ok = np.abs(den) > 1e-9
+            da = a[ok] - p0
+            t = (da[:, 0] * e[ok, 1] - da[:, 1] * e[ok, 0]) / den[ok]
+            u = (da[:, 0] * ray[1] - da[:, 1] * ray[0]) / den[ok]
+            if ((t > 0.01) & (t < 0.99) & (u >= 0.0) & (u <= 1.0)).any():
+                break
+            best = s * step_m
+        vis.append(best)
+    arr = np.array(vis)
+    return float(arr.mean()), float(np.percentile(arr, 25))
 
 
 def lap_geometry(text: str) -> Dict[str, np.ndarray]:
@@ -125,16 +251,18 @@ class LineSolver:
     def __init__(self, geo: Dict[str, Any], pillars: List[Tuple[float, float, float]], a: argparse.Namespace):
         self.a, self.geo, self.pillars = a, geo, pillars
         self.half = 0.5 * np.hypot(*(geo["left"] - geo["right"]).T)
-        # What the car meets along the middle of the track: slope and speed limit
+        # What the car meets along the middle of the track: slope, normal force, speed limit, and upcoming bends
         step = geo["lap"] / len(geo["s"])
         self.lap_slope = (np.roll(geo["rise"], -1) - np.roll(geo["rise"], 1)) / (2.0 * step)
+        self.lap_cos = 1.0 / np.sqrt(1.0 + self.lap_slope ** 2)
         steep_up = self.lap_slope > SLOPE_MIN
         steep_dn = self.lap_slope < -SLOPE_MIN
-        self.lap_vmax = np.where(steep_up, min(a.v_max, cfg.RAMP_SPEED_LIMIT_MPS), a.v_max)
+        self.lap_vmax = np.where(steep_up, min(a.v_max, cfg.RAMP_CLIMB_SPEED_LIMIT_MPS), a.v_max)
         # Keep descent capped at min(ramp, bridge) so the line never accelerates downhill past the crest limit
         self.lap_vmax[steep_dn] = min(a.v_max, cfg.RAMP_SPEED_LIMIT_MPS, cfg.BRIDGE_SPEED_LIMIT_MPS)
         top = geo["rise"].max()
         self.lap_vmax[~steep_up & ~steep_dn & (geo["rise"] > max(0.05, 0.8 * top))] = min(a.v_max, cfg.BRIDGE_SPEED_LIMIT_MPS)
+        self.mid_normal, self.k_entry = track_turn_in_signal(geo)
         self.set_reference(gaussian_filter1d(geo["mid"], 0.22 / STEP_M, axis=0, mode="wrap"))
 
     def set_reference(self, line: np.ndarray) -> None:
@@ -157,15 +285,24 @@ class LineSolver:
             near = np.arange(i - 4, i + 10) % lap_n
             i = int(near[np.argmin(np.hypot(*(self.geo["mid"][near] - self.ref[k]).T))])
             self.place[k] = i
-        self.slope, self.vmax = self.lap_slope[self.place], self.lap_vmax[self.place]
+        self.slope = self.lap_slope[self.place]
+        self.cos_slope = self.lap_cos[self.place]
+        self.vmax = self.lap_vmax[self.place]
+        self.pl_mid = self.geo["mid"][self.place]
+        self.pl_nmid = self.mid_normal[self.place]
+        self.pl_room = np.maximum(0.05, self.half[self.place] - self.a.wall_gap)
+        k_e = self.k_entry[self.place]
+        self.pl_abs_ke = np.abs(k_e)
+        self.pl_sgn_ke = np.sign(k_e)
         near = (self.place[:, None] + np.arange(-9, 10)) % lap_n
-        self.walls = np.concatenate([self.geo["left"][near], self.geo["right"][near]], axis=1)  # [point, wall point, xy]
+        self.walls_l = np.ascontiguousarray(self.geo["left"][near])
+        self.walls_r = np.ascontiguousarray(self.geo["right"][near])
+        self.walls = np.concatenate([self.walls_l, self.walls_r], axis=1)  # [point, wall point, xy]
         self.set_room()
 
     def set_room(self) -> None:
         """How far each point may be shifted right (lo) and left (hi): to the wall along the normal, less the gap.
-        The search goes by these alone. Measuring the distance to the walls for every line costs far more, and does not
-        tell a line that has gone through a wall; it is only used to check the result."""
+        Keeps every line inside the track corridor; wall_clearance_penalty() enforces exact Euclidean wall clearance."""
         a, b = self.walls[:, :-1], self.walls[:, 1:]
         same = np.ones(a.shape[1], dtype=bool)
         same[a.shape[1] // 2] = False  # the piece that would join the left wall to the right one
@@ -193,31 +330,54 @@ class LineSolver:
 
     def speed(self, ds: np.ndarray, kappa: np.ndarray) -> np.ndarray:
         a = self.a
-        k = np.abs(kappa)
-        for shift in (1,):  # the car is longer than one step: the tightest place nearby counts
-            k = np.maximum(k, np.maximum(np.roll(np.abs(kappa), shift, -1), np.roll(np.abs(kappa), -shift, -1)))
-        v = np.minimum(self.vmax, np.sqrt(a.lat_accel / np.maximum(k, 1e-3)))
-        g_slope = G * self.slope / np.sqrt(1.0 + self.slope ** 2)
-        speed_limits(v, k, ds, g_slope, a.lat_accel, a.brake, a.accel)
+        ak = np.abs(kappa)
+        k = ak.copy()
+        for shift in (1, 2):  # car length is ~0.20 m (+-2 steps): the tightest place it spans counts
+            k = np.maximum(k, np.maximum(np.roll(ak, shift, -1), np.roll(ak, -shift, -1)))
+        lat_local = a.lat_accel * self.cos_slope
+        v = np.minimum(self.vmax, np.sqrt(lat_local / np.maximum(k, 1e-3)))
+        g_slope = G * self.slope * self.cos_slope
+        speed_limits(v, k, ds, g_slope, self.cos_slope, a.lat_accel, a.brake, a.accel)
         return v
 
     def lap_time(self, ds: np.ndarray, v: np.ndarray) -> np.ndarray:
         return (2.0 * ds / (v + np.roll(v, -1, -1))).sum(-1)
 
+    def turn_in_cost(self, p: np.ndarray, ds: np.ndarray) -> np.ndarray:
+        """Softly prefers a wider outside-in turn-in before curves so front ToFs see behind the bend earlier."""
+        if self.a.turn_in <= 0.0:
+            return np.zeros(p.shape[0])
+        u_lat = ((p - self.pl_mid) * self.pl_nmid).sum(-1) / self.pl_room
+        w_k = np.maximum(0.0, self.pl_abs_ke - 0.35)
+        inside = np.maximum(0.0, self.pl_sgn_ke * u_lat + self.a.turn_in_outer)
+        return self.a.turn_in * (w_k * inside * inside * ds).sum(-1)
+
     def cost(self, ctrl: np.ndarray, sides: Tuple[float, ...]) -> np.ndarray:
         off = ctrl @ self.basis.T
         p, ds, kappa = self.path(off)
-        t = self.lap_time(ds, self.speed(ds, kappa))
-        return t + self.a.smooth * ((np.roll(kappa, -1, -1) - kappa) ** 2 / ds).sum(-1) + self.penalty(p, kappa, sides)
+        v = self.speed(ds, kappa)
+        t = self.lap_time(ds, v)
+        # Speed-weighted steering-rate smoothness: integral of (L_eff * v * dk/ds)^2 * dt
+        lever = cfg.LINE_WHEELBASE_M + cfg.LINE_UNDERSTEER * v * v
+        dk = np.roll(kappa, -1, -1) - kappa
+        smooth = self.a.smooth * (lever * lever * v * (dk * dk) / np.maximum(ds, 1e-4)).sum(-1)
+        return t + smooth + self.turn_in_cost(p, ds) + self.penalty(p, ds, kappa, v, sides)
 
-    def penalty(self, p: np.ndarray, kappa: np.ndarray, sides: Tuple[float, ...]) -> np.ndarray:
-        """Too close to walls and pillars, or tighter than the car can turn."""
+    def penalty(self, p: np.ndarray, ds: np.ndarray, kappa: np.ndarray, v: np.ndarray,
+                sides: Tuple[float, ...]) -> np.ndarray:
+        """Too close to walls and pillars, or tighter than the car can cleanly steer."""
         off = ((p - self.ref) * self.normal).sum(-1)
         c = 400.0 * (np.maximum(0.0, off - self.hi) ** 2 + np.maximum(0.0, self.lo - off) ** 2).sum(-1)
-        c = c + 0.5 * (np.maximum(0.0, np.abs(kappa) - 1.0 / self.a.min_radius) ** 2).mean(-1)
+        c = c + wall_clearance_penalty(p, kappa, self.walls_l, self.walls_r, self.a.wall_gap,
+                                       HULL_HALF_WIDTH_M, HULL_FRONT_OVERHANG_M)
+        lever = cfg.LINE_WHEELBASE_M + cfg.LINE_UNDERSTEER * v * v
+        k_lim = np.minimum(1.0 / self.a.min_radius, math.tan(STEER_HEADROOM_FRAC * cfg.MAX_STEERING_RAD) / lever)
+        c = c + 25.0 * (np.maximum(0.0, np.abs(kappa) - k_lim) ** 2 * ds).sum(-1)
+        lap_n = len(self.geo["s"])
         for (x, y, r), side in zip(self.pillars, sides):
-            i = int(np.argmin(np.hypot(*(self.geo["mid"] - (x, y)).T)))
-            k = int(np.argmin(np.abs(self.place - i)))  # beside the pillar, on its own level
+            i = int(np.argmin(np.hypot(*(self.geo["mid"] - (x, y)).T) + 100.0 * (self.geo["rise"] > 0.03)))
+            d_pl = np.abs(self.place - i)
+            k = int(np.argmin(np.minimum(d_pl, lap_n - d_pl)))  # beside the pillar, on its own level
             near = np.arange(k - 12, k + 13) % self.n
             d = np.hypot(p[..., near, 0] - x, p[..., near, 1] - y)
             c = c + 400.0 * (np.maximum(0.0, r + self.a.pillar_gap - d) ** 2).sum(-1)
@@ -240,7 +400,9 @@ class LineSolver:
         def value(c: np.ndarray) -> np.ndarray:
             off = c @ self.basis.T
             p, ds, kappa = self.path(off)
-            return ds.sum(-1) + bend_weight * (kappa ** 2 * ds).sum(-1) + self.penalty(p, kappa, sides)
+            v_nom = np.full_like(kappa, 1.8)
+            return (ds.sum(-1) + bend_weight * (kappa ** 2 * ds).sum(-1) + 2.0 * self.turn_in_cost(p, ds)
+                    + self.penalty(p, ds, kappa, v_nom, sides))
 
         def value_and_slope(c: np.ndarray) -> Tuple[float, np.ndarray]:
             f = value(np.vstack([c, c + eps * np.eye(self.m), c - eps * np.eye(self.m)]))
@@ -263,7 +425,7 @@ class LineSolver:
         # Neighbouring points move together at first: single ones only make kinks
         gap = np.abs(np.arange(n)[:, None] - np.arange(n))
         cov = np.exp(-0.5 * (np.minimum(gap, n - gap) / 1.2) ** 2) + 1e-3 * np.eye(n)
-        sigma, pc, ps = 0.03, np.zeros(n), np.zeros(n)
+        sigma, pc, ps = 0.04, np.zeros(n), np.zeros(n)
         best, best_f = x.copy(), float(self.cost(x[None], sides)[0])
         for _ in range(self.a.rounds):
             val, vec = np.linalg.eigh(0.5 * (cov + cov.T))
@@ -307,7 +469,7 @@ def open_sides(geo: Dict[str, Any], obstacle: List[Circle], a: argparse.Namespac
     mid = geo["mid"]
     room = {1.0: math.inf, -1.0: math.inf}
     for x, y, r in obstacle:
-        i = int(np.argmin(np.hypot(*(mid - (x, y)).T)))
+        i = int(np.argmin(np.hypot(*(mid - (x, y)).T) + 100.0 * (geo["rise"] > 0.03)))
         along = mid[(i + 2) % len(mid)] - mid[i - 2]
         along = along / np.hypot(*along)
         off = along[0] * (y - mid[i, 1]) - along[1] * (x - mid[i, 0])  # obstacle left of the middle: positive
@@ -393,8 +555,12 @@ def main() -> int:
     ap.add_argument("--accel", type=float, default=6.0, help="m/s2")
     ap.add_argument("--brake", type=float, default=4.8, help="m/s2")
     ap.add_argument("--v-max", type=float, default=cfg.V_MAX_CRUISE)
-    ap.add_argument("--min-radius", type=float, default=0.25, help="tightest turn, m")
-    ap.add_argument("--smooth", type=float, default=2e-5, help="weight against fast changes of curvature")
+    ap.add_argument("--min-radius", type=float, default=0.30, help="tightest turn, m")
+    ap.add_argument("--smooth", type=float, default=2e-3, help="weight against fast steering-rate changes")
+    ap.add_argument("--turn-in", type=float, default=0.16,
+                    help="weight for wider outside-in corner turn-in (earlier ToF sightline behind bends; 0 = off)")
+    ap.add_argument("--turn-in-outer", type=float, default=0.55,
+                    help="how far toward the outside lane (0=center, 1=outer wall gap) turn-in prefers before a curve")
     ap.add_argument("--population", type=int, default=48)
     ap.add_argument("--rounds", type=int, default=250)
     ap.add_argument("--renew", type=int, default=3, help="times the search starts again from its best line")
@@ -410,18 +576,27 @@ def main() -> int:
     name = os.path.splitext(os.path.basename(args.world))[0]
     start = [sx, sy, round(math.remainder(heading, 2 * math.pi), 5)]  # yaw: driving direction, x axis = 0
     line = best_line(geo, groups, args)
-    clear = min([float(np.hypot(line["xy"][:, 0] - x, line["xy"][:, 1] - y).min()) - r for x, y, r in pillars], default=None)
+    on_floor = geo["rise"][line["place"]] < 0.08
+    floor_xy = line["xy"][on_floor] if on_floor.any() else line["xy"]
+    clear = min([float(np.hypot(floor_xy[:, 0] - x, floor_xy[:, 1] - y).min()) - r for x, y, r in pillars], default=None)
     print(f"Searched in {time.time() - began:.0f} s. Middle of the car stays {line['wall'].min():.2f} m from the walls"
           + (f", {clear:.2f} m from the obstacles" if clear is not None else ""))
-    tight = 1 / np.abs(line["kappa"]).max()
-    if line["outside"] or line["wall"].min() < 0.5 * args.wall_gap or tight < 0.6 * args.min_radius:
+    tight = 1 / max(float(np.abs(line["kappa"]).max()), 1e-6)
+    bad_pillar = clear is not None and clear < HULL_HALF_WIDTH_M
+    if line["outside"] or line["wall"].min() < 0.5 * args.wall_gap or tight < 0.6 * args.min_radius or bad_pillar:
         print(f"BAD LINE: {line['outside']} points outside the track, nearest wall {line['wall'].min():.2f} m, "
-              f"tightest radius {tight:.2f} m. No map written.")
+              f"tightest radius {tight:.2f} m"
+              + (f", nearest obstacle {clear:.2f} m" if clear is not None else "") + ". No map written.")
         if args.picture:
             draw(args.picture, geo, line, pillars, start, f"{name}: BAD LINE")
         return 1
+    lever = cfg.LINE_WHEELBASE_M + cfg.LINE_UNDERSTEER * line["v"] ** 2
+    max_steer_deg = float(np.degrees(np.arctan(np.abs(line["kappa"]) * lever)).max())
+    vis_mean, vis_p25 = measure_entry_sightline(geo, line)
+    vis_txt = f", entry sightline {vis_mean:.2f} m (p25 {vis_p25:.2f} m)" if vis_mean is not None else ""
     print(f"Rounded middle of the track: {middle['time']:.2f} s. Line: {line['time']:.2f} s, "
-          f"speed {line['v'].min():.2f}-{line['v'].max():.2f} m/s, tightest radius {1 / np.abs(line['kappa']).max():.2f} m")
+          f"speed {line['v'].min():.2f}-{line['v'].max():.2f} m/s, tightest radius {tight:.2f} m, "
+          f"max steer {max_steer_deg:.1f} deg{vis_txt}")
 
     out = args.out or os.path.join(DATA_DIR, f"{name}_map.json")
     data = {

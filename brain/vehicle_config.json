@@ -57,11 +57,12 @@
   },
   "ramp": {
     "speed_limit_mps": 2.5,
-    "bridge_speed_limit_mps": 2.2,
-    "enter_pitch_deg": 6.0,
-    "enter_tilt_deg": 7.0,
-    "exit_pitch_deg": 4.0,
-    "exit_tilt_deg": 5.0,
-    "hold_time_s": 0.30
+    "climb_speed_limit_mps": 3.0,
+    "bridge_speed_limit_mps": 2.5,
+    "enter_pitch_deg": 6.5,
+    "enter_tilt_deg": 12.0,
+    "exit_pitch_deg": 4.5,
+    "exit_tilt_deg": 9.0,
+    "hold_time_s": 0.24
   }
 }

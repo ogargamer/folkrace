@@ -21,7 +21,7 @@ Frame: +X right, +Y forward, yaw counter-clockwise (as PoseTracker). Parameters:
 import json
 import math
 from collections import deque
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -107,10 +107,15 @@ def line_params(genes: Dict[str, float]) -> np.ndarray:
 
 
 class KnownTrack:
-    def __init__(self, path: str, position: str = "matched"):
-        """position: "matched" = found with the sensors, "true" = `true_pose` is set from outside (Webots only)."""
-        with open(path, encoding="utf-8") as f:
-            d = json.load(f)
+    def __init__(self, path: Any, position: str = "matched"):
+        """path: JSON file path or already-loaded track map dict.
+        position: "matched" = found with the sensors, "true" = `true_pose` is set from outside (Webots only)."""
+        if isinstance(path, dict):
+            d = path
+        else:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+        self.raw_data = d
         places, line = np.array(d["places"]), np.array(d["line"])
         self.n = len(places)
         self.mid, self.left, self.right = places[:, :2], places[:, 3:5], places[:, 5:7]
@@ -350,6 +355,10 @@ class KnownTrack:
         if not self.good:
             return None
         return _wrap(float(self.state[2]) - self._heading_list[self.place])
+
+    def off_map_zone_mask(self) -> int:
+        """16-bit mask of zones shorter than the known map walls (0xFFFF when not localized)."""
+        return self._short_bits if self.good else 0xFFFF
 
     def _unknown_mask(self) -> int:
         sb = self._short_bits

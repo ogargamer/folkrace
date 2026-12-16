@@ -233,6 +233,8 @@ def _reset_brain_idle(brain: AutonomousBrain) -> None:
     brain.cached_target_speed = 0.0
     brain.cached_target_steer = 0.0
     brain._vel_stall_timer = 0.0
+    if hasattr(brain, "_close_stall_timer"):
+        brain._close_stall_timer = 0.0
     brain.recovery_manager.reset()
     brain.watchdog.reset(seed_pose=(0.0, 0.0, 0.0))
     brain.pose_tracker.reset()
@@ -245,6 +247,7 @@ def _replay_recorded_code(
     snapshot: str,
     v_div_thresh_mps: float,
     steer_div_thresh_deg: float,
+    track_map_path: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Replays in a child process that imports brain/ from the recorded snapshot. None if that fails."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -254,10 +257,13 @@ def _replay_recorded_code(
         summary_path = os.path.join(tmp, "summary.json")
         env = dict(os.environ, FOLKRACE_BRAIN_ROOT=tmp, FOLKRACE_CODE_LABEL=f"snapshot {snapshot}",
                    PYTHONIOENCODING="utf-8")
+        cmd = [sys.executable, str(TOOLS_DIR / "reconstruct_flight.py"), flog_path, "--out", output_db_path,
+               "--v-thresh", str(v_div_thresh_mps), "--steer-thresh", str(steer_div_thresh_deg),
+               "--summary-file", summary_path]
+        if track_map_path:
+            cmd.extend(["--track-map", track_map_path])
         res = subprocess.run(
-            [sys.executable, str(TOOLS_DIR / "reconstruct_flight.py"), flog_path, "--out", output_db_path,
-             "--v-thresh", str(v_div_thresh_mps), "--steer-thresh", str(steer_div_thresh_deg),
-             "--summary-file", summary_path],
+            cmd,
             env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         if res.returncode != 0 or not os.path.exists(summary_path):
@@ -274,6 +280,7 @@ def reconstruct_flog_to_db(
     steer_div_thresh_deg: float = 0.5,
     batch_size: int = 250,
     current_code: bool = False,
+    track_map_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Replays a .flog recording through AutonomousBrain and writes a full v2 SQLite .db.
@@ -300,7 +307,8 @@ def reconstruct_flog_to_db(
     if not code_label:
         if snapshot and not current_code:
             summary = _replay_recorded_code(flog_path, output_db_path, snapshot,
-                                            v_div_thresh_mps, steer_div_thresh_deg)
+                                            v_div_thresh_mps, steer_div_thresh_deg,
+                                            track_map_path=track_map_path)
             if summary is not None:
                 return summary
         code_label = "current code" if not snapshot else f"current code, not recorded snapshot {snapshot}"
@@ -323,31 +331,27 @@ def reconstruct_flog_to_db(
         recorded_genes = dict(recorded_genes)
         recorded_genes.setdefault("use_path_scout", config_payload["planner_config"].get("USE_PATH_SCOUT", 0))
     brain = AutonomousBrain(genes=recorded_genes if recorded_genes else None)
-    track_map = meta.get("track_map")
-    if isinstance(track_map, dict) and track_map.get("places") and hasattr(brain, "use_known_track"):
-        tmp_map_path = None
-        try:
-            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
-                json.dump(track_map, tf)
-                tmp_map_path = tf.name
-            brain.use_known_track(tmp_map_path, position="matched")
-            if getattr(brain, "known_track", None) is not None:
-                brain.known_track.search_while_driving = False
-        finally:
-            if tmp_map_path and os.path.exists(tmp_map_path):
-                os.remove(tmp_map_path)
     brain.reset((0.0, 0.0, 0.0))
     brain_state = meta.get("brain_state") or {}
     track_state = brain_state.get("track_flow")
     if track_state and getattr(brain, "track_flow", None) is not None:
         restore_state(brain.track_flow, track_state)  # map learned in earlier runs of the same service
-    kt_state = brain_state.get("known_track")
-    if kt_state and getattr(brain, "known_track", None) is not None:
-        restore_state(brain.known_track, kt_state)
-        for _arr_attr in ("state", "P", "cov"):
-            _val = getattr(brain.known_track, _arr_attr, None)
-            if isinstance(_val, list):
-                setattr(brain.known_track, _arr_attr, np.array(_val, dtype=np.float64))
+    track_map_src = track_map_path if track_map_path else meta.get("track_map")
+    if track_map_src and hasattr(brain, "use_known_track"):
+        try:
+            brain.use_known_track(track_map_src, position="matched")
+            kt = getattr(brain, "known_track", None)
+            if kt is not None:
+                kt.search_while_driving = False
+                kt_state = brain_state.get("known_track")
+                if isinstance(kt_state, dict):
+                    restore_state(kt, kt_state)
+                    for _arr_attr in ("state", "P", "cov"):
+                        _val = getattr(kt, _arr_attr, None)
+                        if isinstance(_val, list):
+                            setattr(kt, _arr_attr, np.array(_val, dtype=np.float64))
+        except Exception as e:
+            print(f"[flog] Could not load recorded track_map: {e!r}", file=sys.stderr)
 
     conn = _create_v2_db(output_db_path, session_id, created_at, start_ts, git_commit, config_json)
     cur = conn.cursor()
@@ -750,6 +754,7 @@ def main() -> None:
     parser.add_argument("--steer-thresh", type=float, default=0.5, help="Steering divergence threshold (deg)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     parser.add_argument("--current-code", action="store_true", help="Replay today's brain/, not the recorded snapshot")
+    parser.add_argument("--track-map", default=None, help="Optional track_map.json for legacy .flog files without embedded map")
     parser.add_argument("--summary-file", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -759,6 +764,7 @@ def main() -> None:
         v_div_thresh_mps=args.v_thresh,
         steer_div_thresh_deg=args.steer_thresh,
         current_code=args.current_code,
+        track_map_path=args.track_map,
     )
 
     if args.summary_file:

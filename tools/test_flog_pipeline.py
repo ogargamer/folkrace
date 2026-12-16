@@ -1296,6 +1296,113 @@ def test_mcu_400hz_end_to_end(tmp_dir: Path):
     print(f"  -> PASSED ({expected_ticks} ticks @ {m4['effective_hz']} Hz, measured lag={m4['lag_driver_to_gyro_ms']} ms)")
 
 
+def test_track_map_header_replay_and_estop_arming_diagnostics(tmp_dir: Path):
+    print("\n[Test 10] Embedded track_map header replay & armed-state ESTOP_LATCHED diagnostics...")
+    from test_known_track import ring as make_ring_map
+    map_path = tmp_dir / "ring_map.json"
+    make_ring_map(str(map_path))
+    with open(map_path, "r", encoding="utf-8") as fp:
+        map_dict = json.load(fp)
+
+    # 1. Record a short run with embedded track_map + known_track pre-start state and verify 0 replay divergence
+    brain = AutonomousBrain()
+    brain.reset((0.0, 0.0, 0.0))
+    brain.use_known_track(map_dict)
+    kt = brain.known_track
+    kt.search_while_driving = False
+    # Seed localized state at start place (like wait_at_start() on Pi)
+    kt.state[:3] = [kt.start[0], kt.start[1], kt.start[2]]
+    kt.place = kt._nearest_place(kt.start[0], kt.start[1], 0, kt.n // 2)
+    kt.i_line = kt._line_near_place()
+    kt.fit = 0.99
+    kt.located = True
+    kt.good = True
+
+    kt_header_state = {
+        "state": kt.state.tolist(),
+        "cov": kt.cov.tolist(),
+        "place": int(kt.place),
+        "i_line": int(kt.i_line),
+        "fit": float(kt.fit),
+        "located": True,
+        "good": True,
+        "searches": 1,
+        "strikes": 0,
+        "turned": 0.0,
+        "at_limit": 0,
+    }
+    logger = BinaryFlightLogger(output_dir=str(tmp_dir / "track_map_flog"), target_hz=60.0)
+    logger.start()
+    logger.rotate_session({"track_map": map_dict, "brain_state": {"known_track": kt_header_state}})
+
+    flags = (
+        FlogFlag.IMU_ONLINE
+        | FlogFlag.STM32_FRONT
+        | FlogFlag.STM32_REAR
+        | FlogFlag.MCU_MAIN_CONNECTED
+        | FlogFlag.MCU_TOF_CONNECTED
+        | FlogFlag.PLANNER_RUNNING
+        | FlogFlag.BRAIN_STEPPED
+        | FlogFlag.TOF_FRONT_OK
+    )
+    dt = 1.0 / 60.0
+    tofs = [1.5] * 16
+    for i in range(15):
+        v_cur = 0.0 if i < 2 else 1.2
+        v_cmd, steer_rad, _ = brain.step(
+            tof_readings=tofs, v_est=v_cur, steer_actual_rad=0.0, gyro_z_rad_s=0.0,
+            dt=dt, sim_time_s=i * dt, full_telemetry=False,
+        )
+        # Frame 0..1 pre-arming estop_latched (should NOT trigger CRITICAL ESTOP_LATCHED)
+        st_bits = FlogStatus.ESTOP_LATCHED if i < 2 else 0
+        logger.record_frame_bytes(pack_flog_frame(
+            step_counter=i + 1, ts_offset_s=i * dt, sim_time=i * dt, dt=dt,
+            tof_ranges_m=tofs, v_est=v_cur, steer_actual_deg=0.0,
+            flags=flags, v_cmd=v_cmd, v_tgt=v_cmd, steer_cmd_deg=math.degrees(steer_rad),
+            status_bits=st_bits,
+        ))
+    logger.stop()
+
+    db_ok = tmp_dir / "track_map_ok.db"
+    summary = reconstruct_flog_to_db(logger.flog_path, str(db_ok), current_code=True)
+    assert summary["diverged_frames_count"] == 0, f"Expected 0 divergences with embedded track_map, got {summary}"
+    diags_ok = {d["code"]: d for d in FlightSession(db_ok).run_diagnostics()}
+    assert "ESTOP_LATCHED" not in diags_ok and "NEVER_ARMED" not in diags_ok, (
+        f"Pre-arming estop_latched must not fire diagnostics: {diags_ok}"
+    )
+
+    # 2. Mid-run estop_latched AFTER arming MUST still flag CRITICAL ESTOP_LATCHED
+    logger_mid = BinaryFlightLogger(output_dir=str(tmp_dir / "estop_mid"), target_hz=60.0)
+    logger_mid.start()
+    for i in range(6):
+        st_bits = FlogStatus.ESTOP_LATCHED if i >= 4 else 0
+        logger_mid.record_frame_bytes(pack_flog_frame(
+            step_counter=i + 1, ts_offset_s=i * dt, sim_time=i * dt, dt=dt,
+            tof_ranges_m=tofs, v_est=1.2 if i < 4 else 0.0, flags=flags, status_bits=st_bits,
+        ))
+    logger_mid.stop()
+    db_mid = tmp_dir / "estop_mid.db"
+    reconstruct_flog_to_db(logger_mid.flog_path, str(db_mid), current_code=True)
+    diags_mid = {d["code"]: d for d in FlightSession(db_mid).run_diagnostics()}
+    assert "ESTOP_LATCHED" in diags_mid and diags_mid["ESTOP_LATCHED"]["severity"] == "CRITICAL", diags_mid
+
+    # 3. Permanently latched session (never armed) emits WARN NEVER_ARMED, not CRITICAL ESTOP_LATCHED
+    logger_never = BinaryFlightLogger(output_dir=str(tmp_dir / "estop_never"), target_hz=60.0)
+    logger_never.start()
+    for i in range(5):
+        logger_never.record_frame_bytes(pack_flog_frame(
+            step_counter=i + 1, ts_offset_s=i * dt, sim_time=i * dt, dt=dt,
+            tof_ranges_m=tofs, v_est=0.0, flags=flags, status_bits=FlogStatus.ESTOP_LATCHED,
+        ))
+    logger_never.stop()
+    db_never = tmp_dir / "estop_never.db"
+    reconstruct_flog_to_db(logger_never.flog_path, str(db_never), current_code=True)
+    diags_never = {d["code"]: d for d in FlightSession(db_never).run_diagnostics()}
+    assert "NEVER_ARMED" in diags_never and diags_never["NEVER_ARMED"]["severity"] == "WARN", diags_never
+    assert "ESTOP_LATCHED" not in diags_never, diags_never
+    print("  -> PASSED")
+
+
 def main():
     if SCRATCH_DIR.exists():
         shutil.rmtree(SCRATCH_DIR, ignore_errors=True)
@@ -1312,6 +1419,7 @@ def main():
         test_full_reconstruction_and_flight_analyzer(SCRATCH_DIR)
         test_uart_bridge_skips_compensator_on_planner_path()
         test_debug_server_hud_presence_and_flog_sessions(SCRATCH_DIR)
+        test_track_map_header_replay_and_estop_arming_diagnostics(SCRATCH_DIR)
         benchmark_core1_logging_overhead(SCRATCH_DIR)
         test_mcu_400hz_end_to_end(SCRATCH_DIR)
         print("\nALL FLOG PIPELINE TESTS & BENCHMARKS PASSED!")

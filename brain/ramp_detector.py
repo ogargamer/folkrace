@@ -12,12 +12,13 @@
 """
 
 import math
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 try:
     from .planner_config import (
         ENABLE_RAMP_DETECTION,
         RAMP_SPEED_LIMIT_MPS,
+        RAMP_CLIMB_SPEED_LIMIT_MPS,
         RAMP_ENTER_PITCH_DEG,
         RAMP_ENTER_TILT_DEG,
         RAMP_EXIT_PITCH_DEG,
@@ -26,12 +27,14 @@ try:
         BRIDGE_SPEED_LIMIT_MPS,
         BRIDGE_MAX_TIME_S,
         BRIDGE_MIN_CLIMB_S,
+        BRIDGE_MIN_CLIMB_PITCH_DEG,
         BRIDGE_REARM_S,
     )
 except ImportError:
     from planner_config import (
         ENABLE_RAMP_DETECTION,
         RAMP_SPEED_LIMIT_MPS,
+        RAMP_CLIMB_SPEED_LIMIT_MPS,
         RAMP_ENTER_PITCH_DEG,
         RAMP_ENTER_TILT_DEG,
         RAMP_EXIT_PITCH_DEG,
@@ -40,6 +43,7 @@ except ImportError:
         BRIDGE_SPEED_LIMIT_MPS,
         BRIDGE_MAX_TIME_S,
         BRIDGE_MIN_CLIMB_S,
+        BRIDGE_MIN_CLIMB_PITCH_DEG,
         BRIDGE_REARM_S,
     )
 
@@ -63,9 +67,16 @@ class RampDetector:
         filter_alpha: float = 0.25,
         bridge_speed_limit_mps: float = BRIDGE_SPEED_LIMIT_MPS,
         bridge_max_time_s: float = BRIDGE_MAX_TIME_S,
+        climb_speed_limit_mps: Optional[float] = None,
     ):
         self.enabled = enabled
         self.speed_limit_mps = speed_limit_mps
+        if climb_speed_limit_mps is not None:
+            self.climb_speed_limit_mps = float(climb_speed_limit_mps)
+        elif speed_limit_mps == RAMP_SPEED_LIMIT_MPS:
+            self.climb_speed_limit_mps = float(RAMP_CLIMB_SPEED_LIMIT_MPS)
+        else:
+            self.climb_speed_limit_mps = float(speed_limit_mps)
         self.enter_pitch_deg = enter_pitch_deg
         self.enter_tilt_deg = enter_tilt_deg
         self.exit_pitch_deg = exit_pitch_deg
@@ -102,7 +113,8 @@ class RampDetector:
                 self._climb_sign = 0
 
         sign = 1 if pitch_deg > 0.0 else -1
-        if abs(pitch_deg) >= self.enter_pitch_deg:
+        climb_thresh = max(self.enter_pitch_deg, BRIDGE_MIN_CLIMB_PITCH_DEG)
+        if abs(pitch_deg) >= climb_thresh:
             if sign != self._incline_sign:
                 self._incline_sign = sign
                 self._incline_s = 0.0
@@ -180,12 +192,21 @@ class RampDetector:
             else:
                 self.is_on_ramp = False
 
-        self._update_bridge(math.degrees(self.filtered_pitch), dt)
+        filtered_pitch_deg = math.degrees(self.filtered_pitch)
+        self._update_bridge(filtered_pitch_deg, dt)
         on_bridge = self.bridge_timer > 0.0
+
+        if on_bridge:
+            active_limit = self.bridge_speed_limit_mps
+        else:
+            pitch_sign = 1 if filtered_pitch_deg > 0.0 else (-1 if filtered_pitch_deg < 0.0 else 0)
+            is_descent = (self._climb_sign != 0) and (pitch_sign == -self._climb_sign)
+            is_climb = (not is_descent) and (pitch_deg >= self.exit_pitch_deg)
+            active_limit = self.climb_speed_limit_mps if is_climb else self.speed_limit_mps
 
         return {
             "is_on_ramp": self.is_on_ramp or on_bridge,
-            "speed_limit": self.bridge_speed_limit_mps if on_bridge else self.speed_limit_mps,
+            "speed_limit": active_limit,
             "pitch_deg": round(pitch_deg, 2),
             "roll_deg": round(roll_deg, 2),
             "tilt_deg": round(tilt_deg, 2),
