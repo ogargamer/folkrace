@@ -109,6 +109,25 @@ class MovingThingCase(unittest.TestCase):
         self.assertGreater(test_opp._moves_s, 0.0, "Closer known wall ray hid moving opponent behind it")
         self.assertTrue(test_opp.brake_instead(0.55, DT))
 
+    def test_ignores_side_wall_grazes_and_ramp_pitch(self) -> None:
+        """Close side-zone hits (6,7,14,15) during turns and steep ramp pitch returns must not trigger MovingThingTest."""
+        test_side = MovingThingTest()
+        for k in range(30):
+            r = [2.4] * 16
+            # Simulate a close side wall on side-looking zones that varies as the car turns
+            r[7] = 0.14 + 0.04 * math.sin(0.5 * k)
+            r[15] = 0.15 + 0.04 * math.cos(0.5 * k)
+            yaw = 0.05 * k
+            test_side.update(r, (0.0, k * 2.0 * DT, yaw), DT)
+            self.assertEqual(test_side._moves_s, 0.0, f"Side-zone wall graze triggered MovingThingTest at k={k}")
+
+        test_ramp = MovingThingTest()
+        for k in range(30):
+            r = [2.4] * 16
+            r[1] = r[9] = 0.45 + 0.08 * (k % 3)
+            test_ramp.update(r, (0.0, k * 2.0 * DT, 0.0), DT, pitch_rad=math.radians(12.0))
+            self.assertEqual(test_ramp._moves_s, 0.0, f"Steep ramp pitch triggered MovingThingTest at k={k}")
+
 
 class LapRobotCase(unittest.TestCase):
     def test_speed_and_memory(self) -> None:

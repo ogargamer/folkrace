@@ -35,6 +35,9 @@ Pose = Tuple[float, float, float]
 # Per zone: sensor x, y, beam direction x, y and bearing (0 = ahead, + = right)
 _ZONES = tuple((r[1], r[2], math.cos(r[3]), math.sin(r[3]), math.atan2(math.cos(r[3]), math.sin(r[3]))) for r in FRONT_TOF_SENSOR_RIG)
 _SENSOR_Y = _ZONES[0][1]
+_MOVING_MIN_DY = 0.85  # straight-ahead zones only (|bearing| <= ~28 deg); covers |x| < 0.16m without side-wall corners
+_MOVING_MAX_BEARING_RAD = math.radians(45.0)  # look-back FOV guard so out-of-view spots never mismatch
+_MOVING_CONFIRM_FRAMES = 2  # consecutive positive frames required so 1-frame ToF blips never latch
 
 # Confirmation gates for LapRobot: prevent 1-frame blips, wall grazes, and stationary corners from latching
 _LAP_CONFIRM_HITS = 5
@@ -56,10 +59,19 @@ class MovingThingTest:
         self._frames.clear()
         self._moves_s = 0.0   # the last proof holds this much longer
         self._braked_s = 0.0  # how long reversing has been put off lately
+        self._confirm_streak = 0
 
-    def update(self, ranges: Sequence[float], pose: Pose, dt: float, known_track: Optional[KnownTrack] = None) -> None:
+    def update(
+        self,
+        ranges: Sequence[float],
+        pose: Pose,
+        dt: float,
+        known_track: Optional[KnownTrack] = None,
+        pitch_rad: float = 0.0,
+    ) -> None:
         """One ToF frame (0 = no return) and the pose it was measured at.
-        When a localized KnownTrack is provided, wall-explained rays are masked out before selecting the nearest spot."""
+        When a localized KnownTrack is provided, wall-explained rays are masked out before selecting the nearest spot.
+        Steep slopes (|pitch_rad| > OPP_MAX_PITCH_RAD) are skipped because ramp/bridge returns are not flat walls."""
         frames = self._frames
         if frames:
             lp = frames[-1][0]
@@ -72,9 +84,16 @@ class MovingThingTest:
         self._moves_s = ms if ms > 0.0 else 0.0
         bs = self._braked_s - cfg.MOVING_FORGET * dt
         self._braked_s = bs if bs > 0.0 else 0.0
+        if abs(pitch_rad) > cfg.OPP_MAX_PITCH_RAD:
+            self._confirm_streak = 0
+            return
         zone_mask = known_track.off_map_zone_mask() if (known_track is not None and known_track.good) else None
         if len(frames) == frames.maxlen and self._has_moved(zone_mask):
-            self._moves_s = cfg.MOVING_HOLD_S
+            self._confirm_streak += 1
+            if self._confirm_streak >= _MOVING_CONFIRM_FRAMES:
+                self._moves_s = cfg.MOVING_HOLD_S
+        else:
+            self._confirm_streak = 0
 
     def _has_moved(self, zone_mask: Optional[int] = None) -> bool:
         frames = self._frames
@@ -87,6 +106,8 @@ class MovingThingTest:
         spot_y = 1e9
         found_spot = False
         for z, ((x0, y0, dx, dy, _), r) in enumerate(zip(zones, ranges)):
+            if dy < _MOVING_MIN_DY:
+                continue
             if zone_mask is not None and not (zone_mask & (1 << z)):
                 continue
             if min_r < r < max_r:
@@ -114,7 +135,11 @@ class MovingThingTest:
             ddy = wy - qy
             x = c * ddx + s * ddy
             y = -s * ddx + c * ddy - sensor_y
+            if y <= 0.0:
+                continue
             bearing = math.atan2(x, y)
+            if abs(bearing) > _MOVING_MAX_BEARING_RAD:
+                continue
             dist = math.hypot(x, y)
             best_r = 1e9
             for (_, _, _, _, b), r in zip(zones, old):

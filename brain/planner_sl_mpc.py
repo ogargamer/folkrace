@@ -909,12 +909,12 @@ class CppCurvilinearSLMPC:
                 elapsed_prior_ms = (time.perf_counter() - t_frame_start) * 1000.0
                 target_deadline_ms = min(float(frame_budget_ms), 13.2)
                 budget_for_prim_ms = target_deadline_ms - elapsed_prior_ms - 0.5  # Reserve 0.5ms for shield
-                if budget_for_prim_ms >= 8.0:
+                if budget_for_prim_ms >= 3.0:
                     max_iter_prim = self.mpc_max_iter
-                elif budget_for_prim_ms >= 4.5:
-                    max_iter_prim = min(10, self.mpc_max_iter)
+                elif budget_for_prim_ms >= 1.6:
+                    max_iter_prim = min(15, self.mpc_max_iter)
                 else:
-                    max_iter_prim = 6
+                    max_iter_prim = 8
             else:
                 max_iter_prim = self.mpc_max_iter
             _lib.sl_mpc_set_max_iter(self._handle, max_iter_prim)
@@ -991,13 +991,13 @@ class CppCurvilinearSLMPC:
                 budget_remaining_ms = target_deadline_ms - elapsed_so_far_ms
 
                 # Hard budget allocation (calibrated to ARM64 Cortex-A72 execution profile):
-                # - High budget (10 iters): ONLY IF budget_remaining >= 6.5 ms
-                # - Single iter (1 iter, ~1.2 ms + 0.5 ms shield): IF budget_remaining >= 4.8 ms
-                # - Under 4.8 ms: HARD SKIP challenger to guarantee worst-case frame strictly < 16.6 ms!
-                if budget_remaining_ms >= 6.5:
+                # - High budget (10 iters): when budget_remaining >= 3.5 ms
+                # - Single iter (1 iter, ~0.5 ms + 0.5 ms shield): when budget_remaining >= 1.8 ms
+                # - Under 1.8 ms: HARD SKIP challenger to guarantee worst-case frame strictly < 16.6 ms!
+                if budget_remaining_ms >= 3.5:
                     has_challenger = True
                     max_iter_alt = 10
-                elif budget_remaining_ms >= 4.8:
+                elif budget_remaining_ms >= 1.8:
                     has_challenger = True
                     max_iter_alt = 1
                 else:

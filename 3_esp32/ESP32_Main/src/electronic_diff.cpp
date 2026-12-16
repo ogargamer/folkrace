@@ -28,7 +28,7 @@ constexpr float kSteerGripMargin = 1.25f;         // Extra grip margin on speed-
 constexpr float kPeakFrontSlipRad = 0.16f;        // ~9.2 deg peak front slip angle allowance
 constexpr float kSteerSlewVLowMps = 1.20f;        // Speed below which turn-in uses full servo slew rate
 constexpr float kSteerSlewVHighMps = 3.80f;       // Speed where turn-in slew reaches minimum taper
-constexpr float kSteerSlewMinScale = 0.70f;       // Minimum turn-in servo slew scale at high speed (unwind stays 1.0x)
+constexpr float kSteerSlewMinScale = 0.82f;       // Minimum turn-in servo slew scale at high speed (unwind stays 1.0x)
 
 // Torque-envelope TCS, SVPWM headroom & Feedforward gains (GM3506 @ 12V, 5.6 Ohm)
 constexpr float kVtrqFullV = 6.93f;               // Linear SVPWM phase-peak voltage headroom (12V / sqrt(3))
@@ -37,7 +37,7 @@ constexpr float kEnvAccelMaxMps2 = 11.28f;        // ~1.15 g max longitudinal ac
 constexpr float kEnvDecelMaxMps2 = 11.28f;        // ~1.15 g max longitudinal braking ramp
 constexpr float kFfAccelMaxMps2 = 7.50f;          // ~0.76 g accel FF scale ceiling (~4.58 V launch)
 constexpr float kFfDecelMaxMps2 = 7.85f;          // ~0.80 g brake FF scale ceiling
-constexpr float kFfTrackTauS = 0.12f;             // Velocity error -> longitudinal accel FF horizon
+constexpr float kFfTrackTauS = 0.095f;            // Velocity error -> longitudinal accel FF horizon
 constexpr float kOverspeedFloorRadS = 18.0f;      // ~0.50 m/s safety overspeed floor above v_est
 constexpr float kUnderspeedFloorRadS = 16.0f;     // ~0.44 m/s ABS underspeed floor below v_est
 constexpr float kSlipCeilingRatio = 0.15f;        // 15% high-speed longitudinal slip allowance

@@ -199,16 +199,17 @@ class LatencyQueue:
 # collect dust (see TRACTION_EST_MU_CLEAN in brain/planner_config.py).
 SIM_TIRE_MU = 0.8
 
-# Steering, IMU, and motor realism parameters calibrated from real-car flight logs
-# (session_20261215_231123.flog) with 60 Hz logging skew separated from true 400 Hz ESP32 timing:
-# - Physical servo + tyre + Pi compute lag: ~75 ms (SIM_STEER_DEAD_TIME_S = 0.075)
-# - ESP32 100 Hz telemetry return age to Pi brain: ~8.7 ms (SIM_STEER_FEEDBACK_LAG_S = 0.008, 1 step @ 120 Hz)
+# Steering, IMU, and motor realism parameters calibrated against real-car 400 Hz flight logs
+# (session_20261216_161346.db via tools/sim_vs_real.py):
+# - Webots servo hinge + ODE tire yaw buildup already contribute ~50-58 ms of physical steering lag,
+#   so adding 25 ms of Pi/UART/servo dead time (SIM_STEER_DEAD_TIME_S = 0.025, 3 steps @ 120 Hz)
+#   brings total sim steering->gyro lag to ~75-83 ms (vs 133 ms at 0.075 s; real 400 Hz: 62 ms).
+# - ESP32 100 Hz telemetry return age to Pi brain: ~8.3 ms (SIM_STEER_FEEDBACK_LAG_S = 0.008, 1 step @ 120 Hz)
 # - ESP32 internal control + BNO086 SPI gyro run at 400 Hz (2.5 ms, faster than 120 Hz Webots), so
 #   SIM_IMU_LAG_S defaults to 0.0 (no extra artificial lag inside ediff; mild seeded gyro noise kept).
-# - Motor command delay (Pi compute + 400 Hz ESP32/STM32): ~17 ms (SIM_MOTOR_DEAD_TIME_S = 0.017).
-#   No artificial per-wheel back-EMF torque droop: Webots' default motorMaxTorque + ODE tyre drag already
-#   matches real-car speed (session_20261215_231123.flog); throttling setAvailableTorque starved cornering/pace.
-SIM_STEER_DEAD_TIME_S = float(os.environ.get("SIM_STEER_DEAD_TIME_S", 0.075))
+# - Motor command delay (Pi compute + 400 Hz ESP32/STM32): ~17 ms (SIM_MOTOR_DEAD_TIME_S = 0.017, 2 steps @ 120 Hz),
+#   without throttling Webots motorMaxTorque.
+SIM_STEER_DEAD_TIME_S = float(os.environ.get("SIM_STEER_DEAD_TIME_S", 0.025))
 SIM_STEER_FEEDBACK_LAG_S = float(os.environ.get("SIM_STEER_FEEDBACK_LAG_S", 0.008))
 SIM_IMU_LAG_S = float(os.environ.get("SIM_IMU_LAG_S", 0.0))
 SIM_GYRO_SIGMA_RAD_S = float(os.environ.get("SIM_GYRO_SIGMA_RAD_S", 0.05))

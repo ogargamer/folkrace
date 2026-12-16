@@ -841,7 +841,7 @@ class AutonomousBrain:
                 wrap_to_pi(tof_pose[2] - flow_frame), v_est, None if chip_motion is None else np.reshape(chip_motion, (4, 3)),
                 pitch=pitch_rad, odom_now=(self.pose_tracker.x, self.pose_tracker.y, self.pose_tracker.yaw),
             )
-        self.moving_test.update(true_tofs, tof_pose, dt, known_track=self.known_track)
+        self.moving_test.update(true_tofs, tof_pose, dt, known_track=self.known_track, pitch_rad=pitch_rad)
         self.lap_robot.update(self.known_track, v_est, dt)
 
         # Phase-aware & traffic-gated gap bias direction:

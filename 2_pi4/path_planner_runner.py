@@ -606,7 +606,7 @@ def run_path_planner():
                     last_mcu_pkt = pkt
                     last_mcu_time = now_mono
                     collect_mcu_log(pkt)
-                    if raw_tof_bytes == raw_mcu_bytes:
+                    if raw_tof_bytes is raw_mcu_bytes:
                         raw_tof_bytes = None
                         last_tof_pkt = pkt
                         if not pkt.get("mcu_tof_connected", False) or not pkt.get("tof_front_ok", True):
@@ -619,18 +619,6 @@ def run_path_planner():
                             last_sensor_time = now_mono
                 except Exception:
                     pass
-
-            if raw_mcu400_packets:
-                for raw_b in raw_mcu400_packets:
-                    try:
-                        if raw_b is raw_mcu_bytes and latest_mcu_pkt is not None:
-                            s_list = latest_mcu_pkt.get("mcu_400hz")
-                        else:
-                            s_list = json.loads(raw_b.decode("utf-8")).get("mcu_400hz")
-                        if s_list:
-                            pending_mcu_400hz.extend(s_list)
-                    except Exception:
-                        pass
 
             if raw_tof_bytes is not None:
                 try:
@@ -959,6 +947,17 @@ def run_path_planner():
                             ts_offset_s=event_t - flog_logger.session_start_monotonic,
                             text=event_text,
                         ))
+                    if raw_mcu400_packets:
+                        for raw_b in raw_mcu400_packets:
+                            try:
+                                if raw_b is raw_mcu_bytes and latest_mcu_pkt is not None:
+                                    s_list = latest_mcu_pkt.get("mcu_400hz")
+                                else:
+                                    s_list = json.loads(raw_b.decode("utf-8")).get("mcu_400hz")
+                                if s_list:
+                                    pending_mcu_400hz.extend(s_list)
+                            except Exception:
+                                pass
                     if pending_mcu_400hz:
                         flog_logger.record_mcu_400hz(
                             step_counter=step_counter,

@@ -56,9 +56,9 @@
     "r_inflation_m": 0.075
   },
   "ramp": {
-    "speed_limit_mps": 2.5,
+    "speed_limit_mps": 2.65,
     "climb_speed_limit_mps": 3.0,
-    "bridge_speed_limit_mps": 2.5,
+    "bridge_speed_limit_mps": 2.7,
     "enter_pitch_deg": 6.5,
     "enter_tilt_deg": 12.0,
     "exit_pitch_deg": 4.5,

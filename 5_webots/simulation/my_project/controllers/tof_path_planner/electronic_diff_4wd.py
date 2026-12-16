@@ -66,7 +66,7 @@ STEER_GRIP_MARGIN = 1.25                  # Extra grip margin on speed-based ste
 PEAK_FRONT_SLIP_RAD = 0.16                # ~9.2 deg peak front slip angle allowance
 STEER_SLEW_V_LOW_MPS = 1.20               # Speed below which turn-in uses full servo slew rate
 STEER_SLEW_V_HIGH_MPS = 3.80              # Speed where turn-in slew reaches minimum taper
-STEER_SLEW_MIN_SCALE = 0.70               # Minimum turn-in servo slew scale at high speed
+STEER_SLEW_MIN_SCALE = 0.82               # Minimum turn-in servo slew scale at high speed
 
 # Torque-envelope TCS, SVPWM headroom & Feedforward gains (GM3506 @ 12V, 5.6 Ohm)
 VTRQ_FULL_V = 6.93                        # Linear SVPWM phase-peak voltage headroom (12V / sqrt(3))
@@ -76,7 +76,7 @@ ENV_ACCEL_MAX_MPS2 = 11.28                # ~1.15 g max longitudinal accel ramp
 ENV_DECEL_MAX_MPS2 = 11.28                # ~1.15 g max longitudinal braking ramp
 FF_ACCEL_MAX_MPS2 = 7.50                  # ~0.76 g accel FF scale ceiling
 FF_DECEL_MAX_MPS2 = 7.85                  # ~0.80 g brake FF scale ceiling
-FF_TRACK_TAU_S = 0.12                     # Velocity error -> longitudinal accel FF horizon
+FF_TRACK_TAU_S = 0.095                    # Velocity error -> longitudinal accel FF horizon
 OVERSPEED_FLOOR_RAD_S = 18.0              # ~0.50 m/s safety overspeed floor above v_est
 UNDERSPEED_FLOOR_RAD_S = 16.0             # ~0.44 m/s ABS underspeed floor below v_est
 SLIP_CEILING_RATIO = 0.15                 # 15% high-speed longitudinal slip allowance
