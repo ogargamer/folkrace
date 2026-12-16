@@ -54,3 +54,4 @@ Do not hide these, and start them only when the user asks:
   - Target hold frames / switch-back blocks (all slower; replaced by `path_scout.hpp`; on a Webots tie, prefer less switching).
   - Passing-side selection, shifting the racing line around rivals, pushing rivals, or shrinking unexplained-return clearance (`MovingThingTest` + `LapRobot` in `brain/robot_ahead.py` are on by default; rebuild `.so` on Pi to deploy).
   - ToF per-chip latency correction (`set_sensor_motion` / `tof_age_s`) for driving speed (no gain; 11-deg beam width dominates).
+  - Artificial per-wheel back-EMF torque droop via `setAvailableTorque` in `vehicle_harness.py` (Webots default `motorMaxTorque` + ODE drag already sits close to real-car speed in `session_20261215_231123.flog`; throttling wheel torque starved pace and broke `T1` and `clean_tire_pace`).

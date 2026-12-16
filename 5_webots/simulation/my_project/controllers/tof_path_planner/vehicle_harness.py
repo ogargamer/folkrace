@@ -205,16 +205,14 @@ SIM_TIRE_MU = 0.8
 # - ESP32 100 Hz telemetry return age to Pi brain: ~8.7 ms (SIM_STEER_FEEDBACK_LAG_S = 0.008, 1 step @ 120 Hz)
 # - ESP32 internal control + BNO086 SPI gyro run at 400 Hz (2.5 ms, faster than 120 Hz Webots), so
 #   SIM_IMU_LAG_S defaults to 0.0 (no extra artificial lag inside ediff; mild seeded gyro noise kept).
-# - Motor command delay (Pi compute + 400 Hz ESP32/STM32): ~17 ms (SIM_MOTOR_DEAD_TIME_S = 0.017) plus
-#   GM3506 back-EMF torque-speed droop (SIM_MOTOR_REALISM = 1) matching real accel/brake/ramp climb.
+# - Motor command delay (Pi compute + 400 Hz ESP32/STM32): ~17 ms (SIM_MOTOR_DEAD_TIME_S = 0.017).
+#   No artificial per-wheel back-EMF torque droop: Webots' default motorMaxTorque + ODE tyre drag already
+#   matches real-car speed (session_20261215_231123.flog); throttling setAvailableTorque starved cornering/pace.
 SIM_STEER_DEAD_TIME_S = float(os.environ.get("SIM_STEER_DEAD_TIME_S", 0.075))
 SIM_STEER_FEEDBACK_LAG_S = float(os.environ.get("SIM_STEER_FEEDBACK_LAG_S", 0.008))
 SIM_IMU_LAG_S = float(os.environ.get("SIM_IMU_LAG_S", 0.0))
 SIM_GYRO_SIGMA_RAD_S = float(os.environ.get("SIM_GYRO_SIGMA_RAD_S", 0.05))
 SIM_MOTOR_DEAD_TIME_S = float(os.environ.get("SIM_MOTOR_DEAD_TIME_S", 0.017))
-SIM_MOTOR_REALISM = os.environ.get("SIM_MOTOR_REALISM", "1") != "0"
-SIM_MOTOR_STALL_TORQUE_NM = 0.078   # GM3506 @ 6.93 V SVPWM peak (0.410 N/V * 6.93 V * 0.0275 m)
-SIM_MOTOR_NOLOAD_V_MPS = 4.80       # Effective back-EMF no-load wheel speed (m/s)
 
 # ToF noise as seen on the car (2026-12-12 logs): a few mm of jitter plus rare one-frame jumps.
 SIM_TOF_NOISE = os.environ.get("SIM_TOF_NOISE", "1") != "0"
@@ -1228,24 +1226,11 @@ class FolkraceVehicle:
             "RL": float(diff_res["omega_RL"]),
             "RR": float(diff_res["omega_RR"]),
         })
-        wheel_v_act = getattr(self.fusion, "wheel_speeds", None) or {}
         for k in ("FL", "FR", "RL", "RR"):
             m = self.motors.get(k)
             if m:
                 lim = self.motor_max_vel.get(k, V_MAX_WHEEL / WHEEL_RADIUS)
                 w_cmd = max(-lim, min(lim, float(delayed_omegas[k])))
-                if SIM_MOTOR_REALISM and not bypass_speed_envelope and hasattr(m, "setAvailableTorque"):
-                    v_w = float(wheel_v_act.get(k, self.v_est))
-                    v_cmd_w = float(diff_res.get(f"v_{k}", self.rate_limited_speed))
-                    is_accel_w = (v_cmd_w >= v_w) if v_w >= 0.0 else (v_cmd_w <= v_w)
-                    if is_accel_w:
-                        vtrq_v = abs(float(diff_res.get(f"vtrq_max_{k}", 6.93)))
-                        emf = max(0.20, 1.0 - abs(v_w) / SIM_MOTOR_NOLOAD_V_MPS)
-                        tau_lim = SIM_MOTOR_STALL_TORQUE_NM * (vtrq_v / 6.93) * emf
-                    else:
-                        vtrq_v = abs(float(diff_res.get(f"vtrq_min_{k}", -6.93)))
-                        tau_lim = SIM_MOTOR_STALL_TORQUE_NM * max(0.25, vtrq_v / 6.93)
-                    m.setAvailableTorque(max(0.018, min(0.30, tau_lim)))
                 m.setVelocity(w_cmd)
 
 

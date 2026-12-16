@@ -26,17 +26,13 @@ from typing import Optional
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
-from webots_background import BACKGROUND_FLAGS, popen_background
+from webots_background import BACKGROUND_FLAGS, WEBOTS_BIN, popen_background
 
 WEBOTS_DIR = os.path.join(REPO_ROOT, "5_webots")
 MY_PROJECT_DIR = os.path.join(WEBOTS_DIR, "simulation", "my_project")
 PLANNERS_DIR = os.path.join(MY_PROJECT_DIR, "controllers", "tof_path_planner")
 GA_DIR = os.path.join(WEBOTS_DIR, "optimization", "ga_planner_optimizer")
 WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", "track_main.wbt")
-WEBOTS_BIN = os.environ.get(
-    "WEBOTS_BIN",
-    r"C:\Program Files\Webots\msys64\mingw64\bin\webots.exe",
-)
 
 
 # The controller's scenario names; a run fails when they no longer match

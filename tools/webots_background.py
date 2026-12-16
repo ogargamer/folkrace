@@ -25,7 +25,27 @@ import os
 import subprocess
 import sys
 
-WEBOTS_BIN = os.environ.get("WEBOTS_BIN", r"C:\Program Files\Webots\msys64\mingw64\bin\webots.exe")
+def find_webots_bin() -> str:
+    """Locate webots.exe across R2027a (ucrt64) and R2025a (mingw64) installs."""
+    env_bin = os.environ.get("WEBOTS_BIN")
+    if env_bin:
+        return env_bin
+    homes = []
+    if os.environ.get("WEBOTS_HOME"):
+        homes.append(os.environ["WEBOTS_HOME"])
+    homes.append(r"C:\Program Files\Webots")
+    candidates = [
+        os.path.join(home, "msys64", sub, "bin", "webots.exe")
+        for home in homes
+        for sub in ("ucrt64", "mingw64")
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return candidates[0]
+
+
+WEBOTS_BIN = find_webots_bin()
 BACKGROUND_FLAGS = ["--mode=fast", "--no-rendering", "--batch", "--minimize", "--stdout", "--stderr"]
 DESKTOP_NAME = "folkrace_webots"
 LAUNCH_FAILED_RC = 97

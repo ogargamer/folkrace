@@ -67,7 +67,18 @@ TOURNAMENT_SIZE: int = 3         # Selection pressure for GA tournament selectio
 ACTIVE_PLANNER: str = "OPTION_2_SL_MPC"
 
 # Headless Webots Simulation Settings
-WEBOTS_BINARY: str = r"C:\Program Files\Webots\msys64\mingw64\bin\webots.exe"
+def _resolve_webots_binary() -> str:
+    env_bin = os.environ.get("WEBOTS_BIN")
+    if env_bin:
+        return env_bin
+    for sub in ("ucrt64", "mingw64"):
+        cand = os.path.join(r"C:\Program Files\Webots", "msys64", sub, "bin", "webots.exe")
+        if os.path.isfile(cand):
+            return cand
+    return r"C:\Program Files\Webots\msys64\ucrt64\bin\webots.exe"
+
+
+WEBOTS_BINARY: str = _resolve_webots_binary()
 BASE_WORKER_PORT: int = 10200
 TIMEOUT_PER_TRIAL_WALL_S: float = 420.0
 

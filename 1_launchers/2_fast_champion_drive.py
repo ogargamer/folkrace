@@ -33,7 +33,8 @@ MY_PROJECT_DIR = os.path.join(WEBOTS_DIR, "simulation", "my_project")
 WORLD_PATH = os.path.join(MY_PROJECT_DIR, "worlds", "track_main.wbt")
 GA_OPTIMIZER_DIR = os.path.join(WEBOTS_DIR, "optimization", "ga_planner_optimizer")
 BEST_GENOME_PATH = os.path.join(GA_OPTIMIZER_DIR, "best_planner_genome.json")
-WEBOTS_BIN = r"C:\Program Files\Webots\msys64\mingw64\bin\webots.exe"
+sys.path.insert(0, os.path.join(ROOT_DIR, "tools"))
+from webots_background import WEBOTS_BIN
 
 
 def activate_champion_config(track: int = 2) -> bool:
