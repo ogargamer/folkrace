@@ -5,9 +5,9 @@
 #endif
 
 namespace {
-// Yaw reference & gyro assist
+// Yaw reference & gyro assist (400 Hz loop + 400 Hz SPI gyro; unwind tau matched to physical yaw decay)
 constexpr float kGyroYawRefTauS = 0.055f;         // 55 ms chassis + servo yaw-rate buildup lag
-constexpr float kGyroYawRefUnwindTauS = 0.020f;   // 20 ms fast unwind when straightening out
+constexpr float kGyroYawRefUnwindTauS = 0.045f;   // 45 ms yaw-rate unwind lag (prevents false oversteer kicks on turn exits)
 constexpr float kTvYawRefTauS = 0.012f;           // 12 ms short-lag uncapped yaw target for Rear TV
 constexpr float kYawAccelLpfTauS = 0.00531f;      // ~30 Hz 1st-order LPF on clock-beat yaw accel
 constexpr float kGyroDeadbandRadS = 0.38f;        // IMU yaw-rate soft deadband for servo countersteer

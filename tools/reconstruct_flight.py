@@ -179,6 +179,30 @@ def _create_v2_db(
         );
     """)
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS mcu_400hz (
+            sample_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            frame_id INTEGER NOT NULL,
+            step_counter INTEGER NOT NULL,
+            timestamp REAL NOT NULL,
+            sim_time REAL NOT NULL,
+            mcu_ts_us INTEGER NOT NULL,
+            driver_steer_deg REAL NOT NULL,
+            steer_actual_deg REAL NOT NULL,
+            delta_gyro_deg REAL NOT NULL,
+            gyro_z REAL NOT NULL,
+            omega_ref REAL NOT NULL,
+            v_cmd REAL NOT NULL,
+            v_est REAL NOT NULL,
+            fl_rpm INTEGER NOT NULL,
+            fr_rpm INTEGER NOT NULL,
+            rl_rpm INTEGER NOT NULL,
+            rr_rpm INTEGER NOT NULL,
+            slip_state TEXT NOT NULL,
+            flags INTEGER NOT NULL
+        );
+    """)
+
     cur.execute("CREATE INDEX IF NOT EXISTS idx_frames_ts ON frames(timestamp);")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_frames_driving ON frames(driving_time);")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_frames_anomaly ON frames(anomaly_flags);")
@@ -186,6 +210,8 @@ def _create_v2_db(
     cur.execute("CREATE INDEX IF NOT EXISTS idx_events_frame ON events(frame_id);")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_labels_range ON labels(start_frame, end_frame);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_mcu400_frame ON mcu_400hz(frame_id);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_mcu400_ts ON mcu_400hz(mcu_ts_us);")
 
     cur.execute(
         """
@@ -297,10 +323,31 @@ def reconstruct_flog_to_db(
         recorded_genes = dict(recorded_genes)
         recorded_genes.setdefault("use_path_scout", config_payload["planner_config"].get("USE_PATH_SCOUT", 0))
     brain = AutonomousBrain(genes=recorded_genes if recorded_genes else None)
+    track_map = meta.get("track_map")
+    if isinstance(track_map, dict) and track_map.get("places") and hasattr(brain, "use_known_track"):
+        tmp_map_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+                json.dump(track_map, tf)
+                tmp_map_path = tf.name
+            brain.use_known_track(tmp_map_path, position="matched")
+            if getattr(brain, "known_track", None) is not None:
+                brain.known_track.search_while_driving = False
+        finally:
+            if tmp_map_path and os.path.exists(tmp_map_path):
+                os.remove(tmp_map_path)
     brain.reset((0.0, 0.0, 0.0))
-    track_state = (meta.get("brain_state") or {}).get("track_flow")
+    brain_state = meta.get("brain_state") or {}
+    track_state = brain_state.get("track_flow")
     if track_state and getattr(brain, "track_flow", None) is not None:
         restore_state(brain.track_flow, track_state)  # map learned in earlier runs of the same service
+    kt_state = brain_state.get("known_track")
+    if kt_state and getattr(brain, "known_track", None) is not None:
+        restore_state(brain.known_track, kt_state)
+        for _arr_attr in ("state", "P", "cov"):
+            _val = getattr(brain.known_track, _arr_attr, None)
+            if isinstance(_val, list):
+                setattr(brain.known_track, _arr_attr, np.array(_val, dtype=np.float64))
 
     conn = _create_v2_db(output_db_path, session_id, created_at, start_ts, git_commit, config_json)
     cur = conn.cursor()
@@ -320,8 +367,11 @@ def reconstruct_flog_to_db(
 
     frame_rows: List[Tuple[Any, ...]] = []
     event_rows: List[Tuple[Any, ...]] = []
+    mcu400_rows: List[Tuple[Any, ...]] = []
     recent_log: deque = deque(maxlen=10)  # what the live HUD showed as mcu_log
     events_taken = 0
+    mcu400_taken = 0
+    total_mcu400 = 0
 
     def _take_events(frame_id: int, sim_time: float) -> None:
         """Turns the event records read since the last call into MCU_LOG rows, repeats included."""
@@ -333,6 +383,23 @@ def reconstruct_flog_to_db(
                 ev["text"][:160], json.dumps({"msg": ev["text"]}),
             ))
         events_taken = len(reader.events)
+
+    def _take_mcu400(frame_id: int, sim_time: float) -> None:
+        """Drains 400 Hz MCU tick samples read since the last frame into SQLite rows."""
+        nonlocal mcu400_taken, total_mcu400
+        new_samples = reader.mcu_400hz[mcu400_taken:]
+        if not new_samples:
+            return
+        for s in new_samples:
+            mcu400_rows.append((
+                frame_id, s["step_counter"], s["timestamp"], sim_time, s["mcu_ts_us"],
+                s["driver_steer_deg"], s["steer_actual_deg"], s["delta_gyro_deg"],
+                s["gyro_z"], s["omega_ref"], s["v_cmd"], s["v_est"],
+                s["fl_rpm"], s["fr_rpm"], s["rl_rpm"], s["rr_rpm"],
+                s["slip_state"], s["flags"],
+            ))
+        total_mcu400 += len(new_samples)
+        mcu400_taken = len(reader.mcu_400hz)
 
     try:
         for f in reader.iter_frames():
@@ -503,6 +570,7 @@ def reconstruct_flog_to_db(
             telem["shield"] = shield_dict
             telem["flags"] = flags_payload
             _take_events(frame_id, sim_time)
+            _take_mcu400(frame_id, sim_time)
             if f["estop_latched"] is not None:  # .flog v3+
                 flags_payload["estop_latched"] = f["estop_latched"]
                 flags_payload["drive_stopped"] = f["drive_stopped"]
@@ -573,11 +641,12 @@ def reconstruct_flog_to_db(
             total_frames += 1
 
             if len(frame_rows) >= batch_size:
-                _flush_sqlite_batch(cur, conn, frame_rows, event_rows)
+                _flush_sqlite_batch(cur, conn, frame_rows, event_rows, mcu400_rows)
 
         _take_events(total_frames, last_sim_time)  # anything written after the last frame
-        if frame_rows or event_rows:
-            _flush_sqlite_batch(cur, conn, frame_rows, event_rows)
+        _take_mcu400(total_frames, last_sim_time)
+        if frame_rows or event_rows or mcu400_rows:
+            _flush_sqlite_batch(cur, conn, frame_rows, event_rows, mcu400_rows)
 
         notes = (
             f"Reconstructed from {os.path.basename(flog_path)} with {code_label} "
@@ -604,6 +673,7 @@ def reconstruct_flog_to_db(
         "code": code_label,
         "pi_files_mismatched": mismatched,
         "total_frames": total_frames,
+        "mcu_400hz_samples": total_mcu400,
         "driving_seconds": round(total_driving_seconds, 2),
         "truncated_tail_bytes": reader.truncated_tail_bytes,
         "corrupt_skips": reader.corrupt_skips,
@@ -621,6 +691,7 @@ def _flush_sqlite_batch(
     conn: sqlite3.Connection,
     frame_rows: List[Tuple[Any, ...]],
     event_rows: List[Tuple[Any, ...]],
+    mcu400_rows: Optional[List[Tuple[Any, ...]]] = None,
 ) -> None:
     if frame_rows:
         cur.executemany(
@@ -654,6 +725,20 @@ def _flush_sqlite_batch(
             event_rows,
         )
         event_rows.clear()
+    if mcu400_rows:
+        cur.executemany(
+            """
+            INSERT INTO mcu_400hz (
+                frame_id, step_counter, timestamp, sim_time, mcu_ts_us,
+                driver_steer_deg, steer_actual_deg, delta_gyro_deg,
+                gyro_z, omega_ref, v_cmd, v_est,
+                fl_rpm, fr_rpm, rl_rpm, rr_rpm,
+                slip_state, flags
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            mcu400_rows,
+        )
+        mcu400_rows.clear()
     conn.commit()
 
 

@@ -45,7 +45,7 @@ THRESH_SPIN = SLIP_THRESH_SPIN_RAD_S      # rad/s gross yaw rate divergence thre
 
 # Yaw reference & gyro assist (1:1 mirror of ESP32 electronic_diff.cpp)
 GYRO_YAW_REF_TAU_S = 0.055                # 55 ms chassis + servo yaw-rate buildup lag
-GYRO_YAW_REF_UNWIND_TAU_S = 0.020         # 20 ms fast unwind when straightening out
+GYRO_YAW_REF_UNWIND_TAU_S = 0.045         # 45 ms yaw-rate unwind lag (prevents false oversteer kicks on turn exits)
 TV_YAW_REF_TAU_S = 0.012                  # 12 ms short-lag uncapped yaw target for Rear TV
 YAW_ACCEL_LPF_TAU_S = 0.00531             # ~30 Hz 1st-order LPF on yaw accel
 GYRO_DEADBAND_RAD_S = 0.38                # IMU yaw-rate soft deadband for servo countersteer

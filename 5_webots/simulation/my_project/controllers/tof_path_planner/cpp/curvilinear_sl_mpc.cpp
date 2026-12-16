@@ -770,7 +770,7 @@ public:
       double delta_0, bool use_mpc_step2 = false, double mpc_x_2 = 0.0,
       double mpc_y_2 = 0.0, double mpc_psi_2 = 0.0, double mpc_v_2 = 0.0,
       double mpc_delta_2 = 0.0, double x0 = 0.0, double y0 = 0.0,
-      double psi0 = 0.0) {
+      double psi0 = 0.0, bool is_guided = false) {
     shield_active = false;
     shield_chosen_id = -1;
     shield_severity = 0;
@@ -1029,7 +1029,13 @@ public:
                        act_v - 0.85 * max_a_dec * check_horizon_s);
 
     // 0A. Zero-Steering Straight Braking Probe
-    const double max_check_dist = shield_max_check_dist_m;
+    // When guided by a known racing line, align Shield's live-costmap lookahead
+    // with the guided MPC's own costmap reach (GP_REACH_M) so far-out known walls
+    // that the guided corridor intentionally ignores do not trigger false kicks.
+    const double max_check_dist =
+        is_guided ? std::min(shield_max_check_dist_m,
+                             std::max(0.28, guide_prm[GP_REACH_M]))
+                  : shield_max_check_dist_m;
     const double max_evade_dist = std::max(0.42, max_check_dist + 0.06);
     double z0_safe_s = 0.0;
     int z0_safe_steps = 0;
@@ -1055,15 +1061,23 @@ public:
       int consec_hits = 0;
       double first_hit_s = 0.0;
       int first_hit_k = -1;
+      double blocked_arc_s = 0.0;
+      double tail_clear_s = 0.0;
+      int tail_clear_steps = 0;
       for (int k = 0; k < best_line_count; ++k) {
         double bx = best_line_x[k];
         double by = best_line_y[k];
         double bpsi = best_line_psi[k];
+        double ds_k = 0.0;
         if (k > 0) {
-          s_cum += std::hypot(bx - best_line_x[k - 1], by - best_line_y[k - 1]);
+          ds_k = std::hypot(bx - best_line_x[k - 1], by - best_line_y[k - 1]);
+          s_cum += ds_k;
         }
         if (k > k_time && s_cum > min_check_dist) {
-          break;
+          if (!(is_guided && !shield_straight_safe && blocked_arc_s <= 0.14 &&
+                k <= k_time + 4 && (tail_clear_s < 0.12 || tail_clear_steps < 3))) {
+            break;
+          }
         }
         if (shield_straight_cnt < MAX_TRAJ_POINTS) {
           shield_straight_x[shield_straight_cnt] = bx;
@@ -1076,28 +1090,52 @@ public:
           continue;
         }
         if (s_cum > max_check_dist && k >= 4) {
-          break;
+          // If guided path grazed a wall near the end of max_check_dist, peek up to
+          // +0.20 m further along best_line to distinguish a shallow wall graze from
+          // a genuine obstacle/wall collision.
+          if (!(is_guided && !shield_straight_safe && blocked_arc_s <= 0.14 &&
+                s_cum <= max_check_dist + 0.20 &&
+                (tail_clear_s < 0.12 || tail_clear_steps < 3))) {
+            break;
+          }
         }
-        if (shield_straight_safe) {
-          if (!probe_vehicle_capsule(bx, by, bpsi, bump_off)) {
-            if (consec_hits == 0) {
-              first_hit_s = mpc_safe_s;
-              first_hit_k = k;
-            }
-            consec_hits++;
-            // Close range (k <= 5 or s_cum <= 0.18m): single hit triggers immediately.
-            // Mid range: require 2 consecutive blocked steps to reject
-            // single-cell 1.5 cm inflation apex grazes on clean solo corners.
-            if (k <= 5 || s_cum <= min_check_dist || consec_hits >= 2) {
-              shield_straight_safe = false;
-              mpc_hit_step = first_hit_k;
-              mpc_safe_s = first_hit_s;
+        if (shield_straight_safe || is_guided) {
+          const bool cap_free = probe_vehicle_capsule(bx, by, bpsi, bump_off);
+          if (!cap_free) {
+            blocked_arc_s += ds_k;
+            tail_clear_s = 0.0;
+            tail_clear_steps = 0;
+            if (shield_straight_safe) {
+              if (consec_hits == 0) {
+                first_hit_s = mpc_safe_s;
+                first_hit_k = k;
+              }
+              consec_hits++;
+              // Close range (k <= 5 or s_cum <= 0.18m): single hit triggers immediately.
+              // Mid range: require 2 consecutive blocked steps to reject
+              // single-cell 1.5 cm inflation apex grazes on clean solo corners.
+              if (k <= 5 || s_cum <= min_check_dist || consec_hits >= 2) {
+                shield_straight_safe = false;
+                mpc_hit_step = first_hit_k;
+                mpc_safe_s = first_hit_s;
+              }
             }
           } else {
             consec_hits = 0;
-            mpc_safe_s = s_cum;
+            tail_clear_s += ds_k;
+            tail_clear_steps++;
+            if (shield_straight_safe)
+              mpc_safe_s = s_cum;
           }
         }
+      }
+      // Guided inside-apex graze guard: when following the known racing line,
+      // a brief side-wall inflation skim (<= 14 cm blocked arc) that emerges
+      // cleanly into >= 12 cm (>= 3 steps) of clear track ahead is an apex
+      // graze, not a head-on wall/opponent collision.
+      if (is_guided && !shield_straight_safe &&
+          blocked_arc_s <= 0.14 && tail_clear_steps >= 3 && tail_clear_s >= 0.12) {
+        shield_straight_safe = true;
       }
     } else {
       // OSQP fallback: simulate cmd_steer from (x0, y0)
@@ -2207,7 +2245,7 @@ public:
 
       run_shield_rollout_and_cascade(cmd_steer, cmd_speed, side_x, v_bar, delta_0,
                                      true, mpc_x_2, mpc_y_2, mpc_psi_2, mpc_v_2,
-                                     mpc_delta_2, x0, y0, psi0);
+                                     mpc_delta_2, x0, y0, psi0, guided);
 
       // The ESP32 turns speed error into braking force as a_x = v_err / tau, so a
       // one-step target (v - a*dt) only asks for ~14% of the planned deceleration.

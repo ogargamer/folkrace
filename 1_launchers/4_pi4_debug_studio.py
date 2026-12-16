@@ -650,7 +650,7 @@ def resolve_replay_db(path: str) -> str:
 def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_browser: bool = True):
     """Starts a localhost 60 Hz offline replay server for a downloaded .flog / SQLite flight recording."""
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-    from urllib.parse import urlparse
+    from urllib.parse import urlparse, parse_qs
     import threading
 
     if PI4_DIR not in sys.path:
@@ -738,6 +738,7 @@ def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_b
                     "session_id": summary.get("session_id", os.path.basename(cur_db)),
                     "min_frame_id": min_id,
                     "total_recorded": max_id,
+                    "mcu_400hz_samples": summary.get("mcu_400hz_samples", 0),
                     "dropped_frames": 0,
                     "pruned_frames": 0,
                     "driving_seconds": summary.get("driving_seconds", 0.0),
@@ -782,6 +783,28 @@ def run_local_replay_server(db_path: str, prefer_app_window: bool = True, open_b
                 with state_lock:
                     reader = replay_state["reader"]
                 self._send_json(reader.get_anomalies())
+            elif path == "/api/mcu_400hz":
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    lim = max(1, min(8000, int(qs.get("limit", ["4000"])[0])))
+                    if "frame" in qs:
+                        center = int(qs["frame"][0])
+                        rad = max(0, int(qs.get("radius", ["60"])[0]))
+                        s_fid, e_fid = max(1, center - rad), center + rad
+                    else:
+                        s_fid = int(qs["start"][0]) if "start" in qs else None
+                        e_fid = int(qs["end"][0]) if "end" in qs else None
+                except ValueError:
+                    self._send_json({"error": "Invalid query parameter"}, 400)
+                    return
+                with state_lock:
+                    reader = replay_state["reader"]
+                    summary = replay_state["summary"] or {}
+                rows = reader.get_mcu_400hz(start_frame=s_fid, end_frame=e_fid, limit=lim)
+                self._send_json({
+                    "samples": rows,
+                    "total": summary.get("mcu_400hz_samples", 0),
+                })
             elif path == "/api/ai_report":
                 try:
                     self._send_json(_get_flight_session().build_digest())

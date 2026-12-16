@@ -1181,17 +1181,17 @@
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
             <span id="sessionName">Session: active</span>
             <div style="display:flex;gap:4px;">
-              <button id="btnOpenLocalDb" title="Open a downloaded .db file for 60 Hz offline replay">📂 Open
+              <button id="btnOpenLocalDb" title="Open a downloaded .db or .flog file for offline replay">📂 Open
                 .db</button>
               <button id="btnDownloadLog" title="Download SQLite database to laptop">💾 Download Log</button>
-              <input type="file" id="fileOpenLocalDb" accept=".db,.sqlite" style="display:none">
+              <input type="file" id="fileOpenLocalDb" accept=".db,.sqlite,.flog" style="display:none">
             </div>
           </div>
           <div style="font-size:11px;color:var(--text-secondary);display:flex;flex-direction:column;gap:3px;">
             <div>Driving Buffer: <span id="drivingTime" style="color:var(--accent-cyan);font-weight:700">0.0 min</span>
               / 30 min (Rolling Auto-Delete)</div>
             <div>Stored Frames: <span id="recFrames" style="color:var(--text-primary);font-weight:700">0</span> (<span
-                id="recSize">0.0 MB</span>) | Pruned: <span id="prunedFrames">0</span></div>
+                id="recSize">0.0 MB</span>) | Pruned: <span id="prunedFrames">0</span> | 400 Hz: <span id="rec400Hz" style="color:var(--accent-cyan);font-weight:700">0</span></div>
             <div>Free SD Storage: <span id="diskFree" style="color:var(--accent-green);font-weight:700">-- GB</span>
             </div>
             <div id="prevSessionsRow" style="display:none;margin-top:4px;gap:4px;align-items:center;">
@@ -1421,14 +1421,18 @@
         <!-- Live 4-Wheel Rolling Oscilloscope Strip Chart -->
         <div class="motor-chart-panel">
           <div class="chart-header">
-            <span>Real-Time 4-Wheel RPM Waveform Strip Chart (400 Hz Feedback)</span>
+            <span id="motorChartTitle">Real-Time 4-Wheel RPM Waveform Strip Chart (400 Hz Feedback)</span>
             <div class="chart-legend">
-              <span style="color:var(--accent-cyan);">■ FL</span>
-              <span style="color:var(--accent-gold);">■ FR</span>
-              <span style="color:var(--accent-purple);">■ RL</span>
-              <span style="color:var(--accent-green);">■ RR</span>
-              <span style="color:#ffffff;">┄ Target</span>
+              <span id="motorChartLegend">
+                <span style="color:var(--accent-cyan);">■ FL</span>
+                <span style="color:var(--accent-gold);">■ FR</span>
+                <span style="color:var(--accent-purple);">■ RL</span>
+                <span style="color:var(--accent-green);">■ RR</span>
+                <span style="color:#ffffff;">┄ Target</span>
+              </span>
               <div style="display:flex;gap:4px;margin-left:8px;">
+                <button class="btn-preset" id="btnWaveModeRpm" onclick="setMotorChartMode('rpm')">RPM</button>
+                <button class="btn-preset" id="btnWaveModeSteer" onclick="setMotorChartMode('steer')" title="Replay 400 Hz driver/actual steer, delta_gyro, and gyro_z">400Hz Steer</button>
                 <button class="btn-preset" onclick="setChartWindow(120)">2s</button>
                 <button class="btn-preset" onclick="setChartWindow(300)">5s</button>
                 <button class="btn-preset" onclick="setChartWindow(600)">10s</button>
@@ -3330,12 +3334,61 @@
     const motorWaveformBuffer = {
       maxPoints: 300,
       isPaused: false,
+      mode: 'rpm', // 'rpm' or 'steer' (400 Hz replay)
       cmd: [],
       fl: [],
       fr: [],
       rl: [],
       rr: []
     };
+    let mcu400TotalSamples = 0;
+    let mcu400ReplaySamples = [];
+    let mcu400FetchSeq = 0;
+
+    function setMotorChartMode(mode) {
+      motorWaveformBuffer.mode = mode;
+      const legend = document.getElementById("motorChartLegend");
+      const title = document.getElementById("motorChartTitle");
+      if (mode === 'steer') {
+        if (title) title.innerText = "400 Hz MCU Steering / Gyro / ΔGyro Oscilloscope (2.5 ms ticks)";
+        if (legend) legend.innerHTML =
+          '<span style="color:#00e5ff;">■ Drv°</span> ' +
+          '<span style="color:#ffd600;">■ Act°</span> ' +
+          '<span style="color:#e040fb;">■ ΔGyro°</span> ' +
+          '<span style="color:#00e676;">■ Gyro×10</span> ' +
+          '<span style="color:#ffffff;">┄ ωRef×10</span>';
+      } else {
+        if (title) title.innerText = mcu400TotalSamples > 0 && !isLive
+          ? "400 Hz MCU 4-Wheel RPM Waveform Strip Chart (2.5 ms ticks)"
+          : "Real-Time 4-Wheel RPM Waveform Strip Chart (400 Hz Feedback)";
+        if (legend) legend.innerHTML =
+          '<span style="color:var(--accent-cyan);">■ FL</span> ' +
+          '<span style="color:var(--accent-gold);">■ FR</span> ' +
+          '<span style="color:var(--accent-purple);">■ RL</span> ' +
+          '<span style="color:var(--accent-green);">■ RR</span> ' +
+          '<span style="color:#ffffff;">┄ Target</span>';
+      }
+      if (!isLive && mcu400TotalSamples > 0 && currentPage === 'motors') {
+        fetchMcu400Window(currentFrameId);
+      } else if (currentPage === 'motors') {
+        renderMotorChart();
+      }
+    }
+
+    async function fetchMcu400Window(centerFrameId) {
+      if (isLive || mcu400TotalSamples <= 0 || !centerFrameId) return;
+      const seq = ++mcu400FetchSeq;
+      const winFrames = Math.max(30, motorWaveformBuffer.maxPoints);
+      const startF = Math.max(minFrameId || 1, centerFrameId - winFrames);
+      try {
+        const res = await fetch(`/api/mcu_400hz?start=${startF}&end=${centerFrameId}&limit=4000`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (seq !== mcu400FetchSeq || isLive) return;
+        mcu400ReplaySamples = Array.isArray(data.samples) ? data.samples : [];
+        if (currentPage === 'motors') renderMotorChart();
+      } catch (err) { }
+    }
 
     function switchPage(page) {
       currentPage = page;
@@ -3356,6 +3409,9 @@
         if (pageNav) pageNav.style.display = "none";
         if (pageMotors) pageMotors.style.display = "flex";
         resizeMotorCanvas();
+        if (!isLive && mcu400TotalSamples > 0) {
+          fetchMcu400Window(currentFrameId);
+        }
         renderMotorChart();
       }
     }
@@ -3380,7 +3436,10 @@
         motorWaveformBuffer.rl.shift();
         motorWaveformBuffer.rr.shift();
       }
-      if (currentPage === 'motors') renderMotorChart();
+      if (currentPage === 'motors') {
+        if (!isLive && mcu400TotalSamples > 0) fetchMcu400Window(currentFrameId);
+        else renderMotorChart();
+      }
     }
 
     function toggleWavePause() {
@@ -3397,6 +3456,108 @@
       // Background
       ctxMotor.fillStyle = "#090c10";
       ctxMotor.fillRect(0, 0, w, h);
+
+      // High-rate 400 Hz replay mode (when DB contains mcu_400hz ticks)
+      if (!isLive && mcu400ReplaySamples.length >= 2) {
+        const samps = mcu400ReplaySamples;
+        const n4 = samps.length;
+        const isSteer = motorWaveformBuffer.mode === 'steer';
+        let maxAbs = isSteer ? 35.0 : 1000.0;
+        if (!isSteer) {
+          for (let i = 0; i < n4; i++) {
+            const s = samps[i];
+            const v = Math.max(Math.abs(s.fl_rpm || 0), Math.abs(s.fr_rpm || 0), Math.abs(s.rl_rpm || 0), Math.abs(s.rr_rpm || 0));
+            if (v > maxAbs) maxAbs = v;
+          }
+          maxAbs = Math.ceil((maxAbs * 1.2) / 250) * 250;
+        } else {
+          for (let i = 0; i < n4; i++) {
+            const s = samps[i];
+            const v = Math.max(
+              Math.abs(s.driver_steer_deg || 0),
+              Math.abs(s.steer_actual_deg || 0),
+              Math.abs(s.delta_gyro_deg || 0),
+              Math.abs((s.gyro_z || 0) * 10.0),
+              Math.abs((s.omega_ref || 0) * 10.0)
+            );
+            if (v > maxAbs) maxAbs = v;
+          }
+          maxAbs = Math.ceil(maxAbs / 5) * 5;
+        }
+
+        const midY = h / 2.0;
+        ctxMotor.save();
+        ctxMotor.lineWidth = 1;
+        ctxMotor.strokeStyle = "#2d333b";
+        ctxMotor.setLineDash([4, 4]);
+        ctxMotor.beginPath(); ctxMotor.moveTo(0, midY); ctxMotor.lineTo(w, midY); ctxMotor.stroke();
+        ctxMotor.restore();
+
+        const unit = isSteer ? "°" : " RPM";
+        ctxMotor.font = "9px Consolas, monospace";
+        ctxMotor.fillStyle = "#8b949e";
+        ctxMotor.fillText(`+${maxAbs}${unit}`, 6, 12);
+        ctxMotor.fillText(`0${unit}`, 6, midY - 3);
+        ctxMotor.fillText(`-${maxAbs}${unit}`, 6, h - 4);
+        ctxMotor.fillStyle = "#38bdf8";
+        ctxMotor.fillText(`400Hz (${n4} ticks)`, 6, h - 16);
+
+        const plotW = w - 135;
+        const startX = 65;
+        const toY4 = (val) => midY - ((val || 0) / maxAbs) * (midY - 12);
+        const draw4 = (getter, col, dashed = false) => {
+          ctxMotor.save();
+          ctxMotor.strokeStyle = col;
+          ctxMotor.lineWidth = dashed ? 1.3 : 1.7;
+          if (dashed) ctxMotor.setLineDash([4, 3]);
+          ctxMotor.beginPath();
+          for (let i = 0; i < n4; i++) {
+            const x = startX + (i / (n4 - 1)) * plotW;
+            const y = toY4(getter(samps[i]));
+            if (i === 0) ctxMotor.moveTo(x, y);
+            else ctxMotor.lineTo(x, y);
+          }
+          ctxMotor.stroke();
+          ctxMotor.restore();
+        };
+
+        const last = samps[n4 - 1];
+        ctxMotor.font = "bold 9px Consolas, monospace";
+        if (isSteer) {
+          draw4(s => (s.omega_ref || 0) * 10.0, "rgba(255,255,255,0.65)", true);
+          draw4(s => s.driver_steer_deg, "#00e5ff");
+          draw4(s => s.steer_actual_deg, "#ffd600");
+          draw4(s => s.delta_gyro_deg, "#e040fb");
+          draw4(s => (s.gyro_z || 0) * 10.0, "#00e676");
+          const tags = [
+            { l: "Drv", v: `${(last.driver_steer_deg || 0).toFixed(1)}°`, c: "#00e5ff" },
+            { l: "Act", v: `${(last.steer_actual_deg || 0).toFixed(1)}°`, c: "#ffd600" },
+            { l: "ΔGy", v: `${(last.delta_gyro_deg || 0).toFixed(1)}°`, c: "#e040fb" },
+            { l: "Gyr", v: `${(last.gyro_z || 0).toFixed(2)}`, c: "#00e676" },
+            { l: "Ref", v: `${(last.omega_ref || 0).toFixed(2)}`, c: "#ffffff" },
+          ];
+          tags.forEach((t, idx) => {
+            ctxMotor.fillStyle = t.c;
+            ctxMotor.fillText(`${t.l}:${t.v}`, w - 66, 15 + idx * 12);
+          });
+        } else {
+          draw4(s => s.fl_rpm, "#00e5ff");
+          draw4(s => s.fr_rpm, "#ffd600");
+          draw4(s => s.rl_rpm, "#e040fb");
+          draw4(s => s.rr_rpm, "#00e676");
+          const tags = [
+            { l: "FL", v: Math.round(last.fl_rpm || 0), c: "#00e5ff" },
+            { l: "FR", v: Math.round(last.fr_rpm || 0), c: "#ffd600" },
+            { l: "RL", v: Math.round(last.rl_rpm || 0), c: "#e040fb" },
+            { l: "RR", v: Math.round(last.rr_rpm || 0), c: "#00e676" },
+          ];
+          tags.forEach((t, idx) => {
+            ctxMotor.fillStyle = t.c;
+            ctxMotor.fillText(`${t.l}:${t.v}`, w - 66, 15 + idx * 12);
+          });
+        }
+        return;
+      }
 
       // Determine dynamic scale (RPM range)
       let maxRpm = 1000;
@@ -5383,6 +5544,9 @@
           document.getElementById("drivingTime").innerText = `${data.driving_minutes || 0} min`;
           document.getElementById("prunedFrames").innerText = data.pruned_frames || 0;
           document.getElementById("recFrames").innerText = data.total_recorded || 0;
+          const elRec400 = document.getElementById("rec400Hz");
+          mcu400TotalSamples = Number(data.mcu_400hz_samples || 0);
+          if (elRec400) elRec400.innerText = mcu400TotalSamples;
           document.getElementById("recSize").innerText = `${data.file_size_mb || 0} MB`;
           document.getElementById("diskFree").innerText = `${data.disk_free_gb || "--"} GB`;
           document.getElementById("sessionName").innerText = `Session: ${data.session_id || "active"}`;
@@ -5493,6 +5657,7 @@
           currentPkt = pkt;
           updateHUD(pkt);
           renderRadar(pkt);
+          if (currentPage === 'motors' && mcu400TotalSamples > 0) fetchMcu400Window(targetId);
           return;
         }
       } catch (err) {
@@ -5507,6 +5672,7 @@
           currentPkt = pkt;
           updateHUD(pkt);
           renderRadar(pkt);
+          if (currentPage === 'motors' && mcu400TotalSamples > 0) fetchMcu400Window(targetId);
         } else {
           console.warn(`Replay frame ${targetId} HTTP ${res.status}`);
         }

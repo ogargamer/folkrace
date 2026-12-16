@@ -98,6 +98,13 @@ struct SharedControlOutputs {
 static SPSCTripleBuffer<SharedSensorInputs> s_sensorInputs;
 static SPSCTripleBuffer<SharedControlOutputs> s_controlOutputs;
 
+// Lock-Free SPSC Ring Buffer for 400 Hz Telemetry Samples (Core 1 producer -> Core 0 100 Hz TX)
+static_assert(sizeof(Mcu400HzSample) == 28, "Mcu400HzSample must stay 28 bytes packed");
+static constexpr uint32_t kMcu400RingSize = 32;  // 80 ms @ 400 Hz (power of 2)
+static Mcu400HzSample s_mcu400Ring[kMcu400RingSize];
+static std::atomic<uint32_t> s_mcu400Head{0};    // Written only by Core 1
+static std::atomic<uint32_t> s_mcu400Tail{0};    // Written only by Core 0
+
 // Core 1 Control Task & Timer Handles
 static TaskHandle_t s_controlTaskHandle = nullptr;
 static esp_timer_handle_t s_controlTimer = nullptr;
@@ -723,6 +730,35 @@ static void IRAM_ATTR realTimeControlTask(void *pvParameters) {
                         diff.steer_rad, CONTROL_LOOP_DT_S, front_vtrq_avg,
                         rear_vtrq_avg, wheel_mask, imu_valid, gyro_y, accel_z);
     s_last_v_est = fusion.v_est;
+
+    // 5b. Record full 400 Hz control tick into SPSC ring for Core 0 batched TX
+    {
+      uint32_t head = s_mcu400Head.load(std::memory_order_relaxed);
+      uint32_t tail = s_mcu400Tail.load(std::memory_order_acquire);
+      if ((head - tail) < kMcu400RingSize) {
+        constexpr float kRadToDegX10 = (180.0f / 3.14159265f) * 10.0f;
+        Mcu400HzSample &smp = s_mcu400Ring[head & (kMcu400RingSize - 1u)];
+        smp.timestamp_us = (uint32_t)esp_timer_get_time();
+        smp.driver_steer_x10 = clamp_i16(diff.driver_steer_deg * 10.0f);
+        smp.steer_act_x10 = clamp_i16(diff.steer_deg * 10.0f);
+        smp.delta_gyro_x10 = clamp_i16(diff.delta_gyro_rad * kRadToDegX10);
+        smp.gyro_z_mrad_s = imu_valid ? clamp_i16(gyro_z * 1000.0f) : 0;
+        smp.omega_ref_mrad_s = clamp_i16(diff.omega_ref * 1000.0f);
+        smp.v_cmd_mm_s = clamp_i16(diff.rate_limited_v * 1000.0f);
+        smp.v_est_mm_s = clamp_i16(fusion.v_est * 1000.0f);
+        smp.fl_rpm_act = clamp_i16(fl_rpm);
+        smp.fr_rpm_act = clamp_i16(fr_rpm);
+        smp.rl_rpm_act = clamp_i16(rl_rpm);
+        smp.rr_rpm_act = clamp_i16(rr_rpm);
+        smp.slip_state = (uint8_t)diff.slip_state;
+        smp.flags = (uint8_t)((diff.abs_active_mask & MCU_400HZ_FLAG_ABS_MASK) |
+                              (diff.is_countersteering ? MCU_400HZ_FLAG_COUNTERSTEER : 0) |
+                              (s_ramp_active ? MCU_400HZ_FLAG_RAMP_ACTIVE : 0) |
+                              (imu_valid ? MCU_400HZ_FLAG_IMU_VALID : 0) |
+                              ((!s_drive_stopped && !s_estop_latched) ? MCU_400HZ_FLAG_DRIVE_ACTIVE : 0));
+        s_mcu400Head.store(head + 1u, std::memory_order_release);
+      }
+    }
 
     // 6. Measure Compute Latency (Cycles -> Microseconds @ 240 MHz)
     uint32_t t_exec_cycles = esp_cpu_get_ccount() - t_start_cycles;
@@ -1772,6 +1808,39 @@ static void ioTask(void *pvParameters) {
       diag.checksum = mcu_calc_checksum((const uint8_t *)&diag, sizeof(diag) - 1);
       if (s_piSerial.availableForWrite() >= (int)sizeof(diag)) {
         s_piSerial.write((const uint8_t *)&diag, sizeof(diag));
+      }
+
+      // Batched 400 Hz Core 1 control ticks (up to 2 batches per 10 ms tick to catch up bursts)
+      for (int batch_i = 0; batch_i < 2; batch_i++) {
+        uint32_t head = s_mcu400Head.load(std::memory_order_acquire);
+        uint32_t tail = s_mcu400Tail.load(std::memory_order_relaxed);
+        uint32_t avail = head - tail;
+        if (avail == 0) {
+          break;
+        }
+        if (avail > kMcu400RingSize) {
+          tail = head - kMcu400RingSize;
+          avail = kMcu400RingSize;
+        }
+        uint8_t cnt = (avail > MCU_400HZ_MAX_BATCH) ? (uint8_t)MCU_400HZ_MAX_BATCH : (uint8_t)avail;
+        const size_t body_len = 5u + (size_t)cnt * sizeof(Mcu400HzSample);
+        const size_t pkt_len = body_len + 1u;
+        if (s_piSerial.availableForWrite() < (int)pkt_len) {
+          break;
+        }
+        Mcu400HzBatchPacket batch;
+        batch.sync[0] = MCU_UART_SYNC_1;
+        batch.sync[1] = MCU_UART_SYNC_2;
+        batch.msg_type = MSG_ID_MCU_400HZ_BATCH;
+        batch.payload_len = (uint8_t)(1u + (size_t)cnt * sizeof(Mcu400HzSample));
+        batch.count = cnt;
+        for (uint8_t i = 0; i < cnt; i++) {
+          batch.samples[i] = s_mcu400Ring[(tail + i) & (kMcu400RingSize - 1u)];
+        }
+        s_mcu400Tail.store(tail + cnt, std::memory_order_release);
+        uint8_t *raw = (uint8_t *)&batch;
+        raw[body_len] = mcu_calc_checksum(raw, body_len);
+        s_piSerial.write(raw, pkt_len);
       }
     }
 
